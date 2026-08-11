@@ -1,0 +1,14 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "util/optical_guide_work.glsl"
+
+layout(local_size_x = 2, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    uint queue = gl_LocalInvocationID.x;
+    uint count = surfaceWork.commands[queue].count;
+    surfaceWork.commands[queue].width = count == 0u ? 0u : surfaceWorkDispatchWidth;
+    surfaceWork.commands[queue].height = (count + surfaceWorkDispatchWidth - 1u) / surfaceWorkDispatchWidth;
+    surfaceWork.commands[queue].depth = count == 0u ? 0u : 1u;
+}

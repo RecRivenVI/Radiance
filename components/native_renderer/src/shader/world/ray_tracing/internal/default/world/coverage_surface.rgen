@@ -1,0 +1,80 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#define VPT_COVERAGE_RAYGEN 1
+#include "world_raygen_state.glsl"
+#include "util/reconstruction_raygen.glsl"
+#include "coverage_lighting.glsl"
+#include "surface_work_input.glsl"
+#include "guide_output.glsl"
+#include "coverage_secondary_work.glsl"
+
+void main() {
+    if (!surfaceWorkActive()) return;
+    SurfaceWorkEntry work = currentSurfaceWork();
+    uint pixelIndex = work.pixelAndFlags & surfacePixelMask;
+    coveragePixel = surfaceWorkImagePixel(pixelIndex);
+    ivec2 pixel = ivec2(coveragePixel.xy);
+    SurfaceSeed seed = surfaceSeeds.entries[pixelIndex];
+    MainRay source = unpackSurfaceSeed(seed, work);
+    source.seed = seed.normalsAndFlags.z;
+    source.lastScatterOrigin = seed.opticalBoundaryOrScatter.xyz;
+    source.previousBsdfPdf = seed.opticalBoundaryOrScatter.w;
+    float alpha = uintBitsToFloat(work.boundaryOrAlpha);
+    int hand = surfaceWorkHand(work);
+    MediumHistory history = MediumHistory(2u, 0u);
+
+    MaterialInfo foreground = rayLoadMaterial(source);
+    ReconstructionSurface reflected = ReconstructionSurface(
+        vec4(source.normal, foreground.roughness),
+        vec4(imageLoad(motionVectorImage, pixel).xy, seed.previous.w, 0),
+        foreground.albedoValue.rgb * (1.0 - foreground.metallic),
+        reconstructionSpecularReflectance(foreground.f0, foreground.roughness,
+            abs(dot(source.normal, -source.direction))));
+
+    MainRay layer = source;
+    layer.origin = offsetQueryOrigin(source.origin, source.direction, source.direction);
+    layer.throughput = vec3(1);
+    layer.radiance = vec3(0);
+    raySetCaptureSurface(layer, false);
+    raySetCoverageCapture(layer, false);
+    resetMainRay(layer, 0);
+    layer.stateBits = uiPrimaryTraceState(layer.stateBits, 0u);
+    mainRay = layer;
+    uint mask = queryMask(rayQueryPurpose(layer), worldUBO.isFirstPerson > 0);
+    traceImagingRay(queryTraversalFlags(rayQueryPurpose(layer), VPT_RAY_FLAGS), mask, 1, 1, VPT_WORLD_MISS_INDEX,
+        layer.origin, 0.0, layer.direction, imagingTraceLimit(layer, 1000.0), 0);
+    mainRay.stateBits &= ~rayUiPrimaryBit;
+
+    ReconstructionSurface transmitted = emptyReconstructionSurface();
+    vec4 factor = vec4(0.0);
+    captureCoverageGuide(mainRay, layer.origin, layer.direction, transmitted, factor);
+    layer = mainRay;
+    float layerAlpha = clamp(rayLoadCoverage(layer), 0.0, 1.0);
+    float weight = (1.0 - alpha) * layerAlpha;
+    vec3 background = weight * layer.radiance;
+    bool hitSky = layer.hitT == INF_DISTANCE;
+
+    if (!reconstructionGuideValid(transmitted.normalRoughness)) {
+        foreground.transmission = 1.0;
+        foreground.roughness = 0.0;
+        MediumHistory guideHistory = MediumHistory(1u, 0u);
+        transmitted = traceReconstructionSurface(source, guideHistory, foreground, source.origin, source.direction,
+            false, vec2(pixel) + 0.5 + worldUBO.cameraJitter,
+            vec3(worldUBO.cameraPos.xyz - lastWorldUBO.cameraPos.xyz), source.normal, hand);
+    }
+    publishSurfaceGuides(pixel, reflected, transmitted, foreground.albedoValue.rgb, alpha,
+        seed.albedoOrForeground.w, hitSky ? INF_DISTANCE : 0.0, factor);
+
+    imageStore(firstHitRefractionImage, pixel, vec4(background, 2.0 + alpha));
+    vec3 radiance = alpha * seed.albedoOrForeground.xyz + background;
+    bvec3 invalid = bvec3(isnan(radiance.x) || isinf(radiance.x),
+        isnan(radiance.y) || isinf(radiance.y), isnan(radiance.z) || isinf(radiance.z));
+    imageStore(outputImage, pixel, vec4(mix(radiance, vec3(0), invalid), 1.0));
+
+    if (!hitSky && weight > 0.0 && !rayShouldStop(layer) && rayAdvanceQuery(layer, history)) {
+        surfaceSeeds.entries[pixelIndex] = encodeCoverageContinuation(layer, history, weight);
+    } else {
+        surfaceSeeds.entries[pixelIndex].normalsAndFlags.y = 0u;
+    }
+}

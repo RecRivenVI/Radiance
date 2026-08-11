@@ -1,0 +1,78 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#define VPT_COVERAGE_RAYGEN 1
+#include "world_raygen_state.glsl"
+#if VPT_COVERAGE_SECONDARY
+#include "coverage_secondary.glsl"
+#else
+#include "util/reconstruction_raygen.glsl"
+#include "coverage_lighting.glsl"
+#include "world_secondary.glsl"
+#include "surface_work_input.glsl"
+#include "guide_output.glsl"
+
+void main() {
+    if (!surfaceWorkActive()) return;
+    SurfaceWorkEntry work = currentSurfaceWork();
+    uint pixelIndex = work.pixelAndFlags & surfacePixelMask;
+    coveragePixel = surfaceWorkImagePixel(pixelIndex);
+    ivec2 pixel = ivec2(coveragePixel.xy);
+    SurfaceSeed seed = surfaceSeeds.entries[pixelIndex];
+    MainRay source = unpackSurfaceSeed(seed, work);
+    source.seed = seed.normalsAndFlags.z;
+    source.lastScatterOrigin = seed.opticalBoundaryOrScatter.xyz;
+    source.previousBsdfPdf = seed.opticalBoundaryOrScatter.w;
+    float alpha = uintBitsToFloat(work.boundaryOrAlpha);
+    int hand = surfaceWorkHand(work);
+    // A coverage seed has no committed ancestors. Each sibling starts with
+    // the seed's current medium and can use the same private history bank.
+    MediumHistory history = MediumHistory(2u, 0u);
+    MaterialInfo foreground = rayLoadMaterial(source);
+    ReconstructionSurface reflected = ReconstructionSurface(
+        vec4(source.normal, foreground.roughness),
+        vec4(imageLoad(motionVectorImage, pixel).xy, seed.previous.w, 0),
+        foreground.albedoValue.rgb * (1.0 - foreground.metallic),
+        reconstructionSpecularReflectance(foreground.f0, foreground.roughness,
+            abs(dot(source.normal, -source.direction))));
+
+    ReconstructionSurface transmitted = emptyReconstructionSurface();
+    vec4 factor = vec4(0);
+    MainRay layerRay = source;
+    layerRay.origin = offsetQueryOrigin(source.origin, source.direction, source.direction);
+    layerRay.throughput = vec3(1);
+    layerRay.radiance = vec3(0);
+    raySetCaptureSurface(layerRay, false);
+    float layerAlpha, hitDistance, resolvedDistance;
+    bool hasHit;
+#if SHARC_QUERY && USE_SHARC
+    int debugBounceCount = 0;
+    bool cacheHit = false;
+#endif
+    traceSecondary(layerRay, history, 0, hand,
+#if SHARC_QUERY && USE_SHARC
+        debugBounceCount, cacheHit,
+#endif
+        hasHit, hitDistance, resolvedDistance, transmitted, factor, layerAlpha);
+    vec3 background = (1.0 - alpha) * (layerAlpha * layerRay.radiance);
+    if (!reconstructionGuideValid(transmitted.normalRoughness)) {
+        foreground.transmission = 1.0;
+        foreground.roughness = 0.0;
+        history.topRepetitions = 0u;
+        transmitted = traceReconstructionSurface(source, history, foreground, source.origin, source.direction,
+            false, vec2(pixel) + 0.5 + worldUBO.cameraJitter,
+            vec3(worldUBO.cameraPos.xyz - lastWorldUBO.cameraPos.xyz), source.normal, hand);
+    }
+    publishSurfaceGuides(pixel, reflected, transmitted, foreground.albedoValue.rgb,
+        alpha, seed.albedoOrForeground.w, hitDistance, factor);
+
+    imageStore(firstHitRefractionImage, pixel, vec4(background, 2.0 + alpha));
+#if SHARC_QUERY && USE_SHARC
+    if (sharcConfig.debugMode >= 1u && sharcConfig.debugMode <= 3u) return;
+#endif
+    vec3 radiance = alpha * seed.albedoOrForeground.xyz + background;
+    bvec3 invalid = bvec3(isnan(radiance.x) || isinf(radiance.x),
+        isnan(radiance.y) || isinf(radiance.y), isnan(radiance.z) || isinf(radiance.z));
+    imageStore(outputImage, pixel, vec4(mix(radiance, vec3(0), invalid), 1.0));
+}
+#endif

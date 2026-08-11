@@ -1,0 +1,159 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define VPT_SECONDARY_RAYGEN 1
+
+#include "world_raygen_state.glsl"
+#include "secondary_work.glsl"
+#include "world_secondary.glsl"
+#include "surface_seed.glsl"
+#include "transparent_branch.glsl"
+
+void addSecondaryLight(ivec2 pixel, SecondaryWorkEntry entry, vec3 lighting,
+    bool hasSecondHit, float secondHitDistance, float resolvedDistance) {
+    uint flags = entry.metadata.x;
+    bool diffuse = (flags & secondaryDiffuseBit) != 0u;
+    bool refraction = (flags & secondaryRefractionBit) != 0u;
+    bool specular = (entry.metadata.z & secondarySpecularBit) != 0u;
+    if ((entry.metadata.z & secondarySparseDiffuseBit) != 0u) lighting *= 2.0;
+    float distance = hasSecondHit ? secondHitDistance : INF_DISTANCE;
+
+    bool coverage = (flags & secondaryCoverageBit) != 0u;
+    vec3 radiance;
+    if (coverage) {
+        uint pixelIndex = flags & secondaryPixelMask;
+        vec4 foreground = surfaceSeeds.entries[pixelIndex].albedoOrForeground;
+        // The material scratch alpha is restored for the background pass.
+        float alpha = unpackHalf2x16(entry.sampleWords.w).y;
+        foreground.xyz += lighting;
+        foreground.w = secondHitDistance;
+        surfaceSeeds.entries[pixelIndex].albedoOrForeground = foreground;
+        radiance = alpha * foreground.xyz;
+        lighting *= alpha;
+    } else {
+        radiance = imageLoad(outputImage, pixel).rgb + lighting;
+    }
+
+    if (diffuse) {
+        if (exportOutput(9u)) {
+            vec3 localLight = imageLoad(firstHitDiffuseIndirectLightImage, pixel).rgb;
+            imageStore(firstHitDiffuseIndirectLightImage, pixel, vec4(localLight + lighting, distance));
+        }
+    } else if (refraction) {
+        vec4 localLight = imageLoad(firstHitRefractionImage, pixel);
+        imageStore(firstHitRefractionImage, pixel, vec4(localLight.rgb + lighting, localLight.w));
+        if (exportOutput(10u)) imageStore(firstHitSpecularImage, pixel, vec4(vec3(0), distance));
+    } else if (specular || coverage) {
+        if (exportOutput(10u)) {
+            vec4 localLight = imageLoad(firstHitSpecularImage, pixel);
+            imageStore(firstHitSpecularImage, pixel, vec4(localLight.rgb + lighting, localLight.w));
+        }
+    } else if (exportOutput(11u)) {
+        imageStore(firstHitClearImage, pixel, vec4(radiance, 1.0));
+    }
+
+    if (specular) imageStore(specularHitDepthImage, pixel, vec4(distance, vec3(1.0)));
+    if (refraction && exportOutput(18u)) imageStore(transmissionMotionDepthImage, pixel, vec4(0, 0, 0, resolvedDistance));
+    if (!refraction && exportOutput(16u)) imageStore(reflectionMotionDepthImage, pixel, vec4(0, 0, 0, resolvedDistance));
+    bvec3 invalid = bvec3(isnan(radiance.x) || isinf(radiance.x),
+        isnan(radiance.y) || isinf(radiance.y), isnan(radiance.z) || isinf(radiance.z));
+    imageStore(outputImage, pixel, vec4(mix(radiance, vec3(0), invalid), 1.0));
+}
+
+void traceDeterministicWork(ivec2 pixel, SecondaryWorkEntry entry, SurfaceSeed seed, int hand) {
+    MainRay source;
+    source.origin = seed.positionCone.xyz;
+    source.hitT = 0.0;
+    source.direction = seed.incidentSpread.xyz;
+    source.seed = entry.metadata.y;
+    source.radiance = vec3(0);
+    source.coneWidth = seed.positionCone.w;
+    source.coneSpread = seed.incidentSpread.w;
+    source.surfaceThroughput = uintBitsToFloat(entry.sampleWords.xyz);
+    source.throughput = source.surfaceThroughput;
+    source.prevScenePos = vec3(0);
+    source.hasPrevScenePos = 0u;
+    source.normal = entry.originCone.xyz;
+    source.geometricNormal = entry.opticalOrScatter.xyz;
+    source.stateBits = seed.normalsAndFlags.w;
+    source.directLightRadiance = vec3(0);
+    source.pad0 = 0u;
+    source.currentMedium = seed.currentMedium;
+    source.enclosingMedium = vec4(0, 0, 0, 1);
+    source.boundaryMedium = seed.opticalBoundaryOrScatter;
+    source.boundaryEta = seed.previous.w;
+    source.mediumState = entry.metadata.z & ~secondaryDeterministicBit;
+    source.boundaryFlags = entry.metadata.w;
+    source.previousBsdfPdf = -1.0;
+    source.lastScatterOrigin = source.origin;
+    MaterialInfo material = rayLoadMaterial(source);
+    source.scatterRoughness = material.roughness;
+
+    vec3 branchLight[2] = vec3[](vec3(0), vec3(0));
+    vec2 hitDepth = vec2(0);
+    vec2 resolvedDepth = vec2(0);
+    bool hasRefraction = false;
+#if SHARC_QUERY && USE_SHARC
+    int sharcDebugBounceCount = 0;
+    bool sharcCacheHit = false;
+#endif
+    for (int branch = 0; branch < 2; ++branch) {
+        bool reflection = branch == 0;
+        uint salt = reflection ? 0x9E3779B9u : 0x3C6EF372u;
+        MainRay ray;
+        if (!initTransparent(source, material, source.direction, source.normal, source.origin, salt, reflection, ray))
+            continue;
+        hasRefraction = !reflection;
+        hitDepth[branch] = INF_DISTANCE;
+        MediumHistory history = MediumHistory(uint(branch), 0u);
+        if (!rayAdvanceQuery(ray, history)) continue;
+        bool hit;
+        float distance, resolved;
+        traceSecondary(ray, history, 1, hand,
+#if SHARC_QUERY && USE_SHARC
+            sharcDebugBounceCount, sharcCacheHit,
+#endif
+            hit, distance, resolved);
+        branchLight[branch] = ray.radiance;
+        hitDepth[branch] = hit ? distance : INF_DISTANCE;
+        resolvedDepth[branch] = resolved;
+    }
+
+    if (exportOutput(10u)) imageStore(firstHitSpecularImage, pixel, vec4(branchLight[0], hitDepth.y));
+    imageStore(firstHitRefractionImage, pixel, vec4(branchLight[1], hasRefraction ? 1.0 : -1.0));
+    imageStore(specularHitDepthImage, pixel, vec4(hitDepth.x, vec3(1.0)));
+    if (exportOutput(16u)) imageStore(reflectionMotionDepthImage, pixel, vec4(0, 0, 0, resolvedDepth.x));
+    if (exportOutput(18u)) imageStore(transmissionMotionDepthImage, pixel, vec4(0, 0, 0, resolvedDepth.y));
+    vec3 radiance = imageLoad(outputImage, pixel).rgb + branchLight[0] + branchLight[1];
+    imageStore(outputImage, pixel, vec4(radiance, 1.0));
+}
+
+void main() {
+    uint slot = gl_LaunchIDEXT.y * secondaryDispatchWidth + gl_LaunchIDEXT.x;
+    if (slot >= secondaryWork.command.count) return;
+    SecondaryWorkEntry entry = secondaryWork.entries[slot];
+    secondaryImageExtent = uvec3(imageSize(outputImage), 1u);
+    uint pixelIndex = entry.metadata.x & secondaryPixelMask;
+    secondaryImagePixel = uvec3(pixelIndex % secondaryImageExtent.x, pixelIndex / secondaryImageExtent.x, 0u);
+    ivec2 pixel = ivec2(secondaryImagePixel.xy);
+    int hand = int((entry.metadata.x & secondaryHandBit) != 0u);
+    if (VPT_TRANSPARENT_SPLIT_MODE == VPT_TRANSPARENT_SPLIT_MODE_DETERMINISTIC &&
+        (entry.metadata.z & secondaryDeterministicBit) != 0u) {
+        traceDeterministicWork(pixel, entry, surfaceSeeds.entries[pixelIndex], hand);
+        return;
+    }
+    MediumHistory history;
+    MainRay ray = decodeSecondaryWork(entry, pixel, vec2(secondaryImageExtent.xy), history);
+
+    bool hasSecondHit;
+    float secondHitDistance, resolvedDistance;
+#if SHARC_QUERY && USE_SHARC
+    int sharcDebugBounceCount = 0;
+    bool sharcCacheHit = false;
+#endif
+    traceSecondary(ray, history, 1, hand,
+#if SHARC_QUERY && USE_SHARC
+        sharcDebugBounceCount, sharcCacheHit,
+#endif
+        hasSecondHit, secondHitDistance, resolvedDistance);
+    addSecondaryLight(pixel, entry, ray.radiance, hasSecondHit, secondHitDistance, resolvedDistance);
+}

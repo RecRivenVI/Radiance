@@ -1,0 +1,70 @@
+if(NOT DEFINED MCVR_SOURCE_DIR)
+    message(FATAL_ERROR "MCVR_SOURCE_DIR is required")
+endif()
+
+function(require_source_marker file marker description)
+    file(READ "${file}" source)
+    string(FIND "${source}" "${marker}" marker_index)
+    if(marker_index EQUAL -1)
+        message(FATAL_ERROR "Missing ${description} in ${file}")
+    endif()
+endfunction()
+
+function(reject_source_marker file marker description)
+    file(READ "${file}" source)
+    string(FIND "${source}" "${marker}" marker_index)
+    if(NOT marker_index EQUAL -1)
+        message(FATAL_ERROR "Unexpected ${description} in ${file}")
+    endif()
+endfunction()
+
+set(SHARED_HEADER "${MCVR_SOURCE_DIR}/src/common/shared.hpp")
+set(ENTITIES_SOURCE "${MCVR_SOURCE_DIR}/src/core/render/entities.cpp")
+set(VERTEX_SOURCE "${MCVR_SOURCE_DIR}/src/core/vulkan/vertex.cpp")
+set(OVERLAY_HELPER "${MCVR_SOURCE_DIR}/src/shader/util/emissive_overlay.glsl")
+
+require_source_marker("${SHARED_HEADER}" "T_UINT emissiveOverlayTextureID;"
+                      "packed emissive-overlay texture field")
+require_source_marker("${ENTITIES_SOURCE}" "composeEmissiveEyeOverlays("
+                      "entity eyes-layer composition pass")
+set(EYE_COMPOSITION "${MCVR_SOURCE_DIR}/src/core/render/emissive_eye_composition.hpp")
+require_source_marker("${ENTITIES_SOURCE}" "mcvr::surface::eyeAttachments(" "typed eye pairing")
+require_source_marker("${ENTITIES_SOURCE}" "mcvr::surface::applyEyeAttachments(" "aligned column removal")
+require_source_marker("${EYE_COMPOSITION}" "sameEyeSurface(" "position/UV/topology pairing guard")
+require_source_marker("${EYE_COMPOSITION}" "eyeOverlay(policies[overlay])" "typed source eye eligibility")
+require_source_marker("${EYE_COMPOSITION}" "columns.erase(" "all owned columns removed together")
+require_source_marker("${VERTEX_SOURCE}" ".emissiveOverlayTextureID = 0"
+                      "default packed material initialization")
+require_source_marker("${MCVR_SOURCE_DIR}/src/shader/util/source_draw_colour.glsl" "overlay.rgb"
+                      "emissive-overlay color sampling")
+require_source_marker("${MCVR_SOURCE_DIR}/src/shader/util/source_draw_colour.glsl" "overlay.a"
+                      "emissive-overlay coverage sampling")
+
+set(DIRECT_SHADED_HIT_SHADERS
+    "src/shader/world/ray_tracing/internal/default/world/default.rchit"
+    "src/shader/world/ray_tracing/internal/default/world/world_no_reflect.rchit")
+foreach(shader IN LISTS DIRECT_SHADED_HIT_SHADERS)
+    require_source_marker("${MCVR_SOURCE_DIR}/${shader}" "sampleEmissiveOverlay(eyeOverlayTextureForQuery(m0.emissiveOverlayTextureID"
+                          "emissive-overlay contribution")
+endforeach()
+
+set(NO_REFLECT_HIT_SHADERS
+    "src/shader/world/ray_tracing/internal/default/world/world_no_reflect.rchit")
+foreach(shader IN LISTS NO_REFLECT_HIT_SHADERS)
+    require_source_marker("${MCVR_SOURCE_DIR}/${shader}" "float lod = 0.0;"
+                          "function-scope emissive-overlay LOD fallback")
+    require_source_marker("${MCVR_SOURCE_DIR}/${shader}" "lod = lodWithObjectCone("
+                          "textured emissive-overlay LOD assignment")
+endforeach()
+
+set(DEFAULT_CONFIG
+    "${MCVR_SOURCE_DIR}/src/shader/world/ray_tracing/internal/default/configs.json")
+reject_source_marker("${DEFAULT_CONFIG}" "\"eyes\":"
+                     "dedicated transparent-only eyes hit group")
+
+set(FALLBACK_ANY_HIT_SHADERS
+    "src/shader/world/ray_tracing/internal/default/world/transparent_only.rahit")
+foreach(shader IN LISTS FALLBACK_ANY_HIT_SHADERS)
+    require_source_marker("${MCVR_SOURCE_DIR}/${shader}" "if (alpha <= 0.0) { ignoreIntersectionEXT; }"
+                          "unmatched transparent overlay alpha rejection")
+endforeach()

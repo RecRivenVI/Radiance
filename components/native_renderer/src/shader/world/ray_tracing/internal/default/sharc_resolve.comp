@@ -1,0 +1,95 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_control_flow_attributes : require
+
+#ifndef USE_SHARC
+#    define USE_SHARC 0
+#endif
+
+#if USE_SHARC
+#    extension GL_EXT_shader_atomic_int64 : require
+#    extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#    extension GL_EXT_shader_16bit_storage : enable
+#    ifndef SHARC_UPDATE
+#        define SHARC_UPDATE 0
+#    endif
+#    ifndef SHARC_QUERY
+#        define SHARC_QUERY 0
+#    endif
+
+#    include "util/sharc_config.glsl"
+#endif
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+#if USE_SHARC && RADIANCE_SHARC_ACTIVE_RESOLVE
+#    include "util/sharc_active_pages.glsl"
+#    if !RADIANCE_SHARC_COMPACT_PAGES
+shared uint hasLiveEntry;
+#        if MCVR_SHARC_AUDIT
+layout(buffer_reference, buffer_reference_align = 4, std430) buffer SharcResolveAudit {
+    uint counters[];
+};
+#        endif
+#    endif
+#endif
+
+void main() {
+#if USE_SHARC
+#if RADIANCE_SHARC_ACTIVE_RESOLVE
+    SharcResolvePages pages = SharcResolvePages(sharcConfig.lockAddress);
+    uint wordCount = sharcPageWordCount(sharcConfig.capacity);
+#if RADIANCE_SHARC_COMPACT_PAGES
+    uint word = gl_GlobalInvocationID.x;
+    if (word >= wordCount) return;
+    uint live = pages.data[word];
+    if (live == 0u) return;
+    uint destination = wordCount + atomicAdd(pages.groupCountX, uint(bitCount(live)));
+    while (live != 0u) {
+        pages.data[destination++] = word * sharcPagesPerWord + uint(findLSB(live));
+        live &= live - 1u;
+    }
+#else
+    uint id = gl_LocalInvocationIndex;
+    uint page = pages.data[wordCount + gl_WorkGroupID.x];
+    uint entryIndex = page * sharcEntriesPerPage + id;
+    if (id == 0u) hasLiveEntry = 0u;
+    barrier();
+#endif
+#else
+    uint entryIndex = gl_GlobalInvocationID.x;
+#endif
+
+#if !RADIANCE_SHARC_COMPACT_PAGES
+    SharcResolveParameters resolveParameters;
+    resolveParameters.cameraPositionPrev = sharcConfig.cameraPositionPrev.xyz;
+    resolveParameters.accumulationFrameNum = sharcConfig.accumulationFrameNum;
+    resolveParameters.staleFrameNumMax = sharcConfig.staleFrameNumMax;
+    resolveParameters.frameIndex = sharcConfig.frameIndex;
+
+    SharcParameters parameters = makeSharcParameters();
+    SharcResolveEntry(entryIndex, parameters, resolveParameters);
+
+#if RADIANCE_SHARC_ACTIVE_RESOLVE
+    // Resolve ages the entire live page, including entries not touched by this
+    // frame's update. Retire its flag only after all entries become empty.
+    if (entryIndex < sharcConfig.capacity &&
+        BUFFER_AT_OFFSET(parameters.hashMapData.hashEntriesBuffer, entryIndex) != HASH_GRID_INVALID_HASH_KEY) {
+        atomicOr(hasLiveEntry, 1u);
+    }
+    barrier();
+    if (id == 0u && hasLiveEntry == 0u) {
+        atomicAnd(pages.data[page / sharcPagesPerWord], ~(1u << (page % sharcPagesPerWord)));
+    }
+#if MCVR_SHARC_AUDIT
+    if (gl_WorkGroupID.x == 0u && id == 0u && any(notEqual(sharcConfig.auditAddress, uvec2(0)))) {
+        SharcResolveAudit(sharcConfig.auditAddress).counters[24] = pages.groupCountX;
+    }
+#endif
+#endif
+#endif
+#endif
+}

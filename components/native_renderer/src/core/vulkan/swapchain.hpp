@@ -1,0 +1,70 @@
+#pragma once
+
+#include "core/all_extern.hpp"
+#include "core/render/display_profile.hpp"
+
+#include <mutex>
+#include <span>
+#include <vector>
+
+namespace vk {
+class PhysicalDevice;
+class Device;
+class Window;
+class SwapchainImage;
+
+class Swapchain : public SharedObject<Swapchain> {
+    friend class SwapchainImage;
+    friend class std::vector<SwapchainImage>;
+
+  public:
+    Swapchain(std::shared_ptr<PhysicalDevice> physicalDevice,
+              std::shared_ptr<Device> device,
+              std::shared_ptr<Window> window);
+    ~Swapchain();
+
+    void reconstruct();
+    void release();
+    VkSwapchainKHR &vkSwapchain();
+    VkExtent2D &vkExtent();
+    VkExtent2D &vkMaxExtent();
+    VkExtent2D &vkMinExtent();
+    VkSurfaceFormatKHR &vkSurfaceFormat();
+    std::vector<std::shared_ptr<SwapchainImage>> &swapchainImages();
+    uint32_t imageCount();
+    VkPresentModeKHR presentMode() const {
+        return presentMode_;
+    }
+    bool needsReconstruction();
+    bool hasNativeLatency() const;
+    bool paceNativeFrame(uint32_t frame, int reflexMode, uint32_t intervalUs);
+    void nativeLatencyMarker(uint64_t frame, VkLatencyMarkerNV marker);
+    uint32_t nativeLatencyTimings(std::span<VkLatencyTimingsFrameReportNV> reports);
+    const mcvr::display::Profile &displayProfile() const {
+        return displayProfile_;
+    }
+
+  private:
+    std::shared_ptr<PhysicalDevice> physicalDevice_;
+    std::shared_ptr<Device> device_;
+    std::shared_ptr<Window> window_;
+
+    uint32_t imageCount_;
+    VkSurfaceFormatKHR surfaceFormat_;
+    mcvr::display::Profile displayProfile_;
+    VkPresentModeKHR presentMode_;
+    VkExtent2D extent_;
+    VkExtent2D maxExtent_;
+    VkExtent2D minExtent_;
+    VkSwapchainKHR swapchain_ = VK_NULL_HANDLE;
+    VkSemaphore latencyTimeline_ = VK_NULL_HANDLE;
+    uint64_t latencyValue_ = 0;
+    uint32_t latencyIntervalUs_ = 0;
+    int latencyMode_ = -1;
+    uint32_t lastPacedNativeFrame_ = 0;
+    bool latencyFailed_ = false;
+    mutable std::mutex latencyMutex_;
+
+    std::vector<std::shared_ptr<SwapchainImage>> swapchainImages_;
+};
+}; // namespace vk

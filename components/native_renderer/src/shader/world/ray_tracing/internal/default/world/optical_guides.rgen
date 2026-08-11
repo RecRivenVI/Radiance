@@ -1,0 +1,145 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "world_raygen_state.glsl"
+#include "util/reconstruction_raygen.glsl"
+#if VPT_SPARSE_GUIDE_READER
+#include "surface_work_input.glsl"
+#include "guide_output.glsl"
+
+void main() {
+    if (!surfaceWorkActive()) return;
+    ivec2 pixel = ivec2(RADIANCE_PIXEL.xy);
+    SurfaceSeed seed = surfaceSeeds.entries[surfaceSeedIndex(pixel)];
+    SurfaceWorkEntry work = currentSurfaceWork();
+    MainRay source = unpackSurfaceSeed(seed, work);
+    source.boundaryMedium = seed.opticalBoundaryOrScatter;
+    source.boundaryEta = seed.previous.w;
+    source.boundaryFlags = work.boundaryOrAlpha;
+    vec3 albedo = seed.albedoOrForeground.xyz;
+    float transmission = seed.albedoOrForeground.w;
+    MaterialInfo material = MaterialInfo(vec4(albedo, 1.0), vec3(0), 0.0, 0.0, transmission, 1.0, 0.0);
+    vec3 oldNormal = unpackSurfaceNormal(seed.normalsAndFlags.z);
+    int hand = surfaceWorkHand(work);
+    vec2 center = vec2(pixel) + 0.5 + worldUBO.cameraJitter;
+    vec3 cameraDelta = vec3(worldUBO.cameraPos.xyz - lastWorldUBO.cameraPos.xyz);
+    MediumHistory history = MediumHistory(1u, 0u);
+    bool transmissive = transmission > EPS;
+    float fresnel = transmissive ? DielectricFresnel(abs(dot(source.direction, source.normal)), source.boundaryEta) : 1.0;
+    bool needSplitGuides = exportOutput(15u) || exportOutput(16u) || exportOutput(17u) ||
+        exportOutput(18u) || exportOutput(19u) || exportOutput(20u);
+    // Unify to two traceReconstructionSurface call sites so glslc does not inline 6 copies (~143 KiB bloat).
+    bool preferReflected = !transmissive || needSplitGuides || fresnel >= 0.5;
+    bool singleLobe = !transmissive || !needSplitGuides;
+#if MCVR_SHARC_AUDIT
+    observeSampledGuideCounter(RADIANCE_AUDIT_GUIDE_PIXELS);
+    if (needSplitGuides) observeSampledGuideCounter(RADIANCE_AUDIT_GUIDE_SPLIT_PIXELS);
+    uint fresnelBin=fresnel<0.02 ? 0u : fresnel<0.04 ? 1u : fresnel<0.08 ? 2u :
+        fresnel<0.16 ? 3u : fresnel<0.32 ? 4u : fresnel<0.5 ? 5u : fresnel<=0.92 ? 6u : 7u;
+    observeSampledGuideCounter(RADIANCE_AUDIT_GUIDE_FRESNEL+fresnelBin);
+    observeSampledGuideCounter(preferReflected ? RADIANCE_AUDIT_GUIDE_FIRST_REFLECTED : RADIANCE_AUDIT_GUIDE_FIRST_TRANSMITTED);
+#endif
+    ReconstructionSurface first = traceReconstructionSurface(source, history, material, source.origin,
+        source.direction, preferReflected, center, cameraDelta, oldNormal, hand);
+    observeGuideTraceBranch(preferReflected);
+    uint tracedGuides = 1u;
+    ReconstructionSurface second = emptyReconstructionSurface();
+    if (transmissive && (!singleLobe || !reconstructionGuideValid(first.normalRoughness))) {
+#if MCVR_SHARC_AUDIT
+        observeSampledGuideCounter(!singleLobe ? RADIANCE_AUDIT_GUIDE_SECOND_PLANNED : RADIANCE_AUDIT_GUIDE_SECOND_FALLBACK);
+#endif
+        second = traceReconstructionSurface(source, history, material, source.origin,
+            source.direction, !preferReflected, center, cameraDelta, oldNormal, hand);
+        observeGuideTraceBranch(!preferReflected);
+        ++tracedGuides;
+    }
+    ReconstructionSurface reflected = preferReflected ? first : second;
+    ReconstructionSurface transmitted = preferReflected ? second : first;
+    observeSurfaceWork(2u, tracedGuides);
+    publishSurfaceGuides(pixel, reflected, transmitted, albedo, fresnel,
+        exportOutput(16u) ? imageLoad(reflectionMotionDepthImage, pixel).w : 0.0,
+        exportOutput(18u) ? imageLoad(transmissionMotionDepthImage, pixel).w : 0.0, vec4(0));
+}
+#else
+#include "guide_input.glsl"
+
+void main() {
+    ivec2 pixel = ivec2(gl_LaunchIDEXT.xy);
+    uint index = guideInputIndex(pixel);
+    if (guideInput.entries[index].activeMarker == 0u) return;
+    GuideInput guide = guideInput.entries[index];
+    MainRay source;
+    source.origin = guide.position;
+    source.hitT = 0.0;
+    source.direction = guide.incoming;
+    source.seed = 0u;
+    source.radiance = vec3(0);
+    source.coneWidth = guide.coneWidth;
+    source.throughput = vec3(1);
+    source.coneSpread = guide.coneSpread;
+    source.prevScenePos = guide.previousPosition;
+    source.hasPrevScenePos = guide.hasPrevious;
+    source.normal = guide.normal;
+    source.stateBits = guide.stateBits;
+    source.geometricNormal = guide.geometricNormal;
+    source.directLightRadiance = vec3(0);
+    source.pad0 = 0u;
+    source.currentMedium = guide.currentMedium;
+    source.enclosingMedium = guide.enclosingMedium;
+    source.boundaryMedium = guide.boundaryMedium;
+    source.surfaceThroughput = vec3(1);
+    source.boundaryEta = guide.eta;
+    source.mediumState = guide.mediumState;
+    source.boundaryFlags = guide.boundaryFlags;
+    source.previousBsdfPdf = 0.0;
+    source.lastScatterOrigin = guide.position;
+    source.scatterRoughness = 0.0;
+
+    // A selected first surface starts with the camera medium and can only
+    // add an inferred camera medium. Free continuations do not commit an
+    // optical event. There is no earlier committed ancestor in this bank.
+    MediumHistory history = MediumHistory(1u, 0u);
+    vec2 pixelCenter = vec2(pixel) + 0.5;
+    pixelCenter += worldUBO.cameraJitter;
+    vec3 cameraDelta = vec3(worldUBO.cameraPos.xyz - lastWorldUBO.cameraPos.xyz);
+    MaterialInfo firstHitMat = MaterialInfo(vec4(guide.albedo, 1.0), vec3(0), 0.0,
+        0.0, guide.transmission, 1.0, 0.0);
+    ReconstructionSurface reflectedGuide = traceReconstructionSurface(source, history, firstHitMat,
+        guide.position, guide.incoming, true, pixelCenter, cameraDelta, guide.previousNormal, guide.isHand);
+    ReconstructionSurface transmittedGuide = emptyReconstructionSurface();
+    if (guide.transmission > EPS)
+        transmittedGuide = traceReconstructionSurface(source, history, firstHitMat,
+            guide.position, guide.incoming, false, pixelCenter, cameraDelta, guide.previousNormal, guide.isHand);
+    float fresnel = guide.transmission > EPS ?
+        DielectricFresnel(abs(dot(guide.incoming, guide.normal)), source.boundaryEta) : 1.0;
+    bool reflectedValid = reconstructionGuideValid(reflectedGuide.normalRoughness);
+    bool transmittedValid = reconstructionGuideValid(transmittedGuide.normalRoughness);
+    bool preferTransmission = reconstructionDominantTransmission(fresnel, reflectedValid, transmittedValid);
+    ReconstructionSurface dominant = preferTransmission ? transmittedGuide : reflectedGuide;
+    if (reconstructionGuideValid(dominant.normalRoughness)) {
+        vec2 weight = reconstructionLobeWeights(fresnel, reflectedValid, transmittedValid);
+        float wr = weight.x, wt = weight.y;
+        vec3 mixedNormal = reflectedGuide.normalRoughness.xyz * wr + transmittedGuide.normalRoughness.xyz * wt;
+        vec3 normal = dot(mixedNormal, mixedNormal) > 1e-8 ? normalize(mixedNormal) : dominant.normalRoughness.xyz;
+        imageStore(normalRoughnessImage, pixel, vec4(normal,
+            reflectedGuide.normalRoughness.w * wr + transmittedGuide.normalRoughness.w * wt));
+        imageStore(motionVectorImage, pixel, vec4(dominant.motionDepth.xy, 0, 0));
+        imageStore(linearDepthImage, pixel, vec4(dominant.motionDepth.z));
+        imageStore(diffuseAlbedoImage, pixel, vec4(clamp((reflectedGuide.diffuse * wr +
+            transmittedGuide.diffuse * firstHitMat.albedoValue.rgb * wt), vec3(0), vec3(1)), 0));
+        imageStore(specularAlbedoImage, pixel, vec4(clamp((reflectedGuide.specular * wr +
+            transmittedGuide.specular * wt), vec3(0), vec3(1)), 0));
+    }
+
+    if (exportOutput(15u)) imageStore(reflectionGuideImage, pixel, reflectedGuide.normalRoughness);
+    if (exportOutput(16u)) imageStore(reflectionMotionDepthImage, pixel,
+        vec4(reflectedGuide.motionDepth.xyz, imageLoad(reflectionMotionDepthImage, pixel).w));
+    if (exportOutput(17u)) imageStore(transmissionGuideImage, pixel, transmittedGuide.normalRoughness);
+    if (exportOutput(18u)) imageStore(transmissionMotionDepthImage, pixel,
+        vec4(transmittedGuide.motionDepth.xyz, imageLoad(transmissionMotionDepthImage, pixel).w));
+    if (exportOutput(19u)) imageStore(reflectionMaterialFactorImage, pixel,
+        vec4(reconstructionLayerFactor(reflectedGuide.diffuse, reflectedGuide.specular), reflectedValid ? 1.0 : 0.0));
+    if (exportOutput(20u)) imageStore(transmissionMaterialFactorImage, pixel,
+        vec4(reconstructionLayerFactor(transmittedGuide.diffuse, transmittedGuide.specular), transmittedValid ? 1.0 : 0.0));
+}
+#endif

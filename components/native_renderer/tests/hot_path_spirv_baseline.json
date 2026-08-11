@@ -1,0 +1,22 @@
+{
+    "world.rgen": 531488,
+    "default.rchit": 480708,
+    "default.rchit (secondary)": 230120,
+    "default.rahit": 74384,
+    "default.rahit (secondary)": 74784,
+    "shadow.rahit": 85776,
+    "optical_guides.rgen": 86756,
+    "coverage_background.rgen": 139452,
+    "world.rgen (NRD stochastic)": 527580,
+    "optical_guides.rgen (NRD stochastic)": 86756,
+    "world_primary.rgen": 307412,
+    "world_primary.rgen (NRD stochastic)": 303516,
+    "world_secondary.rgen": 150420,
+    "world_primary.rgen (deterministic)": 310224,
+    "world_secondary.rgen (deterministic)": 244552,
+    "world_secondary.rgen (SER NV)": 150564,
+    "world_secondary.rgen (deterministic, SER NV)": 244748,
+    "coverage_surface.rgen": 128648,
+    "coverage_background.rgen (secondary)": 90612,
+    "coverage_background.rgen (secondary, SER NV)": 90756
+}
