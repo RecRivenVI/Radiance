@@ -1,3 +1,4 @@
+#include "core/vulkan/image_sync.hpp"
 #include "core/logging.hpp"
 #include "core/render/scene_scope.hpp"
 #include "core/render/post_color_sync.hpp"
@@ -490,40 +491,20 @@ void PostRenderModuleContext::render() {
     auto module = postRenderModule.lock();
 
     auto buffers = Renderer::instance().buffers();
-    auto chooseSrc = [](VkImageLayout oldLayout, VkPipelineStageFlags2 fallbackStage, VkAccessFlags2 fallbackAccess,
-                        VkPipelineStageFlags2 &outStage, VkAccessFlags2 &outAccess) {
-        if (oldLayout == VK_IMAGE_LAYOUT_UNDEFINED) {
-            outStage = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
-            outAccess = 0;
-        } else {
-            outStage = fallbackStage;
-            outAccess = fallbackAccess;
-        }
-        if (SceneRecordingScope::active() && oldLayout != VK_IMAGE_LAYOUT_UNDEFINED)
-            outStage = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    auto chooseSrc = [](const std::shared_ptr<vk::DeviceLocalImage> &image, VkPipelineStageFlags2 &outStage,
+                        VkAccessFlags2 &outAccess) {
+        const auto previous = image->lastAccess().layout == image->imageLayout() ?
+                                  image->lastAccess() :
+                                  vk::layoutAccess(image->imageLayout(), image->shaderStages());
+        outStage = previous.stages;
+        outAccess = previous.access;
     };
 
     if (module && module->postRenderedInitialized_.size() > context->frameIndex &&
         module->postRenderedInitialized_[context->frameIndex] == 0) {
-        VkImageLayout targetLayout =
-#ifdef USE_AMD
-            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-#else
-            (SceneRecordingScope::active() ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL :
-                                             VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
-#endif
-        VkPipelineStageFlags2 dstStage =
-#ifdef USE_AMD
-            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
-#else
-            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
-#endif
-        VkAccessFlags2 dstAccess =
-#ifdef USE_AMD
-            VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
-#else
-            VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
-#endif
+        VkImageLayout targetLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        VkPipelineStageFlags2 dstStage = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+        VkAccessFlags2 dstAccess = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
         worldCommandBuffer->barriersBufferImage({}, {{.srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
                                                       .srcAccessMask = 0,
                                                       .dstStageMask = dstStage,
@@ -541,51 +522,22 @@ void PostRenderModuleContext::render() {
     auto ensureLayout = [&](const std::shared_ptr<vk::DeviceLocalImage> &img, VkImageLayout targetLayout,
                             VkPipelineStageFlags2 dstStage, VkAccessFlags2 dstAccess) {
         if (!img || img->imageLayout() == targetLayout) return;
-        VkPipelineStageFlags2 srcStage = 0;
-        VkAccessFlags2 srcAccess = 0;
-        chooseSrc(img->imageLayout(), VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                  VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT, srcStage, srcAccess);
-        worldCommandBuffer->barriersBufferImage({}, {{.srcStageMask = srcStage,
-                                                      .srcAccessMask = srcAccess,
-                                                      .dstStageMask = dstStage,
-                                                      .dstAccessMask = dstAccess,
-                                                      .oldLayout = img->imageLayout(),
-                                                      .newLayout = targetLayout,
-                                                      .srcQueueFamilyIndex = mainQueueIndex,
-                                                      .dstQueueFamilyIndex = mainQueueIndex,
-                                                      .image = img,
-                                                      .subresourceRange = vk::wholeColorSubresourceRange}});
+        worldCommandBuffer->barriersBufferImage({}, {vk::imageBarrier(img, targetLayout, dstStage, dstAccess)});
         img->imageLayout() = targetLayout;
     };
 
-    ensureLayout(postRenderedImage,
-#ifdef USE_AMD
-                 VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-#else
-                 (SceneRecordingScope::active() ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL :
-                                                  VK_IMAGE_LAYOUT_PRESENT_SRC_KHR),
-#endif
-                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-                 VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
-    ensureLayout(firstHitDepthImage, VK_IMAGE_LAYOUT_GENERAL,
-                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-                 VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+    ensureLayout(postRenderedImage, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                 VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                 VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+    ensureLayout(firstHitDepthImage, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_READ_BIT);
     if (worldPostDepthImage && worldPostDepthImage->imageLayout() != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) {
-        VkPipelineStageFlags2 srcStage = 0;
-        VkAccessFlags2 srcAccess = 0;
-        chooseSrc(worldPostDepthImage->imageLayout(), VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                  VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT, srcStage, srcAccess);
-        worldCommandBuffer->barriersBufferImage({}, {{.srcStageMask = srcStage,
-                                                      .srcAccessMask = srcAccess,
-                                                      .dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT,
-                                                      .dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
-                                                                       VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-                                                      .oldLayout = worldPostDepthImage->imageLayout(),
-                                                      .newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                                                      .srcQueueFamilyIndex = mainQueueIndex,
-                                                      .dstQueueFamilyIndex = mainQueueIndex,
-                                                      .image = worldPostDepthImage,
-                                                      .subresourceRange = vk::wholeDepthSubresourceRange}});
+        worldCommandBuffer->barriersBufferImage(
+            {}, {vk::imageBarrier(
+                    worldPostDepthImage, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                    VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                    worldPostDepthImage->fullSubresourceRange())});
         worldPostDepthImage->imageLayout() = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
     }
 
@@ -596,15 +548,11 @@ void PostRenderModuleContext::render() {
     {
         VkPipelineStageFlags2 srcStageDepth = 0;
         VkAccessFlags2 srcAccessDepth = 0;
-        chooseSrc(worldPostDepthImage->imageLayout(),
-                  VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-                  VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT, srcStageDepth, srcAccessDepth);
+        chooseSrc(worldPostDepthImage, srcStageDepth, srcAccessDepth);
 
         VkPipelineStageFlags2 srcStageFirstHit = 0;
         VkAccessFlags2 srcAccessFirstHit = 0;
-        chooseSrc(firstHitDepthImage->imageLayout(),
-                  VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-                  VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT, srcStageFirstHit, srcAccessFirstHit);
+        chooseSrc(firstHitDepthImage, srcStageFirstHit, srcAccessFirstHit);
 
         worldCommandBuffer->barriersBufferImage(
             {}, {{
@@ -652,18 +600,11 @@ void PostRenderModuleContext::render() {
     {
         VkPipelineStageFlags2 srcStageLdr = 0;
         VkAccessFlags2 srcAccessLdr = 0;
-        chooseSrc(ldrImage->imageLayout(),
-                  mcvr::postColorSourceStages(VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR |
-                                              VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
-                                              VK_PIPELINE_STAGE_2_TRANSFER_BIT),
-                  VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT, srcStageLdr, srcAccessLdr);
+        chooseSrc(ldrImage, srcStageLdr, srcAccessLdr);
 
         VkPipelineStageFlags2 srcStagePost = 0;
         VkAccessFlags2 srcAccessPost = 0;
-        chooseSrc(postRenderedImage->imageLayout(),
-                  mcvr::postColorSourceStages(VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR |
-                                              VK_PIPELINE_STAGE_2_TRANSFER_BIT),
-                  VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT, srcStagePost, srcAccessPost);
+        chooseSrc(postRenderedImage, srcStagePost, srcAccessPost);
 
         worldCommandBuffer->barriersBufferImage(
             {}, {{
@@ -717,10 +658,7 @@ void PostRenderModuleContext::render() {
     auto finalizePostRenderTarget = [&]() {
         VkPipelineStageFlags2 srcStagePost = 0;
         VkAccessFlags2 srcAccessPost = 0;
-        chooseSrc(
-            postRenderedImage->imageLayout(),
-            mcvr::postColorSourceStages(VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT),
-            VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT, srcStagePost, srcAccessPost);
+        chooseSrc(postRenderedImage, srcStagePost, srcAccessPost);
 
         worldCommandBuffer->barriersBufferImage(
             {}, {{
@@ -729,23 +667,13 @@ void PostRenderModuleContext::render() {
                     .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
                     .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
                     .oldLayout = postRenderedImage->imageLayout(),
-#ifdef USE_AMD
                     .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-#else
-                    .newLayout = (SceneRecordingScope::active() ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL :
-                                                                  VK_IMAGE_LAYOUT_PRESENT_SRC_KHR),
-#endif
                     .srcQueueFamilyIndex = mainQueueIndex,
                     .dstQueueFamilyIndex = mainQueueIndex,
                     .image = postRenderedImage,
                     .subresourceRange = vk::wholeColorSubresourceRange,
                 }});
-#ifdef USE_AMD
         postRenderedImage->imageLayout() = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-#else
-        postRenderedImage->imageLayout() = (SceneRecordingScope::active() ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL :
-                                                                            VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
-#endif
     };
     finalizePostRenderTarget();
     // Stable producer/consumer boundary for MainTarget depth conversion. Overlay

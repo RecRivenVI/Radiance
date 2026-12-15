@@ -153,6 +153,7 @@ final class RadianceAuditAdapter implements RenderAuditSink {
         } else if ("CHUNK_PERF".equals(category)) {
             ChunkBuildCounter.INSTANCE.recordPerformance(event, amount);
         } else if ("RIGID".equals(category)) {
+            if (MovingModelsProbe.ACTIVE) MovingModelsProbe.work(event, amount);
             switch (event) {
                 case "PACKED_RECORDS" -> PACKED_RECORDS.add(amount);
                 case "EARLY_REUSED" -> EARLY_REUSED.add(amount);

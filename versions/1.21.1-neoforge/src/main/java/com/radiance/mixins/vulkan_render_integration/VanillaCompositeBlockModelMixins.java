@@ -14,7 +14,7 @@ public final class VanillaCompositeBlockModelMixins {
         @Shadow @Final
         private List<net.minecraft.util.random.WeightedEntry.Wrapper<BakedModel>> list;
 
-        @Unique private List<BakedModel> radiance$children;
+        @Unique private volatile List<BakedModel> radiance$children;
 
         public List<BakedModel> radiance$children() {
             if (radiance$children == null)

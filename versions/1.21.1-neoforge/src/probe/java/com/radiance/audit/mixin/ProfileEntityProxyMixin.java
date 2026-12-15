@@ -6,12 +6,13 @@ import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.radiance.api.render.RenderSpace;
 import com.radiance.audit.FrameProfiler;
 import com.radiance.audit.FrameTimings.Stage;
+import com.radiance.audit.MovingModelsProbe;
+import com.radiance.audit.ParticleSheetProbe;
 import com.radiance.client.constant.Constants;
 import com.radiance.client.proxy.world.EntityProxy;
 import com.radiance.client.proxy.world.EntityProxy.EntityRenderDataList;
 import com.radiance.client.vertex.StorageVertexConsumerProvider;
 import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
-import java.nio.ByteBuffer;
 import java.util.List;
 import java.util.SortedSet;
 import net.minecraft.client.Camera;
@@ -69,6 +70,8 @@ public abstract class ProfileEntityProxyMixin {
         com.radiance.audit.ProducerCensus.produced(provider, data, first);
         com.radiance.audit.InstanceInputCensus.produced(provider, data, first);
         com.radiance.audit.PartModelProbe.captured(hash, data, first);
+        if (MovingModelsProbe.LINES) MovingModelsProbe.lines(data, first);
+        if (ParticleSheetProbe.ACTIVE) ParticleSheetProbe.produced(data, first);
     }
 
     @WrapOperation(
@@ -77,7 +80,7 @@ public abstract class ProfileEntityProxyMixin {
                     @At(
                             value = "INVOKE",
                             target =
-                                    "Lcom/radiance/client/render/MaterialFaces;captureSnapshot(Lnet/minecraft/client/renderer/RenderType;)Lcom/radiance/render/contract/DrawStateSnapshot;"))
+                                    "Lcom/radiance/client/render/MaterialFaces;drawState(Lnet/minecraft/client/renderer/RenderType;)Lcom/radiance/render/contract/DrawStateSnapshot;"))
     private static com.radiance.render.contract.DrawStateSnapshot audit$faces(
             RenderType layer, Operation<com.radiance.render.contract.DrawStateSnapshot> original) {
         try (var census = com.radiance.audit.ProducerCensus.face(layer);
@@ -91,9 +94,12 @@ public abstract class ProfileEntityProxyMixin {
             at =
                     @At(
                             value = "INVOKE",
-                            target = "Ljava/util/function/IntFunction;apply(I)Ljava/lang/Object;"))
-    private static Object audit$allocate(
-            java.util.function.IntFunction<?> allocator, int bytes, Operation<Object> original) {
+                            target =
+                                    "Lcom/radiance/client/world/EntitySubmissionBuffers;allocate(I)Ljava/nio/ByteBuffer;"))
+    private static java.nio.ByteBuffer audit$allocate(
+            com.radiance.client.world.EntitySubmissionBuffers allocator,
+            int bytes,
+            Operation<java.nio.ByteBuffer> original) {
         try (var ignored = FrameProfiler.span(Stage.GEOMETRY_ALLOCATE)) {
             return original.call(allocator, bytes);
         }
@@ -125,13 +131,6 @@ public abstract class ProfileEntityProxyMixin {
         }
     }
 
-    @WrapMethod(method = "freeDirectBuffer")
-    private static void audit$free(ByteBuffer buffer, Operation<Void> original) {
-        try (var ignored = FrameProfiler.span(Stage.GEOMETRY_FREE)) {
-            original.call(buffer);
-        }
-    }
-
     @WrapMethod(method = "closeBuiltBuffers")
     private static void audit$closeBuffers(EntityRenderDataList data, Operation<Void> original) {
         try (var ignored = FrameProfiler.span(Stage.GEOMETRY_CLOSE)) {
@@ -156,6 +155,7 @@ public abstract class ProfileEntityProxyMixin {
             boolean canDrawEntityOutlines,
             Operation<Void> original) {
         FrameProfiler.entities(renderedEntities.size());
+        if (MovingModelsProbe.ACTIVE) MovingModelsProbe.before(renderedEntities);
         try (var ignored = FrameProfiler.span(Stage.ENTITIES)) {
             original.call(
                     camera,
@@ -164,6 +164,7 @@ public abstract class ProfileEntityProxyMixin {
                     tickCounter,
                     canDrawEntityOutlines);
         }
+        if (MovingModelsProbe.ACTIVE) MovingModelsProbe.after();
     }
 
     @WrapMethod(method = "renderEntityAtOrigin")
@@ -257,7 +258,9 @@ public abstract class ProfileEntityProxyMixin {
     private static void audit$queueParticleRebuild(
             Camera camera, float tickDelta, Operation<Void> original) {
         try (var ignored = FrameProfiler.span(Stage.PARTICLES)) {
-            original.call(camera, tickDelta);
+            if (ParticleSheetProbe.ACTIVE)
+                ParticleSheetProbe.render(() -> original.call(camera, 1f));
+            else original.call(camera, tickDelta);
         }
     }
 

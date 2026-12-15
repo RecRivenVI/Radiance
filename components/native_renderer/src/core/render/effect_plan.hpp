@@ -7,8 +7,7 @@
 #include <cmath>
 enum OverlayPostPipelineType {
     BLUR,
-    DIAGRAM,
-    CREEPER,
+    CREEPER = 2,
     SPIDER,
     INVERT,
     SPIDER_BLUR_MAIN_H15,
@@ -53,7 +52,7 @@ inline void validate(const Plan &plan) {
         if (!size.divisorX || !size.divisorY) throw std::invalid_argument("Invalid effect image size");
     for (const auto &pass : plan.passes) {
         if (pass.output == 0 || pass.output >= available.size() || pass.inputs.empty() || pass.inputs.size() > 3 ||
-            (pass.program < MAX_OVERLAY_POST_PIPELINE_TYPE && pass.program == DIAGRAM) ||
+            (pass.program == 1 || pass.program >= MAX_OVERLAY_POST_PIPELINE_TYPE) ||
             (pass.filter != Filter::Nearest && pass.filter != Filter::Linear))
             throw std::invalid_argument("Invalid screen effect program/target");
         for (auto input : pass.inputs)

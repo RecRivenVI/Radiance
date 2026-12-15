@@ -5,54 +5,13 @@
 #include "core/logging.hpp"
 #include "core/world_pipeline/scene_service.hpp"
 #include "core/render/path_tracing_scene.hpp"
+#include "core/render/hit_groups.hpp"
 #include "core/render/render_framework.hpp"
 
 #include <cstdlib>
 #include <string_view>
 
 namespace mcvr::world {
-namespace {
-
-    constexpr const char *kOutlineHitGroupNames[] = {
-        "priority_outline",
-        "priority_outline_black",
-        "priority_outline_dark_blue",
-        "priority_outline_dark_green",
-        "priority_outline_dark_aqua",
-        "priority_outline_dark_red",
-        "priority_outline_dark_purple",
-        "priority_outline_gold",
-        "priority_outline_gray",
-        "priority_outline_dark_gray",
-        "priority_outline_blue",
-        "priority_outline_green",
-        "priority_outline_aqua",
-        "priority_outline_red",
-        "priority_outline_light_purple",
-        "priority_outline_yellow",
-        "simulated:lock",
-    };
-
-    constexpr const char *kTextRegularGroups[] = {
-        "text",
-        "text_intensity",
-        "text_see_through",
-        "text_intensity_see_through",
-        "text_polygon_offset",
-        "text_intensity_polygon_offset",
-    };
-
-    constexpr const char *kTextBackgroundGroups[] = {
-        "text_background",
-        "text_background_see_through",
-    };
-
-    constexpr const char *kTransparentOnlyGroups[] = {
-        "lightning", "beacon_beam", "entity_translucent_emissive", "energy_swirl", "dragon_rays", "crumbling",
-    };
-
-} // namespace
-
 StageIOContract PrimaryHitStage::ioContract() {
     return {
         .name = "primary_hit",
@@ -70,7 +29,6 @@ StageIOContract PrimaryHitStage::ioContract() {
                    "out:first_hit_specular",
                    "out:first_hit_clear",
                    "out:first_hit_base_emission",
-                   "out:fog_image",
                    "out:first_hit_refraction",
                    "out:reflection_guide",
                    "out:reflection_motion_depth",
@@ -112,7 +70,7 @@ std::vector<HitGroupSpec> PrimaryHitStage::defaultHitGroups(const std::filesyste
     const auto textRahit = worldDir / "text.rahit";
 
     std::vector<HitGroupSpec> groups;
-    groups.reserve(variant == HitGroupVariant::PriorityGeometry ? 40 : 23);
+    groups.reserve(hitgroups::builtinNames.size());
 
     groups.push_back({"default", defRchit, defRahit, std::nullopt, priorityMap()});
     groups.push_back({"entity_solid_z_offset_forward", defRchit, defRahit, std::nullopt,
@@ -123,8 +81,6 @@ std::vector<HitGroupSpec> PrimaryHitStage::defaultHitGroups(const std::filesyste
         {"end_gateway", worldDir / "end_gateway.rchit", worldDir / "end_gateway.rahit", std::nullopt, priorityMap()});
     groups.push_back(
         {"end_portal", worldDir / "end_portal.rchit", worldDir / "end_portal.rahit", std::nullopt, priorityMap()});
-    groups.push_back(
-        {"water_mask", worldDir / "water_mask.rchit", worldDir / "water_mask.rahit", std::nullopt, priorityMap()});
 
     if (isPriority) {
         groups.push_back({"world_no_reflect", defRchit, defRahit, std::nullopt, priorityMap()});
@@ -136,23 +92,12 @@ std::vector<HitGroupSpec> PrimaryHitStage::defaultHitGroups(const std::filesyste
                           {{"RADIANCE_COVERAGE_CAPTURE", "0"}}});
     }
 
-    for (const char *name : kTextRegularGroups) {
-        groups.push_back({name, defRchit, textRahit, std::nullopt, priorityMap()});
-    }
-    for (const char *name : kTextBackgroundGroups) {
-        std::unordered_map<std::string, std::string> defs;
-        if (isPriority) { defs["MCVR_PRIORITY_LAYER"] = "2"; }
-        groups.push_back({name, defRchit, textRahit, std::nullopt, std::move(defs)});
-    }
-    for (const char *name : kTransparentOnlyGroups) {
-        groups.push_back({name, transRchit, transRahit, std::nullopt, priorityMap()});
-    }
-
-    if (variant == HitGroupVariant::PriorityGeometry) {
-        for (const char *name : kOutlineHitGroupNames) {
-            groups.push_back({name, defRchit, defRahit, std::nullopt, {{"MCVR_PRIORITY_LAYER", "1"}}});
-        }
-    }
+    groups.push_back({"text", defRchit, textRahit, std::nullopt, priorityMap()});
+    std::unordered_map<std::string, std::string> background;
+    if (isPriority) background["MCVR_PRIORITY_LAYER"] = "2";
+    groups.push_back({"text_background", defRchit, textRahit, std::nullopt, std::move(background)});
+    groups.push_back({"transparent_only", transRchit, transRahit, std::nullopt, priorityMap()});
+    groups.push_back({"priority_outline", defRchit, defRahit, std::nullopt, priorityMap()});
 
     groups.push_back({"world_layers", worldDir / "layered_surface.rchit", worldDir / "layered_surface.rahit",
                       std::nullopt, priorityMap()});
@@ -304,9 +249,7 @@ void PrimaryHitStage::record(const StageFrameContext &frame,
     resources.resetGuideWork(frame);
 
     const uint32_t f = frame.frameIndex;
-    scene->setupHitGroupSbt(worldPass_.hitGroupNameToIndex, worldPass_.fallbackHitGroupIndex,
-                            worldPass_.shadowHitGroupIndex, worldPass_.hitGroupLayouts.at(f), frame.commandBuffer,
-                            nullptr, worldPass_.sbts.at(f), name);
+    scene->observeStaticHitSbt();
 
     resources.transition(frame,
                          {WorldResourceId::TransLut, WorldResourceId::SkyCube, WorldResourceId::CloudBasicNoise,
@@ -327,7 +270,6 @@ void PrimaryHitStage::record(const StageFrameContext &frame,
                           WorldResourceId::OutFirstHitSpecular,
                           WorldResourceId::OutFirstHitClear,
                           WorldResourceId::OutFirstHitBaseEmission,
-                          WorldResourceId::OutFogImage,
                           WorldResourceId::OutFirstHitRefraction,
                           WorldResourceId::OutReflectionGuide,
                           WorldResourceId::OutReflectionMotionDepth,
@@ -360,9 +302,7 @@ void PrimaryHitStage::record(const StageFrameContext &frame,
     frame.commandBuffer->raytracing(worldPass_.sbts.at(f), frame.renderWidth, frame.renderHeight, 1);
 }
 
-void PrimaryHitStage::releaseWorldScene() {
-    for (auto &layout : worldPass_.hitGroupLayouts) { layout.reset(); }
-}
+void PrimaryHitStage::releaseWorldScene() {}
 
 void PrimaryHitStage::preClose() {
     worldPass_ = {};

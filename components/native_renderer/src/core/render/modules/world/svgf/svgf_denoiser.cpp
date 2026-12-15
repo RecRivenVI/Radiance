@@ -1,3 +1,4 @@
+#include "core/vulkan/image_sync.hpp"
 #include "core/logging.hpp"
 #include "svgf_denoiser.hpp"
 #include "core/render/renderer.hpp"
@@ -518,15 +519,11 @@ void SvgfDenoiser::denoise(std::shared_ptr<vk::CommandBuffer> commandBuffer,
 
     auto transition = [&](const std::shared_ptr<vk::DeviceLocalImage> &img, bool discard = false) {
         if (!img) return;
-        VkImageMemoryBarrier barrier = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-        barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT;
-        barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-        barrier.oldLayout = discard ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_GENERAL;
-        barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-        barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        barrier.image = img->vkImage();
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0,
-                             nullptr, 0, nullptr, 1, &barrier);
+        vk::recordImageBarrier(
+            cmd, vk::imageBarrierFrom(img, discard ? VK_IMAGE_LAYOUT_UNDEFINED : img->imageLayout(),
+                                      VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                                      VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT));
+        img->imageLayout() = VK_IMAGE_LAYOUT_GENERAL;
     };
 
     // Transition Resources (Keep content for inputs)

@@ -20,15 +20,59 @@ struct SceneTable {
     struct Segment {
         std::span<const std::byte> bytes;
         std::shared_ptr<const void> owner;
+        size_t offset = SIZE_MAX;
     };
     struct Directory {
+        struct Block {
+            size_t offset;
+            std::shared_ptr<const Directory> directory;
+        };
+        struct Range {
+            size_t offset, bytes;
+        };
         std::vector<Segment> segments;
+        std::vector<Block> blocks;
+        std::vector<Range> occupied;
         size_t bytes = 0;
+        void range(size_t offset, size_t count) {
+            if (!count) return;
+            if (!occupied.empty() && occupied.back().offset + occupied.back().bytes == offset)
+                occupied.back().bytes += count;
+            else
+                occupied.push_back({offset, count});
+        }
         void add(Segment segment) {
             if (!segment.owner) throw std::invalid_argument("Unowned scene directory segment");
-            if (segment.bytes.size() > SIZE_MAX - bytes) throw std::length_error("Scene directory size overflow");
+            if (segment.offset == SIZE_MAX) segment.offset = bytes;
+            if (segment.offset < bytes) throw std::invalid_argument("Overlapping scene directory segment");
+            if (segment.bytes.size() > SIZE_MAX - segment.offset)
+                throw std::length_error("Scene directory size overflow");
+            bytes = segment.offset + segment.bytes.size();
+            range(segment.offset, segment.bytes.size());
             segments.push_back(std::move(segment));
-            bytes += segments.back().bytes.size();
+        }
+        void addDirectory(std::shared_ptr<const Directory> directory, size_t offset = SIZE_MAX) {
+            if (!directory || directory.get() == this) throw std::invalid_argument("Invalid nested scene directory");
+            if (offset == SIZE_MAX) offset = bytes;
+            if (offset < bytes) throw std::invalid_argument("Overlapping scene directory block");
+            if (directory->bytes > SIZE_MAX - offset) throw std::length_error("Scene directory block overflow");
+            bytes = offset + directory->bytes;
+            for (const auto &part : directory->occupied) range(offset + part.offset, part.bytes);
+            blocks.push_back({offset, std::move(directory)});
+        }
+        template <class Visit>
+        void each(Visit &&visit, size_t base = 0) const {
+            for (const auto &segment : segments)
+                if (!segment.bytes.empty()) visit(base + segment.offset, segment.bytes, segment.owner);
+            for (const auto &block : blocks) block.directory->each(visit, base + block.offset);
+        }
+        size_t storageBytes() const {
+            return sizeof(*this) + segments.capacity() * sizeof(Segment) + blocks.capacity() * sizeof(Block) +
+                   occupied.capacity() * sizeof(Range);
+        }
+        void reserve(size_t extent) {
+            if (extent < bytes) throw std::invalid_argument("Scene directory reservation overlaps data");
+            bytes = extent;
         }
     };
     std::span<const std::byte> prefix, constant, suffix;
@@ -45,13 +89,18 @@ struct SceneTable {
             if (!bytes.empty()) visit(offset, bytes, retained);
             offset += bytes.size();
         };
-        if (includeLeading && leading)
-            for (const auto &segment : leading->segments) part(segment.bytes, segment.owner);
+        const auto parts = [&](const auto &directory) {
+            if (!directory) return;
+            const size_t base = offset;
+            if (directory->bytes > SIZE_MAX - base) throw std::length_error("Scene table size overflow");
+            directory->each(visit, base);
+            offset = base + directory->bytes;
+        };
+        if (includeLeading) parts(leading);
         part(prefix, {});
         part(constant, owner);
         for (const auto &segment : segments) part(segment.bytes, segment.owner);
-        if (directory)
-            for (const auto &segment : directory->segments) part(segment.bytes, segment.owner);
+        parts(directory);
         part(suffix, {});
     }
 
@@ -97,6 +146,7 @@ struct SceneTablePatch {
     std::vector<Upload> uploads;
     size_t uploadBytes = 0;
     size_t residentBytes = 0;
+    size_t examinedSegments = 0;
     bool inPlace = false;
     void copy(size_t source, size_t target, size_t bytes) {
         if (!copies.empty() && copies.back().source + copies.back().bytes == source &&
@@ -159,36 +209,82 @@ class SceneTableCache {
             for (const auto &segment : data.segments) check(segment.bytes, segment.owner);
             return same && index == segments.size();
         }
+        static void patchDirectory(SceneTablePatch &result,
+                                   const std::shared_ptr<const SceneTable::Directory> &previous,
+                                   const std::shared_ptr<const SceneTable::Directory> &next,
+                                   size_t sourceBase = 0,
+                                   size_t targetBase = 0) {
+            if (!next) return;
+            if (previous == next) {
+                for (const auto &range : next->occupied)
+                    result.copy(sourceBase + range.offset, targetBase + range.offset, range.bytes);
+                return;
+            }
+            // A changing dynamic child must not flatten or index the immutable
+            // static child. Its occupied ranges already exclude sparse holes.
+            if (next->segments.empty() && (!previous || previous->segments.empty())) {
+                for (size_t i = 0; i < next->blocks.size(); ++i) {
+                    const auto &block = next->blocks[i];
+                    const SceneTable::Directory::Block *old = nullptr;
+                    if (previous) {
+                        for (const auto &candidate : previous->blocks)
+                            if (candidate.directory == block.directory) {
+                                old = &candidate;
+                                break;
+                            }
+                        if (!old && i < previous->blocks.size()) old = &previous->blocks[i];
+                    }
+                    patchDirectory(result, old ? old->directory : nullptr, block.directory,
+                                   old ? sourceBase + old->offset : 0, targetBase + block.offset);
+                }
+                return;
+            }
+            using Key = std::tuple<const void *, const void *, size_t>;
+            std::map<Key, size_t> oldSegments;
+            if (previous)
+                previous->each([&](size_t offset, auto bytes, const auto &owner) {
+                    ++result.examinedSegments;
+                    oldSegments.emplace(Key{owner.get(), bytes.data(), bytes.size()}, sourceBase + offset);
+                });
+            next->each([&](size_t offset, auto bytes, const auto &owner) {
+                ++result.examinedSegments;
+                const auto found = oldSegments.find(Key{owner.get(), bytes.data(), bytes.size()});
+                if (found != oldSegments.end())
+                    result.copy(found->second, targetBase + offset, bytes.size());
+                else {
+                    result.uploads.push_back({targetBase + offset, bytes});
+                    result.uploadBytes += bytes.size();
+                }
+            });
+        }
         SceneTablePatch patch(const SceneTable &data) const {
             SceneTablePatch result;
+            using Key = std::tuple<const void *, const void *, size_t>;
             const auto upload = [&](size_t target, auto bytes) {
                 result.uploads.push_back({target, bytes});
                 result.uploadBytes += bytes.size();
             };
             const size_t oldLeading = leading ? leading->bytes : 0;
             const size_t newLeading = data.leading ? data.leading->bytes : 0;
-            if (data.leading) {
-                if (data.leading == leading) {
-                    result.copy(0, 0, newLeading);
-                } else {
-                    size_t offset = 0;
-                    size_t oldOffset = 0;
-                    for (size_t i = 0; i < data.leading->segments.size(); ++i) {
-                        const auto &next = data.leading->segments[i];
-                        if (leading && i < leading->segments.size()) {
-                            const auto &old = leading->segments[i];
-                            if (old.owner == next.owner && old.bytes.data() == next.bytes.data() &&
-                                old.bytes.size() == next.bytes.size())
-                                result.copy(oldOffset, offset, next.bytes.size());
-                            else
-                                upload(offset, next.bytes);
-                            oldOffset += old.bytes.size();
-                        } else {
-                            upload(offset, next.bytes);
-                        }
-                        offset += next.bytes.size();
+            patchDirectory(result, leading, data.leading);
+            if (!directory && !data.directory && segments.empty() && data.segments.empty() && data.constant.empty()) {
+                const auto pages = [&](size_t source, size_t target, std::span<const std::byte> previous,
+                                       std::span<const std::byte> next) {
+                    constexpr size_t pageBytes = 4096;
+                    for (size_t first = 0; first < next.size();) {
+                        const auto count = std::min(pageBytes, next.size() - first);
+                        const auto row = next.subspan(first, count);
+                        if (first <= previous.size() && count <= previous.size() - first &&
+                            equal(previous.subspan(first, count), row))
+                            result.copy(source + first, target + first, count);
+                        else
+                            upload(target + first, row);
+                        first += count;
                     }
-                }
+                };
+                pages(oldLeading, newLeading, prefix, data.prefix);
+                pages(oldLeading + prefix.size(), newLeading + data.prefix.size(), suffix, data.suffix);
+                return result;
             }
             // A published directory is immutable. Rebase its contiguous GPU
             // range directly instead of rebuilding/searching a page map when
@@ -204,11 +300,11 @@ class SceneTableCache {
                 const size_t oldStatic = oldLeading + prefix.size();
                 const size_t newStatic = newLeading + data.prefix.size();
                 ends(oldLeading, newLeading, std::span(prefix), data.prefix);
-                if (directory->bytes) result.copy(oldStatic, newStatic, directory->bytes);
+                for (const auto &range : directory->occupied)
+                    result.copy(oldStatic + range.offset, newStatic + range.offset, range.bytes);
                 ends(oldStatic + directory->bytes, newStatic + directory->bytes, std::span(suffix), data.suffix);
                 return result;
             }
-            using Key = std::tuple<const void *, const void *, size_t>;
             std::map<Key, size_t> previous;
             size_t offset = oldLeading + prefix.size();
             auto add = [&](const auto &segment) {
@@ -216,8 +312,13 @@ class SceneTableCache {
                 offset += segment.bytes.size();
             };
             for (const auto &segment : segments) add(segment);
-            if (directory)
-                for (const auto &segment : directory->segments) add(segment);
+            if (directory) {
+                const auto base = offset;
+                directory->each([&](size_t target, auto bytes, const auto &owner) {
+                    previous.emplace(Key{owner.get(), bytes.data(), bytes.size()}, base + target);
+                });
+                offset += directory->bytes;
+            }
             const auto oldSuffixOffset = offset;
             const auto suffixOffset = data.size() - data.suffix.size();
             data.each(

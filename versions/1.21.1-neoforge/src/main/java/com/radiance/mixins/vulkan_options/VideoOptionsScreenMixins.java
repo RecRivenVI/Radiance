@@ -102,15 +102,7 @@ public class VideoOptionsScreenMixins extends GameOptionsScreenMixins {
                             }
                         });
 
-        OptionInstance<Boolean> enableVsync =
-                OptionInstance.createBoolean(
-                        "options.vsync",
-                        Options.vsync,
-                        value -> {
-                            if (Minecraft.getInstance().getWindow() != null) {
-                                Options.setVsync(value, true);
-                            }
-                        });
+        OptionInstance<Boolean> enableVsync = options.enableVsync();
 
         OptionInstance<Integer> chunkBuildingBatchSize =
                 new OptionInstance<>(

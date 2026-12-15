@@ -54,7 +54,6 @@ public class StorageVertexConsumerProvider extends MultiBufferSource.BufferSourc
     long rigidInstance;
     public Object sourceOwner;
     public Object blockEntityStableInputs;
-    public boolean blockEntityHasDistanceOnlyVisibility;
     private boolean declaredLocalModels;
 
     enum Domain {
@@ -88,20 +87,16 @@ public class StorageVertexConsumerProvider extends MultiBufferSource.BufferSourc
     String partProducer;
     long partHistoryDomain;
     boolean takeoverItemFrame;
-    private boolean takeoverStaticState;
 
     public void takeoverItemFrame(boolean value) {
         takeoverItemFrame = value;
     }
 
-    public void takeoverStaticState(boolean value) {
-        takeoverStaticState = value;
-    }
-
     PartState partState;
+    BoundPartCapture collecting;
 
     static final class PartState {
-        final Map<Object, Integer> occurrences = new java.util.IdentityHashMap<>();
+        final Map<Object, Integer> occurrences = new java.util.IdentityHashMap<>(8);
     }
 
     PartState partState() {
@@ -119,7 +114,6 @@ public class StorageVertexConsumerProvider extends MultiBufferSource.BufferSourc
         rigidInstance = Integer.toUnsignedLong(instance);
         partProducer = producer;
         size = 0;
-        takeoverStaticState = true;
     }
 
     public boolean rigidBakedEnabled() {
@@ -142,13 +136,6 @@ public class StorageVertexConsumerProvider extends MultiBufferSource.BufferSourc
     public void enablePartModels(Object owner, Object renderer, boolean blockEntity) {
         sourceOwner = owner;
         if (blockEntity) {
-            blockEntityHasDistanceOnlyVisibility =
-                    renderer
-                                    instanceof
-                                    net.minecraft.client.renderer.blockentity.BlockEntityRenderer<?>
-                                            ber
-                            && com.radiance.adapter.vanilla.VanillaBlockReplacement.distanceOnly(
-                                    ber);
             // Declared third-party templates are opt-in at their real producer. Enabling this
             // consumer does not qualify arbitrary renderer/model callbacks for vanilla capture.
             long identity = PartModelCapture.blockOwner(owner);
@@ -193,7 +180,7 @@ public class StorageVertexConsumerProvider extends MultiBufferSource.BufferSourc
         return rigidDraws != null && !rigidDraws.isEmpty();
     }
 
-    protected final Map<RenderType, VertexConsumer> pending = new LinkedHashMap<>();
+    protected final Map<RenderType, VertexConsumer> pending = new LinkedHashMap<>(4);
     protected final java.util.List<ByteBufferBuilder> allocated = new java.util.ArrayList<>();
     private final java.util.List<Map.Entry<RenderType, VertexConsumer>> completedBatches =
             new java.util.ArrayList<>();
@@ -202,6 +189,7 @@ public class StorageVertexConsumerProvider extends MultiBufferSource.BufferSourc
             drawStates;
 
     private int size = 0;
+    private static final boolean COMPACT_SOURCE = Boolean.getBoolean("radiance.compactVertices");
     private final float defaultAlbedoEmission;
     private com.radiance.render.contract.SourceEmission.Role surfaceRole =
             com.radiance.render.contract.SourceEmission.Role.ORDINARY;
@@ -219,7 +207,7 @@ public class StorageVertexConsumerProvider extends MultiBufferSource.BufferSourc
     }
 
     private com.radiance.render.contract.LineContract.SourceKey lineSource =
-            com.radiance.client.render.LineSources.ENTITY;
+            com.radiance.api.render.LineSources.ENTITY;
     private com.radiance.render.contract.LineContract.WidthPolicy lineWidthPolicy =
             com.radiance.render.contract.LineContract.WidthPolicy.ORDINARY;
 
@@ -240,10 +228,10 @@ public class StorageVertexConsumerProvider extends MultiBufferSource.BufferSourc
 
     public void debugLines(com.radiance.render.contract.LineContract.SourceKey source) {
         lineWidthPolicy = com.radiance.render.contract.LineContract.WidthPolicy.DEBUG;
-        if (lineSource.equals(com.radiance.client.render.LineSources.ENTITY)) lineSource = source;
+        if (lineSource.equals(com.radiance.api.render.LineSources.ENTITY)) lineSource = source;
         for (var entry : getLayerBatches()) {
             if (entry.getValue() instanceof CapturedLineVertexConsumer line) {
-                if (line.source.equals(com.radiance.client.render.LineSources.ENTITY))
+                if (line.source.equals(com.radiance.api.render.LineSources.ENTITY))
                     line.source = source;
                 line.widthPolicy = lineWidthPolicy;
                 line.emission = 1;
@@ -278,7 +266,7 @@ public class StorageVertexConsumerProvider extends MultiBufferSource.BufferSourc
         VertexConsumer vertexConsumer = this.pending.get(renderLayer);
 
         if (vertexConsumer instanceof CapturedLineVertexConsumer line
-                && (!line.source.equals(com.radiance.client.render.LineSources.current(lineSource))
+                && (!line.source.equals(com.radiance.api.render.LineSources.current(lineSource))
                         || !renderLayer.canConsolidateConsecutiveGeometry())) {
             seal(renderLayer);
             vertexConsumer = null;
@@ -312,7 +300,7 @@ public class StorageVertexConsumerProvider extends MultiBufferSource.BufferSourc
             } else if (CapturedLineVertexConsumer.supports(drawMode, vertexFormat)) {
                 var lines =
                         new CapturedLineVertexConsumer(allocateBuffer(), drawMode, vertexFormat);
-                lines.source = com.radiance.client.render.LineSources.current(lineSource);
+                lines.source = com.radiance.api.render.LineSources.current(lineSource);
                 lines.widthPolicy = lineWidthPolicy;
                 lines.emission = defaultAlbedoEmission;
                 vertexConsumer = lines;
@@ -335,11 +323,14 @@ public class StorageVertexConsumerProvider extends MultiBufferSource.BufferSourc
                 : PBRVertexConsumer.dynamic(
                         allocator,
                         renderLayer,
-                        Boolean.getBoolean("radiance.compactVertices")
-                                && !com.radiance.client.render.RasterPreviewScope.active());
+                        COMPACT_SOURCE && !com.radiance.api.render.RasterPreviewScope.active());
     }
 
     public java.util.Collection<Map.Entry<RenderType, VertexConsumer>> getLayerBatches() {
+        if (pending.isEmpty())
+            return completedBatches.isEmpty()
+                    ? java.util.List.of()
+                    : java.util.Collections.unmodifiableList(completedBatches);
         if (completedBatches.isEmpty()) return pending.entrySet();
         var result = new java.util.ArrayList<>(completedBatches);
         result.addAll(pending.entrySet());
@@ -347,25 +338,38 @@ public class StorageVertexConsumerProvider extends MultiBufferSource.BufferSourc
     }
 
     protected com.radiance.render.contract.DrawStateSnapshot captureDrawState(RenderType layer) {
-        if (takeoverStaticState) {
-            var state = com.radiance.client.render.StaticDrawStates.capture(layer);
-            if (state != null) return state;
-        }
-        return com.radiance.client.render.MaterialFaces.captureSnapshot(layer);
+        return com.radiance.client.render.MaterialFaces.drawState(layer);
     }
 
     public com.radiance.render.contract.DrawStateSnapshot drawState(VertexConsumer consumer) {
+        if (closed) return null;
+        if (consumer instanceof PBRVertexConsumer pbr && pbr.allocatorOwner == this)
+            return pbr.sealedState;
         return drawStates == null ? null : drawStates.get(consumer);
     }
 
     private void seal(RenderType layer) {
         VertexConsumer consumer = pending.get(layer);
         if (consumer == null) return;
+        if (collecting != null) collecting.flush();
         // Capture before moving ownership: failed callbacks leave the live batch closable.
         var state = captureDrawState(layer);
-        if (drawStates == null) drawStates = new java.util.IdentityHashMap<>();
-        drawStates.put(consumer, state);
-        completedBatches.add(Map.entry(layer, consumer));
+        if (consumer instanceof PBRVertexConsumer pbr && pbr.allocatorOwner == this) {
+            // Retained parts still consume the state of their exact flush, even with no raw
+            // vertices.
+            pbr.sealedState = state;
+            // A locally bound layer can own no streamed vertices and still precede another
+            // layer (e.g. a held item). Its position in the publication must survive sealing.
+            if (consumer.getClass() == PBRVertexConsumer.class
+                    && pbr.getVertexCount() == 0
+                    && !hasCapturedRigidModels()) {
+                pbr.endNullable();
+            } else completedBatches.add(Map.entry(layer, consumer));
+        } else {
+            if (drawStates == null) drawStates = new java.util.IdentityHashMap<>(4);
+            drawStates.put(consumer, state);
+            completedBatches.add(Map.entry(layer, consumer));
+        }
         pending.remove(layer);
         if (lastLayer == layer) lastLayer = null;
     }
@@ -381,7 +385,9 @@ public class StorageVertexConsumerProvider extends MultiBufferSource.BufferSourc
 
     @Override
     public void endBatch() {
-        for (var layer : java.util.List.copyOf(pending.keySet())) seal(layer);
+        if (pending.isEmpty()) return;
+        if (lastLayer != null && pending.size() == 1) seal(lastLayer);
+        else for (var layer : java.util.List.copyOf(pending.keySet())) seal(layer);
     }
 
     @Override

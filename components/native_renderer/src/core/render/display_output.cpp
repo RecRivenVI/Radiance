@@ -1,3 +1,4 @@
+#include "core/vulkan/image_sync.hpp"
 #include "core/render/pipeline.hpp"
 #include "core/render/modules/world/tone_mapping/tone_mapping_module.hpp"
 #include "core/diagnostics/ponder_capture.hpp"
@@ -86,16 +87,8 @@ std::shared_ptr<vk::DeviceLocalImage> DisplayOutput::encode(Framework &f,
     }
     slot.table->bindSamplerImage(sampler_, source, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 0, 0);
     auto transition = [&](auto image, VkImageLayout next) {
-        cmd->barriersBufferImage({}, {{.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                                       .srcAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-                                       .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                                       .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-                                       .oldLayout = image->imageLayout(),
-                                       .newLayout = next,
-                                       .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                                       .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                                       .image = image,
-                                       .subresourceRange = vk::wholeColorSubresourceRange}});
+        cmd->barriersBufferImage({}, {vk::imageBarrierFrom(image, image->imageLayout(), next, VK_PIPELINE_STAGE_2_NONE,
+                                                           VK_ACCESS_2_NONE, vk::wholeColorSubresourceRange)});
         image->imageLayout() = next;
     };
     transition(source, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -113,7 +106,14 @@ std::shared_ptr<vk::DeviceLocalImage> DisplayOutput::encode(Framework &f,
     if (role == 0) {
         if (auto capture = mcvr::diagnostics::PonderCapture::begin(f.shared_from_this(), Renderer::instance().buffers(),
                                                                    "DISPLAY")) {
+            // Leave a cropped burst unsealed on resize. Its completion marker
+            // must not validate a frame outside the requested viewport.
+            if (capture->canvas.frames && !capture->canvas.fits(source->width(), source->height())) return slot.image;
             capture->copy(f.shared_from_this(), cmd, "display-canvas", source);
+            if (capture->canvas.frames) {
+                capture->sealCommands(cmd);
+                return slot.image;
+            }
             capture->copy(f.shared_from_this(), cmd, "display-encoded", slot.image);
             auto context = f.pipeline()->acquirePipelineContext(f.contexts()[frame]);
             if (context->worldPipelineContext)

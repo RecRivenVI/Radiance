@@ -1,6 +1,7 @@
 package com.radiance.client.gui;
 
 import com.radiance.client.pipeline.Pipeline;
+import com.radiance.client.pipeline.ShaderPackRepository;
 import java.util.ArrayList;
 import java.util.List;
 import net.minecraft.ChatFormatting;
@@ -30,9 +31,12 @@ public class ShaderPackScreen extends Screen {
     private final List<Pipeline.ShaderPackChoice> entries = new ArrayList<>();
     private ShaderPackListWidget shaderPackList;
 
-    public ShaderPackScreen(Screen parent) {
+    private final Pipeline.Editor editor;
+
+    ShaderPackScreen(Screen parent, Pipeline.Editor editor) {
         super(Component.translatable(TITLE));
         this.parent = parent;
+        this.editor = editor;
     }
 
     @Override
@@ -59,7 +63,8 @@ public class ShaderPackScreen extends Screen {
                                 Component.translatable(SHADER_SETTINGS),
                                 button ->
                                         Minecraft.getInstance()
-                                                .setScreen(new ShaderPackSettingsScreen(this)))
+                                                .setScreen(
+                                                        new ShaderPackSettingsScreen(this, editor)))
                         .bounds(
                                 footerX + FOOTER_BUTTON_WIDTH + FOOTER_BUTTON_GAP,
                                 footerY,
@@ -94,7 +99,7 @@ public class ShaderPackScreen extends Screen {
 
     private Component buildLabel(Pipeline.ShaderPackChoice choice) {
         Component label = parseLegacyFormattedText(choice.displayName());
-        if (Pipeline.isShaderPackActive(choice)) {
+        if (editor.selected(choice)) {
             label = Component.literal("> ").append(label);
         }
         return label;
@@ -148,7 +153,7 @@ public class ShaderPackScreen extends Screen {
             for (Pipeline.ShaderPackChoice choice : entries) {
                 ShaderPackEntry entry = new ShaderPackEntry(choice);
                 this.addEntry(entry);
-                if (Pipeline.isShaderPackActive(choice)) {
+                if (editor.selected(choice)) {
                     this.setSelected(entry);
                 }
             }
@@ -165,7 +170,7 @@ public class ShaderPackScreen extends Screen {
 
         @Override
         public void setSelected(ShaderPackEntry entry) {
-            if (entry != null && !Pipeline.isShaderPackSelectable(entry.choice)) {
+            if (entry != null && entry.unavailable != null) {
                 return;
             }
             super.setSelected(entry);
@@ -174,8 +179,7 @@ public class ShaderPackScreen extends Screen {
         @Override
         public void setFocused(
                 net.minecraft.client.gui.components.events.GuiEventListener focused) {
-            if (focused instanceof ShaderPackEntry entry
-                    && !Pipeline.isShaderPackSelectable(entry.choice)) {
+            if (focused instanceof ShaderPackEntry entry && entry.unavailable != null) {
                 return;
             }
             super.setFocused(focused);
@@ -184,7 +188,7 @@ public class ShaderPackScreen extends Screen {
         @Override
         public boolean mouseClicked(double mouseX, double mouseY, int button) {
             ShaderPackEntry entry = this.getEntryAtPosition(mouseX, mouseY);
-            if (entry != null && !Pipeline.isShaderPackSelectable(entry.choice)) {
+            if (entry != null && entry.unavailable != null) {
                 return true;
             }
             return super.mouseClicked(mouseX, mouseY, button);
@@ -192,14 +196,16 @@ public class ShaderPackScreen extends Screen {
 
         private Component getHoveredTooltip() {
             ShaderPackEntry entry = this.getHovered();
-            return entry == null ? null : entry.getUnavailableReason();
+            return entry == null ? null : entry.unavailable;
         }
 
         class ShaderPackEntry extends ObjectSelectionList.Entry<ShaderPackEntry> {
             private final Pipeline.ShaderPackChoice choice;
+            private final Component unavailable;
 
             ShaderPackEntry(Pipeline.ShaderPackChoice choice) {
                 this.choice = choice;
+                this.unavailable = unavailability();
             }
 
             @Override
@@ -214,7 +220,7 @@ public class ShaderPackScreen extends Screen {
                     int mouseY,
                     boolean hovered,
                     float tickDelta) {
-                int textColor = Pipeline.isShaderPackSelectable(this.choice) ? 0xFFFFFF : 0x9A9A9A;
+                int textColor = unavailable == null ? 0xFFFFFF : 0x9A9A9A;
                 context.drawCenteredString(
                         ShaderPackScreen.this.font,
                         ShaderPackScreen.this.buildLabel(this.choice),
@@ -223,13 +229,15 @@ public class ShaderPackScreen extends Screen {
                         textColor);
             }
 
-            private Component getUnavailableReason() {
+            private Component unavailability() {
                 String translationKey =
-                        Pipeline.getShaderPackUnavailabilityReasonTranslationKey(this.choice);
+                        ShaderPackRepository.getShaderPackUnavailabilityReasonTranslationKey(
+                                this.choice);
                 if (translationKey == null) {
                     return null;
                 }
-                String detail = Pipeline.getShaderPackUnavailabilityReasonDetail(this.choice);
+                String detail =
+                        ShaderPackRepository.getShaderPackUnavailabilityReasonDetail(this.choice);
                 return detail == null
                         ? Component.translatable(translationKey)
                         : Component.translatable(translationKey, detail);
@@ -237,11 +245,11 @@ public class ShaderPackScreen extends Screen {
 
             @Override
             public boolean mouseClicked(double mouseX, double mouseY, int button) {
-                if (!Pipeline.isShaderPackSelectable(this.choice)) {
+                if (unavailable != null) {
                     return true;
                 }
-                Pipeline.setShaderPack(this.choice, false);
-                if (Pipeline.isShaderPackActive(this.choice)) {
+                editor.selectPack(this.choice);
+                if (editor.selected(this.choice)) {
                     ShaderPackListWidget.this.setSelected(this);
                 }
                 return super.mouseClicked(mouseX, mouseY, button);

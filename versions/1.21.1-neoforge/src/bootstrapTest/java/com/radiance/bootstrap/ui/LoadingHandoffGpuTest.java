@@ -31,7 +31,7 @@ class LoadingHandoffGpuTest {
                                 System.getenv()
                                         .getOrDefault(
                                                 "RADIANCE_HANDOFF_OUTPUT",
-                                                "D:/Workspaces/Artifacts/Radiance-SPI-Loading-20260914/handoff-lifecycle"))
+                                                "build/test-artifacts/bootstrap/handoff-lifecycle"))
                         .toAbsolutePath()
                         .normalize();
         Files.createDirectories(output);

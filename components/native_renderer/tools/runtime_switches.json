@@ -1,0 +1,406 @@
+{
+  "RADIANCE_AUDIT_COMPUTED_SURFACES": {
+    "kind": "diagnostic",
+    "owners": [
+      "components/native_renderer/src/core/diagnostics/computed_surface_audit.hpp"
+    ],
+    "purpose": "Existing diagnostic control; its source owner defines the effective value."
+  },
+  "RADIANCE_AUDIT_REFERENCE_BUFFER_SWEEP": {
+    "kind": "diagnostic",
+    "owners": [
+      "components/native_renderer/src/core/render/buffers.cpp"
+    ],
+    "purpose": "Existing diagnostic control; its source owner defines the effective value."
+  },
+  "RADIANCE_A_GPU_TIMELINE": {
+    "kind": "diagnostic",
+    "owners": [
+      "components/native_renderer/src/core/render/render_framework.cpp",
+      "components/native_renderer/src/core/vulkan/device.cpp"
+    ],
+    "purpose": "Existing diagnostic control; its source owner defines the effective value."
+  },
+  "RADIANCE_A_OWNERSHIP_CHECK": {
+    "kind": "diagnostic",
+    "owners": [
+      "components/native_renderer/src/core/render/frame_execution.cpp"
+    ],
+    "purpose": "Existing diagnostic control; its source owner defines the effective value."
+  },
+  "RADIANCE_A_PCL_TRACE": {
+    "kind": "diagnostic",
+    "owners": [
+      "components/native_renderer/src/core/render/streamline_runtime.cpp"
+    ],
+    "purpose": "Existing diagnostic control; its source owner defines the effective value."
+  },
+  "RADIANCE_A_QUERY_PARITY": {
+    "kind": "diagnostic",
+    "owners": [
+      "components/native_renderer/src/core/diagnostics/state_bridge_audit.hpp"
+    ],
+    "purpose": "Existing diagnostic control; its source owner defines the effective value."
+  },
+  "RADIANCE_CAPTURE_CENTER_FRACTION": {
+    "kind": "diagnostic",
+    "owners": [
+      "components/native_renderer/src/core/diagnostics/ponder_capture.hpp"
+    ],
+    "purpose": "Existing diagnostic control; its source owner defines the effective value."
+  },
+  "RADIANCE_CAPTURE_SINGLE_FRAME": {
+    "kind": "diagnostic",
+    "owners": [
+      "components/native_renderer/src/core/diagnostics/ponder_capture.hpp"
+    ],
+    "purpose": "Existing diagnostic control; its source owner defines the effective value."
+  },
+  "RADIANCE_CHUNK_CENSUS": {
+    "kind": "diagnostic",
+    "owners": [
+      "components/native_renderer/src/core/render/chunks.cpp",
+      "components/native_renderer/src/core/render/render_framework.cpp",
+      "components/native_renderer/src/core/render/world.cpp",
+      "components/native_renderer/src/core/render/modules/world/ray_tracing/submodules/world_prepare.cpp"
+    ],
+    "purpose": "Existing diagnostic control; its source owner defines the effective value."
+  },
+  "RADIANCE_CHUNK_PERF": {
+    "kind": "diagnostic",
+    "owners": [
+      "components/native_renderer/src/core/render/chunks.cpp"
+    ],
+    "purpose": "Existing diagnostic control; its source owner defines the effective value."
+  },
+  "RADIANCE_CHUNK_TRACE": {
+    "kind": "diagnostic",
+    "owners": [
+      "components/native_renderer/src/core/render/chunk_trace.hpp"
+    ],
+    "purpose": "Existing diagnostic control; its source owner defines the effective value."
+  },
+  "RADIANCE_CONCORDANT_QUADS": {
+    "kind": "runtime",
+    "owners": [
+      "components/native_renderer/src/core/render/geometry_policy.hpp"
+    ],
+    "purpose": "Existing runtime control; its source owner defines the effective value."
+  },
+  "RADIANCE_CPU_TOPOLOGY_WORKERS": {
+    "kind": "staged",
+    "phase": 2,
+    "default": "0",
+    "owners": [
+      "components/native_renderer/src/core/render/entities.cpp"
+    ],
+    "purpose": "Existing disabled CPU preparation experiment; resolve with the Phase 2 source funnels."
+  },
+  "RADIANCE_CRUMBLING_DIAGNOSTICS": {
+    "kind": "diagnostic",
+    "owners": [
+      "components/native_renderer/src/core/render/modules/world/ray_tracing/submodules/world_prepare.cpp"
+    ],
+    "purpose": "Existing diagnostic control; its source owner defines the effective value."
+  },
+  "RADIANCE_FRAME_INPUT_THROTTLE": {
+    "kind": "runtime",
+    "owners": [
+      "components/native_renderer/src/core/render/render_framework.cpp"
+    ],
+    "purpose": "Existing runtime control; its source owner defines the effective value."
+  },
+  "RADIANCE_FRAME_RECORDING_SLOTS": {
+    "kind": "runtime",
+    "owners": [
+      "components/native_renderer/src/core/render/render_framework.cpp"
+    ],
+    "purpose": "Existing runtime control; its source owner defines the effective value."
+  },
+  "RADIANCE_FRAME_SLOT_DIAGNOSTICS": {
+    "kind": "diagnostic",
+    "owners": [
+      "components/native_renderer/src/core/render/render_framework.cpp"
+    ],
+    "purpose": "Existing diagnostic control; its source owner defines the effective value."
+  },
+  "RADIANCE_GEOMETRY_AUDIT": {
+    "kind": "diagnostic",
+    "owners": [
+      "components/native_renderer/src/core/render/geometry_policy.hpp"
+    ],
+    "purpose": "Existing diagnostic control; its source owner defines the effective value."
+  },
+  "RADIANCE_GEOMETRY_BACKFACES": {
+    "kind": "runtime",
+    "owners": [
+      "components/native_renderer/src/core/render/geometry_policy.hpp"
+    ],
+    "purpose": "Existing runtime control; its source owner defines the effective value."
+  },
+  "RADIANCE_CHUNK_SINGLE_QUEUE": {
+    "kind": "benchmark",
+    "owners": [
+      "components/native_renderer/src/core/render/chunks.cpp"
+    ],
+    "purpose": "Force frame-tail single-queue chunk builds and budgeted BLAS compaction for same-device compatibility and memory comparisons; unset in normal use."
+  },
+  "RADIANCE_GPU_BUILD_BUDGET": {
+    "kind": "runtime",
+    "owners": [
+      "components/native_renderer/src/core/render/chunks.cpp"
+    ],
+    "purpose": "Existing runtime control; its source owner defines the effective value."
+  },
+  "RADIANCE_GS_DEFER_SHADOW_POSITIONS": {
+    "kind": "staged",
+    "phase": 3,
+    "default": "0",
+    "owners": [
+      "components/native_renderer/src/core/world_pipeline/primary_hit_stage.cpp"
+    ],
+    "purpose": "Existing disabled shadow-position decode experiment; assess or retire in Phase 3 GPU work."
+  },
+  "RADIANCE_IMAGE_VA_REPORT": {
+    "kind": "diagnostic",
+    "owners": [
+      "components/native_renderer/src/core/vulkan/device.cpp",
+      "components/native_renderer/src/core/render/modules/world/shader_pack/shader_pack.cpp"
+    ],
+    "purpose": "Existing diagnostic control; its source owner defines the effective value."
+  },
+  "RADIANCE_KEEP_RECONSTRUCTION_ON_LEAVE": {
+    "kind": "benchmark",
+    "owners": [
+      "components/native_renderer/src/core/render/scene_release_policy.hpp"
+    ],
+    "purpose": "Existing leave-attribution comparison; disabled outside explicitly marked isolated test instances."
+  },
+  "RADIANCE_KEEP_SCENE_DESCRIPTORS_ON_LEAVE": {
+    "kind": "benchmark",
+    "owners": [
+      "components/native_renderer/src/core/render/scene_release_policy.hpp"
+    ],
+    "purpose": "Existing leave-attribution comparison; disabled outside explicitly marked isolated test instances."
+  },
+  "RADIANCE_NATIVE_FRAME_WORKER": {
+    "kind": "runtime",
+    "owners": [
+      "components/native_renderer/src/core/render/frame_execution.cpp"
+    ],
+    "purpose": "Existing runtime control; its source owner defines the effective value."
+  },
+  "RADIANCE_NATIVE_LOW_LATENCY": {
+    "kind": "runtime",
+    "owners": [
+      "components/native_renderer/src/core/render/native_low_latency.hpp"
+    ],
+    "purpose": "Existing runtime control; its source owner defines the effective value."
+  },
+  "RADIANCE_RECORD_EMPTY_PRIORITY": {
+    "kind": "runtime",
+    "owners": [
+      "components/native_renderer/src/core/world_pipeline/priority_stage.cpp"
+    ],
+    "purpose": "Existing runtime control; its source owner defines the effective value."
+  },
+  "RADIANCE_REPLAY_COALESCE_GEOM": {
+    "kind": "benchmark",
+    "owners": [
+      "components/native_renderer/src/core/diagnostics/scene_replay.cpp"
+    ],
+    "purpose": "Existing benchmark control; its source owner defines the effective value."
+  },
+  "RADIANCE_REPLAY_COMPACT_CHUNK_BLAS": {
+    "kind": "benchmark",
+    "owners": [
+      "components/native_renderer/src/core/diagnostics/scene_replay.cpp"
+    ],
+    "purpose": "Existing benchmark control; its source owner defines the effective value."
+  },
+  "RADIANCE_REPLAY_FAST_BUILD_FLAGS": {
+    "kind": "benchmark",
+    "owners": [
+      "components/native_renderer/src/core/diagnostics/scene_replay.cpp"
+    ],
+    "purpose": "Existing benchmark control; its source owner defines the effective value."
+  },
+  "RADIANCE_REPLAY_LIVE_SEED": {
+    "kind": "benchmark",
+    "owners": [
+      "components/native_renderer/src/core/render/buffers.cpp"
+    ],
+    "purpose": "Existing benchmark control; its source owner defines the effective value."
+  },
+  "RADIANCE_REPLAY_MERGE_STATIC_REGION": {
+    "kind": "benchmark",
+    "owners": [
+      "components/native_renderer/src/core/diagnostics/scene_replay.cpp"
+    ],
+    "purpose": "Existing benchmark control; its source owner defines the effective value."
+  },
+  "RADIANCE_REPLAY_NON_CHUNK_RADIUS": {
+    "kind": "benchmark",
+    "owners": [
+      "components/native_renderer/src/core/diagnostics/scene_replay.cpp"
+    ],
+    "purpose": "Existing benchmark control; its source owner defines the effective value."
+  },
+  "RADIANCE_REPLAY_OPACITY": {
+    "kind": "benchmark",
+    "owners": [
+      "components/native_renderer/src/core/diagnostics/scene_replay.cpp",
+      "components/native_renderer/src/core/vulkan/device.cpp"
+    ],
+    "purpose": "Existing benchmark control; its source owner defines the effective value."
+  },
+  "RADIANCE_REPLAY_SECONDARY_PATH": {
+    "kind": "benchmark",
+    "owners": [
+      "components/native_renderer/src/core/world_pipeline/world_resources.cpp"
+    ],
+    "purpose": "Existing benchmark control; its source owner defines the effective value."
+  },
+  "RADIANCE_REPLAY_SHARC_RESOLVE_GROUPS": {
+    "kind": "benchmark",
+    "owners": [
+      "components/native_renderer/src/core/world_pipeline/sharc_stage.cpp"
+    ],
+    "purpose": "Existing benchmark control; its source owner defines the effective value."
+  },
+  "RADIANCE_REPLAY_SHARC_SECONDARY": {
+    "kind": "benchmark",
+    "owners": [
+      "components/native_renderer/src/core/world_pipeline/sharc_stage.cpp"
+    ],
+    "purpose": "Existing benchmark control; its source owner defines the effective value."
+  },
+  "RADIANCE_REPLAY_SPLIT_OPAQUE_BLAS": {
+    "kind": "benchmark",
+    "owners": [
+      "components/native_renderer/src/core/diagnostics/scene_replay.cpp"
+    ],
+    "purpose": "Existing benchmark control; its source owner defines the effective value."
+  },
+  "RADIANCE_RETAINED_RIGID_PLACEMENTS": {
+    "kind": "runtime",
+    "owners": [
+      "components/native_renderer/src/core/render/entities.cpp"
+    ],
+    "purpose": "Existing runtime control; its source owner defines the effective value."
+  },
+  "RADIANCE_ROBUST_BUFFER": {
+    "kind": "runtime",
+    "owners": [
+      "components/native_renderer/src/core/vulkan/device.cpp"
+    ],
+    "purpose": "Existing runtime control; its source owner defines the effective value."
+  },
+  "RADIANCE_RT_RECURSION_DEPTH": {
+    "kind": "runtime",
+    "owners": [
+      "components/native_renderer/src/core/vulkan/pipeline.cpp"
+    ],
+    "purpose": "Existing runtime control; its source owner defines the effective value."
+  },
+  "RADIANCE_RT_STACK_BYTES": {
+    "kind": "runtime",
+    "owners": [
+      "components/native_renderer/src/core/vulkan/command.cpp",
+      "components/native_renderer/src/core/vulkan/pipeline.cpp"
+    ],
+    "purpose": "Existing runtime control; its source owner defines the effective value."
+  },
+  "RADIANCE_RT_STACK_REPORT": {
+    "kind": "diagnostic",
+    "owners": [
+      "components/native_renderer/src/core/vulkan/pipeline.cpp",
+      "components/native_renderer/src/core/world_pipeline/world_resources.cpp"
+    ],
+    "purpose": "Existing diagnostic control; its source owner defines the effective value."
+  },
+  "RADIANCE_S1_HISTORY_PACK": {
+    "kind": "runtime",
+    "owners": [
+      "components/native_renderer/src/core/render/modules/world/ray_tracing/submodules/world_prepare.cpp"
+    ],
+    "purpose": "Existing runtime control; its source owner defines the effective value."
+  },
+  "RADIANCE_S3_RIGID_SELECTION_REUSE": {
+    "kind": "runtime",
+    "owners": [
+      "components/native_renderer/src/core/render/modules/world/ray_tracing/submodules/world_prepare.cpp"
+    ],
+    "purpose": "Existing runtime control; its source owner defines the effective value."
+  },
+  "RADIANCE_SCENE_CAPTURE": {
+    "kind": "diagnostic",
+    "owners": [
+      "components/native_renderer/src/core/diagnostics/scene_replay.cpp"
+    ],
+    "purpose": "Existing diagnostic control; its source owner defines the effective value."
+  },
+  "RADIANCE_SCENE_CAPTURE_MAX_MIB": {
+    "kind": "diagnostic",
+    "owners": [
+      "components/native_renderer/src/core/diagnostics/scene_replay.cpp"
+    ],
+    "purpose": "Existing diagnostic control; its source owner defines the effective value."
+  },
+  "RADIANCE_SCENE_STORE": {
+    "kind": "runtime",
+    "owners": [
+      "components/native_renderer/src/core/render/modules/world/ray_tracing/submodules/world_prepare.cpp"
+    ],
+    "purpose": "Existing runtime control; its source owner defines the effective value."
+  },
+  "RADIANCE_SER_MODE": {
+    "kind": "runtime",
+    "owners": [
+      "components/native_renderer/src/core/vulkan/device.cpp"
+    ],
+    "purpose": "Existing runtime control; its source owner defines the effective value."
+  },
+  "RADIANCE_SHARC_AUDIT": {
+    "kind": "diagnostic",
+    "owners": [
+      "components/native_renderer/src/core/diagnostics/sharc_audit.hpp"
+    ],
+    "purpose": "Existing diagnostic control; its source owner defines the effective value."
+  },
+  "RADIANCE_SHARC_ORIGIN_TRACE": {
+    "kind": "diagnostic",
+    "owners": [
+      "components/native_renderer/src/core/world_pipeline/sharc_stage.cpp"
+    ],
+    "purpose": "Existing diagnostic control; its source owner defines the effective value."
+  },
+  "RADIANCE_SHARC_PAGES": {
+    "kind": "runtime",
+    "owners": [
+      "components/native_renderer/src/core/world_pipeline/sharc_stage.cpp"
+    ],
+    "purpose": "Existing runtime control; its source owner defines the effective value."
+  },
+  "RADIANCE_STATE_AUDIT": {
+    "kind": "diagnostic",
+    "owners": [
+      "components/native_renderer/src/core/diagnostics/state_bridge_audit.hpp"
+    ],
+    "purpose": "Existing diagnostic control; its source owner defines the effective value."
+  },
+  "RADIANCE_STATIC_BLAS": {
+    "kind": "runtime",
+    "owners": [
+      "components/native_renderer/src/core/render/chunks.cpp"
+    ],
+    "purpose": "Existing runtime control; its source owner defines the effective value."
+  },
+  "RADIANCE_VALIDATION_BALANCED_EXTENT": {
+    "kind": "diagnostic",
+    "owners": [
+      "components/native_renderer/src/core/world_pipeline/reconstruction_validation_extent.hpp"
+    ],
+    "purpose": "Existing diagnostic control; its source owner defines the effective value."
+  }
+}

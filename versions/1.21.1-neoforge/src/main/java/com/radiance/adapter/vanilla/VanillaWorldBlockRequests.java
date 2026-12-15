@@ -1,22 +1,12 @@
 package com.radiance.adapter.vanilla;
 
 import com.mojang.blaze3d.vertex.PoseStack;
-import net.minecraft.client.renderer.MultiBufferSource;
 import net.minecraft.client.renderer.block.BlockRenderDispatcher;
-import net.minecraft.client.renderer.block.ModelBlockRenderer;
 import net.minecraft.client.renderer.texture.OverlayTexture;
 import net.minecraft.core.BlockPos;
 import net.minecraft.util.RandomSource;
-import net.minecraft.world.entity.item.FallingBlockEntity;
-import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.RenderShape;
-import net.minecraft.world.level.block.piston.PistonBaseBlock;
-import net.minecraft.world.level.block.piston.PistonHeadBlock;
-import net.minecraft.world.level.block.piston.PistonMovingBlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
-import net.minecraft.world.level.block.state.properties.PistonType;
-import net.neoforged.neoforge.client.ClientHooks;
-import net.neoforged.neoforge.client.RenderTypeHelper;
 import net.neoforged.neoforge.client.model.data.ModelData;
 
 /**
@@ -24,8 +14,6 @@ import net.neoforged.neoforge.client.model.data.ModelData;
  */
 public final class VanillaWorldBlockRequests {
     private VanillaWorldBlockRequests() {}
-
-    private record Slot(int branch, net.minecraft.client.renderer.RenderType layer) {}
 
     private record Input(
             Object model,
@@ -158,211 +146,5 @@ public final class VanillaWorldBlockRequests {
         for (var child : composite.radiance$children()) if (!stableModel(child, seen)) return false;
         seen.remove(model);
         return true;
-    }
-
-    private static void request(
-            Object owner,
-            int branch,
-            BlockPos position,
-            BlockState state,
-            PoseStack pose,
-            MultiBufferSource output,
-            net.minecraft.world.level.Level level,
-            boolean sides,
-            int overlay,
-            BlockRenderDispatcher blocks,
-            long seed) {
-        var model = blocks.getBlockModel(state);
-        // Only the actual vanilla immutable baked-model and tint producer contract permits
-        // skipping tessellation. Custom models still execute their loader path normally.
-        if (!stable(owner, state, model)) {
-            if (owner instanceof FallingBlockEntity) {
-                for (var layer :
-                        model.getRenderTypes(state, RandomSource.create(seed), ModelData.EMPTY))
-                    blocks.getModelRenderer()
-                            .tesselateBlock(
-                                    level,
-                                    model,
-                                    state,
-                                    position,
-                                    pose,
-                                    output.getBuffer(
-                                            RenderTypeHelper.getMovingBlockRenderType(layer)),
-                                    sides,
-                                    RandomSource.create(),
-                                    seed,
-                                    overlay,
-                                    ModelData.EMPTY,
-                                    layer);
-            } else
-                ClientHooks.renderPistonMovedBlocks(
-                        position, state, pose, output, level, sides, overlay, blocks);
-            return;
-        }
-        for (var layer : model.getRenderTypes(state, RandomSource.create(seed), ModelData.EMPTY)) {
-            var definition =
-                    ((com.radiance.client.vertex.SourceBindings.Owner) owner)
-                            .radiance$bindings()
-                            .definition(new Slot(branch, layer), Definition::new);
-            var input = new Input(model, state, position.immutable(), seed, sides, overlay);
-            if (!input.equals(definition.input)
-                    || definition.dependencies == null
-                    || !definition.dependencies.matches(level)) {
-                definition.input = input;
-                definition.shape = new Object();
-                definition.dependencies = null;
-            }
-            com.radiance.client.vertex.LocalMeshTakeover.request(
-                    definition.shape,
-                    pose.last(),
-                    output.getBuffer(RenderTypeHelper.getMovingBlockRenderType(layer)),
-                    0,
-                    -1,
-                    (p, out, l, c) -> {
-                        var view = new VanillaBlockDependencies(level);
-                        var stack = new PoseStack();
-                        stack.last().pose().set(p.pose());
-                        stack.last().normal().set(p.normal());
-                        blocks.getModelRenderer()
-                                .tesselateBlock(
-                                        view,
-                                        model,
-                                        state,
-                                        position,
-                                        stack,
-                                        out,
-                                        sides,
-                                        RandomSource.create(),
-                                        seed,
-                                        overlay,
-                                        ModelData.EMPTY,
-                                        layer);
-                        definition.dependencies = view;
-                    });
-        }
-    }
-
-    public static boolean falling(
-            FallingBlockEntity entity,
-            BlockRenderDispatcher blocks,
-            PoseStack pose,
-            MultiBufferSource output) {
-        var state = entity.getBlockState();
-        var level = entity.level();
-        if (state.getRenderShape() != RenderShape.MODEL
-                || state == level.getBlockState(entity.blockPosition())) return false;
-        var position =
-                BlockPos.containing(entity.getX(), entity.getBoundingBox().maxY, entity.getZ());
-        var model = blocks.getBlockModel(state);
-        long seed = state.getSeed(entity.getStartPos());
-        pose.pushPose();
-        try {
-            pose.translate(-.5, 0, -.5);
-            request(
-                    entity,
-                    0,
-                    position,
-                    state,
-                    pose,
-                    output,
-                    level,
-                    false,
-                    OverlayTexture.NO_OVERLAY,
-                    blocks,
-                    seed);
-        } finally {
-            pose.popPose();
-        }
-        return true;
-    }
-
-    public static void piston(
-            PistonMovingBlockEntity entity,
-            float partial,
-            PoseStack pose,
-            MultiBufferSource output,
-            int overlay,
-            BlockRenderDispatcher blocks) {
-        var level = entity.getLevel();
-        if (level == null) return;
-        var position = entity.getBlockPos().relative(entity.getMovementDirection().getOpposite());
-        BlockState state = entity.getMovedState();
-        if (state.isAir()) return;
-        ModelBlockRenderer.enableCaching();
-        pose.pushPose();
-        try {
-            pose.translate(
-                    entity.getXOff(partial), entity.getYOff(partial), entity.getZOff(partial));
-            if (state.is(Blocks.PISTON_HEAD) && entity.getProgress(partial) <= 4.0F) {
-                state = state.setValue(PistonHeadBlock.SHORT, entity.getProgress(partial) <= .5F);
-                request(
-                        entity,
-                        0,
-                        position,
-                        state,
-                        pose,
-                        output,
-                        level,
-                        false,
-                        overlay,
-                        blocks,
-                        state.getSeed(position));
-            } else if (entity.isSourcePiston() && !entity.isExtending()) {
-                var type = state.is(Blocks.STICKY_PISTON) ? PistonType.STICKY : PistonType.DEFAULT;
-                var head =
-                        Blocks.PISTON_HEAD
-                                .defaultBlockState()
-                                .setValue(PistonHeadBlock.TYPE, type)
-                                .setValue(
-                                        PistonHeadBlock.FACING,
-                                        state.getValue(PistonBaseBlock.FACING))
-                                .setValue(
-                                        PistonHeadBlock.SHORT, entity.getProgress(partial) >= .5F);
-                request(
-                        entity,
-                        0,
-                        position,
-                        head,
-                        pose,
-                        output,
-                        level,
-                        false,
-                        overlay,
-                        blocks,
-                        head.getSeed(position));
-                pose.popPose();
-                pose.pushPose();
-                state = state.setValue(PistonBaseBlock.EXTENDED, true);
-                var base = position.relative(entity.getMovementDirection());
-                request(
-                        entity,
-                        1,
-                        base,
-                        state,
-                        pose,
-                        output,
-                        level,
-                        true,
-                        overlay,
-                        blocks,
-                        state.getSeed(base));
-            } else {
-                request(
-                        entity,
-                        0,
-                        position,
-                        state,
-                        pose,
-                        output,
-                        level,
-                        false,
-                        overlay,
-                        blocks,
-                        state.getSeed(position));
-            }
-        } finally {
-            pose.popPose();
-            ModelBlockRenderer.clearCache();
-        }
     }
 }

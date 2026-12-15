@@ -8,6 +8,7 @@ import com.mojang.blaze3d.vertex.VertexFormat;
 import com.radiance.client.constant.Constants;
 import com.radiance.client.proxy.world.EntityProxy;
 import com.radiance.render.contract.DrawStateSnapshot;
+import com.radiance.render.contract.TextureHandle;
 import java.util.List;
 import java.util.Map;
 import net.minecraft.SharedConstants;
@@ -172,29 +173,93 @@ class CapturedDrawBoundaryTest {
     }
 
     @Test
+    void streamedAndRetainedDrawsCanShareALayerWithoutInventingAnEmptyMesh() {
+        var provider = new Provider();
+        try {
+            var first = (PBRVertexConsumer) provider.getBuffer(layer);
+            var original = provider.state;
+            provider.endBatch(layer);
+            assertSame(original, provider.drawState(first));
+            assertTrue(provider.getLayerBatches().isEmpty());
+            assertThrows(IllegalStateException.class, first::endNullable);
+
+            var actual = (PBRVertexConsumer) provider.getBuffer(layer);
+            quad(actual);
+            provider.state = new DrawStateSnapshot(128, 3, .75f, .25f, .5f, 1);
+            provider.endBatch();
+            assertEquals(2, provider.captures);
+            assertSame(original, provider.drawState(first));
+            assertSame(provider.state, provider.drawState(actual));
+            assertEquals(1, provider.getLayerBatches().size());
+            try (var mesh = actual.end()) {
+                assertEquals(4, mesh.drawState().vertexCount());
+            }
+        } finally {
+            provider.close();
+        }
+    }
+
+    private static RigidModelCapture.Draw rigidDraw() {
+        var geometry =
+                new RigidModelCapture.Geometry() {
+                    public long id() {
+                        return 1;
+                    }
+
+                    public net.minecraft.client.renderer.RenderType layer() {
+                        return null;
+                    }
+
+                    public TextureHandle texture() {
+                        return null;
+                    }
+
+                    public com.mojang.blaze3d.vertex.MeshData mesh() {
+                        return null;
+                    }
+                };
+        return RigidModelCapture.draw(geometry, new org.joml.Matrix4f(), 41, 0);
+    }
+
+    @Test
+    void boundLayersKeepTheirRelativePositionAgainstStreamedGeometry() {
+        var provider = new Provider();
+        try {
+            var body = (PBRVertexConsumer) provider.getBuffer(layer);
+            provider.addRigidDraw(rigidDraw());
+            var itemLayer =
+                    new RenderType(
+                            "held_item",
+                            PBRVertexFormats.PBR_TRIANGLE,
+                            VertexFormat.Mode.QUADS,
+                            256,
+                            false,
+                            false,
+                            () -> {},
+                            () -> {}) {};
+            var item = (PBRVertexConsumer) provider.getBuffer(itemLayer);
+            quad(item);
+            provider.endBatch();
+            var layers = provider.getLayerBatches().iterator();
+            assertSame(body, layers.next().getValue());
+            assertSame(item, layers.next().getValue());
+            assertFalse(layers.hasNext());
+            assertNull(body.endNullable());
+            try (var mesh = item.end()) {
+                assertEquals(4, mesh.drawState().vertexCount());
+            }
+            assertEquals(1, provider.takeRigidModels().size());
+        } finally {
+            provider.close();
+        }
+    }
+
+    @Test
     void rigidOnlySubmissionIsTransferredRatherThanMistakenForEmpty() throws Exception {
         var provider = new Provider();
         try {
             // This test exercises ownership transfer before native submission.
-            var geometry =
-                    new RigidModelCapture.Geometry() {
-                        public long id() {
-                            return 1;
-                        }
-
-                        public net.minecraft.client.renderer.RenderType layer() {
-                            return null;
-                        }
-
-                        public com.radiance.client.texture.TextureTasks.Owner texture() {
-                            return null;
-                        }
-
-                        public com.mojang.blaze3d.vertex.MeshData mesh() {
-                            return null;
-                        }
-                    };
-            var draw = RigidModelCapture.draw(geometry, new org.joml.Matrix4f(), 41, 0);
+            var draw = rigidDraw();
             provider.addRigidDraw(draw);
             assertTrue(provider.hasCapturedRigidModels());
             var data = new EntityProxy.EntityRenderDataList();

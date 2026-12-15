@@ -11,6 +11,11 @@ void require(bool condition) {
 struct Buffer {
     size_t capacity;
     VkBufferUsageFlags usage;
+    uint8_t value = 0;
+    void uploadToStagingBuffer(uint8_t *src, uint32_t bytes, uint32_t offset) {
+        require(offset == 0 && bytes > 0 && bytes <= capacity);
+        value = *src;
+    }
     size_t size() const {
         return capacity;
     }
@@ -53,4 +58,41 @@ int main() {
     require(!oldDualUse.expired()); // resize retains the previous in-flight buffer too
     inFlight.clear();
     require(oldVertex.expired() && oldDualUse.expired());
+
+    mcvr::render::OverlayBuffers<Buffer> overlay;
+    auto a = overlay.allocate();
+    auto b = overlay.allocate();
+    auto first = overlay.initialize(a, 3) = create(4, vertex);
+    auto second = overlay.initialize(b, 2) = create(2, index);
+    require(overlay.pending().empty());
+    uint8_t red = 25, blue = 62;
+    overlay.stage(a, &blue);
+    overlay.stage(a, &red);
+    require(overlay.pending().size() == 1 && overlay.pending().front() == a);
+    int copies = 0;
+    auto record = [&](const auto &buffer, uint32_t size) {
+        require(buffer == first && size == 3 && buffer->value == red);
+        ++copies;
+    };
+    overlay.submit(record);
+    overlay.submit(record);
+    require(copies == 1 && overlay.buffer(a) == first && overlay.pending().empty());
+    overlay.stage(b, &blue);
+    overlay.submit([&](const auto &buffer, uint32_t size) {
+        require(buffer == second && size == 2 && buffer->value == blue);
+        ++copies;
+    });
+    overlay.stage(a, &red);
+    overlay.submit(record);
+    require(copies == 3);
+
+    overlay.begin();
+    try {
+        overlay.buffer(a);
+        require(false);
+    } catch (const std::out_of_range &) {}
+    require(overlay.allocate() == a);
+    require(overlay.initialize(a, 0) == first);
+    overlay.stage(a, nullptr);
+    require(overlay.pending().empty());
 }

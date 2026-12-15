@@ -1,3 +1,4 @@
+#include "core/vulkan/image_sync.hpp"
 #include "core/render/modules/ui_module.hpp"
 #include "core/render/render_framework.hpp"
 #include "core/render/renderer.hpp"
@@ -18,19 +19,10 @@ static_assert(offsetof(BlitPush, sourceLevel) == 48);
 void blitTransition(const std::shared_ptr<vk::CommandBuffer> &commands,
                     const Framebuffers::ResolvedAttachment &attachment,
                     VkImageLayout layout) {
-    commands->barriersBufferImage({}, {{
-                                          .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                                          .srcAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-                                          .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                                          .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-                                          .oldLayout = attachment.image->imageLayout(),
-                                          .newLayout = layout,
-                                          .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                                          .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                                          .image = attachment.image,
-                                          .subresourceRange = {mcvr::framebuffer::formatAspects(attachment.format), 0,
-                                                               VK_REMAINING_MIP_LEVELS, 0, 1},
-                                      }});
+    commands->barriersBufferImage(
+        {}, {vk::imageBarrierFrom(
+                attachment.image, attachment.image->imageLayout(), layout, VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE,
+                {mcvr::framebuffer::formatAspects(attachment.format), 0, VK_REMAINING_MIP_LEVELS, 0, 1})});
     attachment.image->imageLayout() = layout;
 }
 } // namespace

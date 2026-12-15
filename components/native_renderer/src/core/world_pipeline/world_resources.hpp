@@ -4,6 +4,8 @@
 #include "core/world_pipeline/world_stage_types.hpp"
 
 #include <array>
+#include <span>
+#include <initializer_list>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -13,7 +15,6 @@
 #include <vector>
 
 class BlueNoise;
-class NrdModule;
 
 namespace mcvr::world {
 
@@ -31,7 +32,7 @@ enum class WorldResourceId : uint8_t {
     OutFirstHitSpecular = 10,
     OutFirstHitClear = 11,
     OutFirstHitBaseEmission = 12,
-    OutFogImage = 13,
+    OutPriorityComposite = 13,
     OutFirstHitRefraction = 14,
     OutReflectionGuide = 15,
     OutReflectionMotionDepth = 16,
@@ -86,7 +87,7 @@ class WorldResources {
         "out:first_hit_specular",
         "out:first_hit_clear",
         "out:first_hit_base_emission",
-        "out:fog_image",
+        "out:priority_composite",
         "out:first_hit_refraction",
         "out:reflection_guide",
         "out:reflection_motion_depth",
@@ -118,17 +119,22 @@ class WorldResources {
     void resetSceneDescriptorsAfterGpuIdle();
     void onResourceReload();
 
-    void setSparseOpticalConsumer(const std::shared_ptr<NrdModule> &consumer) {
-        sparseOpticalConsumer_ = consumer;
-    }
-
     void bindFrameInputs(StageFrameContext &frame, const BuiltInWorldOptions &options, bool resetExecutionFlags);
     void captureReplayOutputsIfNeeded(const StageFrameContext &frame) const;
 
     void transition(const StageFrameContext &frame,
-                    const std::vector<WorldResourceId> &reads,
-                    const std::vector<WorldResourceId> &writes,
-                    std::optional<WorldResourceId> fullscreenTarget = std::nullopt) const;
+                    std::span<const WorldResourceId> reads,
+                    std::span<const WorldResourceId> writes,
+                    std::optional<WorldResourceId> fullscreenTarget = std::nullopt,
+                    VkPipelineStageFlags2 consumer = VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR) const;
+    void transition(const StageFrameContext &frame,
+                    std::initializer_list<WorldResourceId> reads,
+                    std::initializer_list<WorldResourceId> writes,
+                    std::optional<WorldResourceId> fullscreenTarget = std::nullopt,
+                    VkPipelineStageFlags2 consumer = VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR) const {
+        transition(frame, std::span(reads.begin(), reads.size()), std::span(writes.begin(), writes.size()),
+                   fullscreenTarget, consumer);
+    }
 
     std::shared_ptr<vk::DescriptorTable> descriptorTable(uint32_t frameIndex) const {
         return descriptorTables_.at(frameIndex);
@@ -181,7 +187,6 @@ class WorldResources {
 
     std::weak_ptr<Framework> framework_;
     std::weak_ptr<WorldPipeline> worldPipeline_;
-    std::weak_ptr<NrdModule> sparseOpticalConsumer_;
 
     uint32_t frameCount_ = 0;
     uint32_t viewCount_ = 1;

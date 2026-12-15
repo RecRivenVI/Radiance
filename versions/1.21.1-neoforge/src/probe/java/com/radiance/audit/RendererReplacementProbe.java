@@ -8,9 +8,14 @@ import com.radiance.client.vertex.StorageVertexConsumerProvider;
 import java.nio.ByteOrder;
 import java.util.*;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.model.ArmorStandArmorModel;
+import net.minecraft.client.renderer.RenderType;
+import net.minecraft.client.renderer.entity.ArmorStandRenderer;
+import net.minecraft.client.renderer.entity.layers.EyesLayer;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.decoration.ArmorStand;
 
 /** Independent renderer execution is confined to the functional probe, never a timed window. */
 public final class RendererReplacementProbe {
@@ -40,20 +45,19 @@ public final class RendererReplacementProbe {
     }
 
     public static void candidateParts(
-            List<com.radiance.adapter.vanilla.VanillaModelPose.Part> parts,
+            com.radiance.client.vertex.BoundPartCapture.Part part,
             VertexConsumer consumer,
             int light,
             int overlay) {
         if (candidateInputs != null)
-            for (var part : parts)
-                candidateInputs.add(
-                        new PartInput(
-                                part.part(),
-                                part.pose(),
-                                sourceLayer(consumer),
-                                light,
-                                overlay,
-                                part.color()));
+            candidateInputs.add(
+                    new PartInput(
+                            part.part(),
+                            part.pose().copy(),
+                            sourceLayer(consumer),
+                            light,
+                            overlay,
+                            part.color()));
     }
 
     private static net.minecraft.client.renderer.RenderType sourceLayer(VertexConsumer consumer) {
@@ -137,6 +141,18 @@ public final class RendererReplacementProbe {
         }
     }
 
+    private static void selectModel(Object renderer, Object model) {
+        try {
+            var field =
+                    net.minecraft.client.renderer.entity.LivingEntityRenderer.class
+                            .getDeclaredField("model");
+            field.setAccessible(true);
+            field.set(renderer, model);
+        } catch (ReflectiveOperationException failure) {
+            throw new IllegalStateException(failure);
+        }
+    }
+
     public static Map<String, Object> compareEventMutation(Minecraft mc) {
         var entity = net.minecraft.world.entity.EntityType.COW.create(mc.level);
         var renderer =
@@ -151,19 +167,17 @@ public final class RendererReplacementProbe {
                 listener =
                         event -> {
                             if (event.getEntity() == entity)
-                                ((VanillaLivingReplacement.StateAccess) event.getRenderer())
-                                        .radiance$selectModel(changed);
+                                selectModel(event.getRenderer(), changed);
                         };
         net.neoforged.neoforge.common.NeoForge.EVENT_BUS.addListener(listener);
-        try (var reference = new Provider();
+        try (var reference = new Reference();
                 var candidate = new Provider()) {
-            if (!VanillaLivingReplacement.eligible(
-                    mc.getEntityRenderDispatcher(), entity, candidate, candidate))
+            if (!eligibleLiving(mc.getEntityRenderDispatcher(), entity))
                 throw new AssertionError("Event mutation preflight did not start from vanilla");
             var pose = new PoseStack();
             mc.getEntityRenderDispatcher()
                     .render(entity, 0, 0, 0, 0, .37F, pose, reference, 15728640);
-            ((VanillaLivingReplacement.StateAccess) renderer).radiance$selectModel(original);
+            selectModel(renderer, original);
             candidate.declaredParts(entity.getId(), renderer.getClass().getName());
             VanillaLivingReplacement.render(
                     mc.getEntityRenderDispatcher(), entity, .37F, pose, candidate, 15728640);
@@ -198,8 +212,362 @@ public final class RendererReplacementProbe {
                     0);
         } finally {
             net.neoforged.neoforge.common.NeoForge.EVENT_BUS.unregister(listener);
-            ((VanillaLivingReplacement.StateAccess) renderer).radiance$selectModel(original);
+            selectModel(renderer, original);
         }
+    }
+
+    private static final String[] STAGE = {
+        "creeper", "armor_stand", "spider", "sheep", "cow", "enderman"
+    };
+
+    private static void setUpStage(Minecraft mc) {
+        for (String command :
+                List.of(
+                        "kill @e[type=!minecraft:player]",
+                        "gamemode creative @a",
+                        "difficulty normal",
+                        "gamerule doMobSpawning false",
+                        "gamerule doDaylightCycle false",
+                        "weather clear",
+                        "time set noon",
+                        "fill -2 64 2 17 64 16 minecraft:smooth_stone",
+                        "fill -2 65 2 17 72 16 minecraft:air",
+                        "fill -2 65 5 17 71 5 minecraft:light_gray_concrete",
+                        "tp @a 7.5 65 12.5 180 5")) WorldMaterialsProbe.command(mc, command);
+        String[] properties = {
+            "powered:1b",
+            "ShowArms:1b,HandItems:[{id:\"minecraft:diamond_sword\",count:1},{}],"
+                    + "ArmorItems:[{},{},{id:\"minecraft:diamond_chestplate\",count:1,components:{"
+                    + "\"minecraft:trim\":{material:\"minecraft:gold\",pattern:\"minecraft:sentry\"},"
+                    + "\"minecraft:enchantment_glint_override\":1b}},{id:\"minecraft:iron_helmet\",count:1}]",
+            "Silent:1b",
+            "Color:14b",
+            "Age:-24000",
+            "Silent:1b"
+        };
+        for (int i = 0; i < STAGE.length; i++)
+            WorldMaterialsProbe.command(
+                    mc,
+                    "summon "
+                            + STAGE[i]
+                            + " "
+                            + (2.5 + 2 * i)
+                            + " 65 6.5 {NoGravity:1b,NoAI:1b,Invulnerable:1b,PersistenceRequired:1b,Rotation:[0f,0f],"
+                            + properties[i]
+                            + "}");
+    }
+
+    private static boolean ready(Minecraft mc, boolean changed) {
+        int seen = 0;
+        for (var e : mc.level.entitiesForRendering()) {
+            if (e.blockPosition().getZ() != 6) continue;
+            int i = e.blockPosition().getX() / 2 - 1;
+            if (i < 0
+                    || i >= STAGE.length
+                    || !BuiltInRegistries.ENTITY_TYPE
+                            .getKey(e.getType())
+                            .getPath()
+                            .equals(STAGE[i])) continue;
+            if (e instanceof net.minecraft.world.entity.monster.Creeper c && !c.isPowered())
+                continue;
+            if (e instanceof net.minecraft.world.entity.animal.Cow c && !c.isBaby()) continue;
+            if (e instanceof net.minecraft.world.entity.animal.Sheep s && s.isSheared() != changed)
+                continue;
+            if (e instanceof net.minecraft.world.entity.decoration.ArmorStand stand) {
+                var chest = stand.getItemBySlot(net.minecraft.world.entity.EquipmentSlot.CHEST);
+                if (changed
+                        ? !chest.isEmpty()
+                        : !chest.hasFoil()
+                                || !chest.has(net.minecraft.core.component.DataComponents.TRIM))
+                    continue;
+            }
+            seen |= 1 << i;
+        }
+        return seen == (1 << STAGE.length) - 1;
+    }
+
+    private static List<Integer> rasterLightmap(Minecraft mc) {
+        var light = mc.gameRenderer.lightTexture();
+        int slot = com.mojang.blaze3d.systems.RenderSystem.getShaderTexture(2);
+        try {
+            light.turnOnLightLayer();
+            int id =
+                    ((com.radiance.mixin_related.extensions.vulkan_render_integration
+                                            .ILightMapManagerExt)
+                                    light)
+                            .radiance$getTextureId();
+            if (id <= 0 || com.mojang.blaze3d.systems.RenderSystem.getShaderTexture(2) != id)
+                throw new AssertionError("Raster preview did not bind its light texture");
+            light.turnOffLightLayer();
+            if (com.mojang.blaze3d.systems.RenderSystem.getShaderTexture(2) != 0)
+                throw new AssertionError("Raster preview left an active light texture");
+            var flicker = probeField(light, "blockLightRedFlicker");
+            var dirty = probeField(light, "updateLightTexture");
+            var pixels =
+                    (com.mojang.blaze3d.platform.NativeImage)
+                            probeField(light, "lightPixels").get(light);
+            float saved = flicker.getFloat(light);
+            try {
+                flicker.setFloat(light, 0);
+                dirty.setBoolean(light, true);
+                light.updateLightTexture(0);
+                var values = new java.util.ArrayList<Integer>(256);
+                for (int sky = 0; sky < 16; sky++)
+                    for (int block = 0; block < 16; block++)
+                        values.add(pixels.getPixelRGBA(block, sky));
+                try (var stack = org.lwjgl.system.MemoryStack.stackPush()) {
+                    var downloaded = stack.mallocInt(values.size());
+                    com.radiance.client.proxy.vulkan.TextureProxy.downloadTexture(
+                            id, 0, 16, 16, 4, org.lwjgl.system.MemoryUtil.memAddress(downloaded));
+                    for (int i = 0; i < values.size(); i++)
+                        if (downloaded.get(i) != values.get(i))
+                            throw new AssertionError(
+                                    "Stale raster light texture at "
+                                            + i
+                                            + ": expected "
+                                            + Integer.toHexString(values.get(i))
+                                            + ", received "
+                                            + Integer.toHexString(downloaded.get(i)));
+                }
+                if (values.getFirst().equals(values.getLast()))
+                    throw new AssertionError("Missing light gradient");
+                return values;
+            } finally {
+                flicker.setFloat(light, saved);
+                dirty.setBoolean(light, true);
+                light.updateLightTexture(0);
+            }
+        } catch (ReflectiveOperationException error) {
+            throw new IllegalStateException(error);
+        } finally {
+            com.mojang.blaze3d.systems.RenderSystem.setShaderTexture(2, slot);
+        }
+    }
+
+    private static boolean boat(Minecraft mc, Map<String, Object> report) {
+        boolean present = false;
+        for (var e : mc.level.entitiesForRendering()) {
+            if (e instanceof net.minecraft.world.entity.vehicle.Boat && !e.isRemoved()) {
+                present = true;
+                if (!e.isInWater()) return false;
+            }
+        }
+        if (present != (viewFrame < 408)) return false;
+        if (++viewFrame == 408) {
+            EntityTakeoverProbe.screenshot(mc, "actors-boat.png");
+            WorldMaterialsProbe.command(mc, "kill @e[type=minecraft:boat]");
+        }
+        if (viewFrame < 504) return false;
+        EntityTakeoverProbe.screenshot(mc, "actors-pool.png");
+        report.put("boatInWaterAndRemoved", true);
+        return true;
+    }
+
+    private static int viewFrame, compositeFrame;
+    private static StandGlow glow;
+    private static List<Object> activeLayers;
+
+    // A mod can add a layer without replacing the game's armor stand renderer. Use a solid
+    // red swatch on the visible wooden legs to distinguish it from the chest trim and glint.
+    private static final class StandGlow extends EyesLayer<ArmorStand, ArmorStandArmorModel> {
+        int calls;
+        final RenderType layer =
+                RenderType.eyes(
+                        ResourceLocation.withDefaultNamespace("textures/block/red_wool.png"));
+
+        StandGlow(ArmorStandRenderer renderer) {
+            super(renderer);
+        }
+
+        @Override
+        public RenderType renderType() {
+            calls++;
+            return layer;
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    static void installGlow(Minecraft mc) {
+        for (var entity : mc.level.entitiesForRendering()) {
+            if (!(entity instanceof ArmorStand stand)) continue;
+            var renderer = (ArmorStandRenderer) mc.getEntityRenderDispatcher().getRenderer(stand);
+            glow = new StandGlow(renderer);
+            activeLayers =
+                    (List<Object>)
+                            ((com.radiance.mixins.vulkan_render_integration.accessor
+                                                    .LivingRendererLayersAccessor)
+                                            renderer)
+                                    .radiance$getLayers();
+            activeLayers.add(glow);
+            return;
+        }
+        throw new AssertionError("Missing equipped armor stand");
+    }
+
+    static int removeGlow() {
+        if (!activeLayers.remove(glow)) throw new AssertionError("Unexpected layer owner");
+        int calls = glow.calls;
+        glow = null;
+        activeLayers = null;
+        return calls;
+    }
+
+    private static boolean stage(Minecraft mc, Map<String, Object> report) {
+        if (actorFrame > 900) {
+            report.put("failure", "Actor stage did not reach frame " + viewFrame);
+            return true;
+        }
+        // Commands run on the integrated server. A fast client may have drawn an entire
+        // stage before receiving its clock update.
+        long daytime = Math.floorMod(mc.level.getDayTime(), 24000L);
+        if (daytime != (viewFrame >= 192 && viewFrame < 288 ? 18000 : 6000)) return false;
+        if (viewFrame >= 288) return boat(mc, report);
+        if (viewFrame == 96 && glow != null) {
+            if (!ready(mc, false) || ++compositeFrame < 72) return false;
+            EntityTakeoverProbe.screenshot(mc, "actors-composite.png");
+            report.put("loadedLayerCalls", removeGlow());
+            WorldMaterialsProbe.command(
+                    mc, "item replace entity @e[type=armor_stand,limit=1] armor.chest with air");
+            WorldMaterialsProbe.command(
+                    mc, "data merge entity @e[type=sheep,limit=1] {Sheared:1b}");
+            return false;
+        }
+        if (!ready(mc, viewFrame >= 96)) return false;
+        if (++viewFrame == 96) {
+            report.put("noon", daytime);
+            EntityTakeoverProbe.screenshot(mc, "actors-armored.png");
+            report.put("lightmapNoon", rasterLightmap(mc));
+            installGlow(mc);
+        }
+        if (viewFrame == 192) {
+            EntityTakeoverProbe.screenshot(mc, "actors-changed.png");
+            WorldMaterialsProbe.command(mc, "time set midnight");
+        }
+        if (viewFrame < 288) return false;
+        EntityTakeoverProbe.screenshot(mc, "actors-night.png");
+        report.put("midnight", daytime);
+        report.put("lightmapNight", rasterLightmap(mc));
+        report.put("exhibit", List.of(STAGE));
+        for (String command :
+                List.of(
+                        "gamerule doMobLoot false",
+                        "kill @e[type=!minecraft:player]",
+                        "time set noon",
+                        "fill 2 62 5 12 62 11 minecraft:sea_lantern",
+                        "fill 2 63 5 12 64 11 minecraft:smooth_stone",
+                        "fill 3 63 6 11 64 10 minecraft:water",
+                        "setblock 7 65 11 minecraft:smooth_stone",
+                        "tp @a 7.5 66 11.5 180 41",
+                        "summon minecraft:boat 7.5 65 8.5 {Type:\"oak\",Rotation:[90f,0f]}"))
+            WorldMaterialsProbe.command(mc, command);
+        return false;
+    }
+
+    private static List<String> rendererIds;
+    private static final Map<String, Object> actors = new LinkedHashMap<>();
+    private static int actorFrame;
+
+    private static int comparePoseReuse() {
+        var target = new PoseStack().last();
+        var copier = (com.radiance.client.vertex.BoundPartCapture.PoseCopy) (Object) target;
+        int checked = 0;
+        for (float scale : new float[] {1, .375F, -1, 1.5F, 1}) {
+            var source = new PoseStack();
+            source.translate(.125F, .8F, -1.5F);
+            source.scale(scale, 1, -1);
+            source.mulPose(new org.joml.Quaternionf().rotationXYZ(.31F, .73F, -.25F));
+            copier.radiance$copyFrom(source.last());
+            var expected = source.last().copy();
+            source.scale(2, 3, 4);
+            if (!target.pose().equals(expected.pose())
+                    || !target.normal().equals(expected.normal())
+                    || !target.transformNormal(.75F, .125F, .25F, new org.joml.Vector3f())
+                            .equals(
+                                    expected.transformNormal(
+                                            .75F, .125F, .25F, new org.joml.Vector3f())))
+                throw new AssertionError("Reused transform or normal differs at scale " + scale);
+            checked++;
+        }
+        return checked;
+    }
+
+    static boolean pollActors(Minecraft mc, Map<String, Object> report) {
+        if (actorFrame == 0) {
+            report.put("declaredStateComparisons", TakeoverStageProbe.verifyStates());
+            report.put("poseReuse", comparePoseReuse());
+            setUpStage(mc);
+            try {
+                rendererIds = ModelSourceRegistryProbe.rendererIds(mc);
+                if (!rendererIds.containsAll(
+                        List.of(
+                                "player/WIDE",
+                                "player/SLIM",
+                                "ber/minecraft:chest",
+                                "entity/minecraft:zombie",
+                                "entity/minecraft:armor_stand")))
+                    throw new AssertionError("Incomplete vanilla renderer registry");
+            } catch (ReflectiveOperationException failure) {
+                throw new IllegalStateException(failure);
+            }
+        }
+        if (actorFrame == 24) report.put("modelSwap", compareEventMutation(mc));
+        if (actorFrame == 25) {
+            try {
+                report.put("worldItems", compareItems(mc));
+                report.put("signGlow", compareSignGlow(mc));
+            } catch (AssertionError | RuntimeException failure) {
+                report.put("failure", failure.toString());
+            }
+        }
+        if (actorFrame >= 26 && actorFrame <= 28) {
+            String check =
+                    switch (actorFrame) {
+                        case 26 -> "firstPerson";
+                        case 27 -> "nestedParticles";
+                        default -> "worldLighting";
+                    };
+            try {
+                report.put(
+                        check,
+                        switch (actorFrame) {
+                            case 26 -> compareFirstPerson(mc);
+                            case 27 -> compareNestedParticles(mc);
+                            default -> compareWorldLighting(mc);
+                        });
+            } catch (AssertionError | RuntimeException | ReflectiveOperationException failure) {
+                report.put(check, Map.of("error", failure.toString()));
+                report.put("failure", check + ": " + failure);
+            }
+        }
+        if (++actorFrame <= 28) return false;
+        if (actors.size() == rendererIds.size()) {
+            report.put("actors", actors);
+            return stage(mc, report);
+        }
+        String id = rendererIds.get(actors.size());
+        try {
+            var detail = compare(mc, id);
+            actors.put(id, detail);
+            if (!"RENDERER_REPLACED_COMPARED".equals(detail.get("route"))
+                    || (detail.get("variants") instanceof Map<?, ?> variants
+                            && variants.values().stream()
+                                    .anyMatch(
+                                            value ->
+                                                    value instanceof Map<?, ?> v
+                                                            && v.containsKey("route")
+                                                            && !"RENDERER_REPLACED_COMPARED"
+                                                                    .equals(v.get("route")))))
+                report.put("failure", "Did not compare " + id);
+        } catch (AssertionError | RuntimeException failure) {
+            actors.put(id, Map.of("error", failure.toString()));
+            report.put("failure", "Renderer comparison failed for " + id);
+            System.err.println("Renderer comparison failed: " + id + " " + failure);
+            failure.printStackTrace();
+        } finally {
+            referenceInputs = null;
+            candidateInputs = null;
+        }
+        return false;
     }
 
     public static Map<String, Object> compare(Minecraft mc, String source) {
@@ -213,6 +581,13 @@ public final class RendererReplacementProbe {
         if (!source.startsWith("entity/")) return Map.of("route", "NOT_ENTITY");
         var id = ResourceLocation.parse(source.substring("entity/".length()));
         var value = BuiltInRegistries.ENTITY_TYPE.get(id).create(mc.level);
+        // The constructor picks a random profession, changing hat geometry between processes.
+        if (value instanceof net.minecraft.world.entity.monster.ZombieVillager villager)
+            villager.setVillagerData(
+                    new net.minecraft.world.entity.npc.VillagerData(
+                            net.minecraft.world.entity.npc.VillagerType.PLAINS,
+                            net.minecraft.world.entity.npc.VillagerProfession.LIBRARIAN,
+                            3));
         if (!(value instanceof LivingEntity entity)) {
             var result = compareInstance(mc, source, value);
             var variants = new LinkedHashMap<String, Object>();
@@ -607,15 +982,24 @@ public final class RendererReplacementProbe {
                 "route", ((Map<?, ?>) results.get("adult")).get("route"), "variants", results);
     }
 
+    private static boolean eligibleLiving(
+            net.minecraft.client.renderer.entity.EntityRenderDispatcher dispatcher,
+            net.minecraft.world.entity.Entity entity) {
+        var renderer = dispatcher.getRenderer(entity);
+        return VanillaLivingReplacement.eligible(
+                entity,
+                renderer,
+                com.radiance.adapter.vanilla.VanillaLayerAdapter.describeSource(entity, renderer));
+    }
+
     private static Map<String, Object> compareOutline(
             Minecraft mc, String source, LivingEntity entity) {
         var dispatcher = mc.getEntityRenderDispatcher();
-        try (var reference = new Provider();
+        try (var reference = new Reference();
                 var candidate = new Provider();
-                var refEdges = new Provider();
+                var refEdges = new Reference();
                 var candidateEdges = new Provider()) {
-            if (!VanillaLivingReplacement.eligible(dispatcher, entity, candidate, candidate))
-                return Map.of("route", "CAPTURE");
+            if (!eligibleLiving(dispatcher, entity)) return Map.of("route", "CAPTURE");
             candidate.declaredParts(
                     entity.getId(), dispatcher.getRenderer(entity).getClass().getName());
             var refOut =
@@ -652,7 +1036,19 @@ public final class RendererReplacementProbe {
                 var yb = java.nio.ByteBuffer.wrap(y.bytes).order(ByteOrder.nativeOrder());
                 for (int q = 0; q < x.count / 4; q++)
                     if (!sameQuad(xb, yb, q, q))
-                        throw new AssertionError(source + " outline body material");
+                        throw new AssertionError(
+                                source
+                                        + " outline body material "
+                                        + i
+                                        + " "
+                                        + x.layer
+                                        + " quad "
+                                        + q
+                                        + "/"
+                                        + x.count / 4
+                                        + " "
+                                        + nearestQuadDifference(
+                                                xb, yb, q, new boolean[y.count / 4]));
             }
             refEdges.endBatch();
             candidateEdges.endBatch();
@@ -708,7 +1104,7 @@ public final class RendererReplacementProbe {
         var renderer =
                 (net.minecraft.client.renderer.blockentity.BlockEntityRenderer)
                         mc.getBlockEntityRenderDispatcher().getRenderer(value);
-        if (!com.radiance.adapter.vanilla.VanillaBlockReplacement.eligible(renderer, value))
+        if (!com.radiance.adapter.vanilla.VanillaBlockReplacement.eligible(renderer))
             return Map.of(
                     "route",
                     "CAPTURE",
@@ -903,7 +1299,7 @@ public final class RendererReplacementProbe {
                                         net.minecraft.world.level.block.LecternBlock.HAS_BOOK,
                                         variant != 0));
             float partial = new float[] {0, .37F, .91F}[variant];
-            try (var reference = new Provider();
+            try (var reference = new Reference();
                     var candidate = new Provider()) {
                 var pose = new PoseStack();
                 pose.translate(.25, -.75, 1.5);
@@ -923,21 +1319,23 @@ public final class RendererReplacementProbe {
                 candidate.declaredParts(
                         System.identityHashCode(value), renderer.getClass().getName());
                 candidate.sourceOwner = value;
-                var requests = new com.radiance.client.vertex.BoundPartCapture(candidate);
-                ((com.radiance.adapter.vanilla.VanillaBlockReplacement.Source) renderer)
-                        .radiance$collect(
-                                value,
-                                partial,
-                                pose,
-                                candidate,
-                                requests,
-                                light,
-                                net.minecraft.client.renderer.texture.OverlayTexture.NO_OVERLAY);
-                requests.submit();
+                com.radiance.adapter.vanilla.VanillaBlockReplacement.capture(
+                        renderer,
+                        value,
+                        partial,
+                        pose,
+                        candidate,
+                        light,
+                        net.minecraft.client.renderer.texture.OverlayTexture.NO_OVERLAY);
                 var replacementParts = candidateInputs;
                 candidateInputs = null;
                 if (originalParts.size() != replacementParts.size())
-                    throw new AssertionError(source + " BER part count");
+                    throw new AssertionError(
+                            source
+                                    + " BER part count "
+                                    + originalParts.size()
+                                    + "/"
+                                    + replacementParts.size());
                 for (int i = 0; i < originalParts.size(); i++) {
                     var a = originalParts.get(i);
                     var b = replacementParts.get(i);
@@ -1074,7 +1472,7 @@ public final class RendererReplacementProbe {
         long vertices = 0;
         try {
             for (boolean split : new boolean[] {false, true})
-                try (var reference = new Provider();
+                try (var reference = new Reference();
                         var candidate = new Provider()) {
                     candidate.declaredParts(entity.getId(), "vanilla-name-probe");
                     candidate.sourceOwner = entity;
@@ -1135,8 +1533,7 @@ public final class RendererReplacementProbe {
             Minecraft mc, String source, net.minecraft.world.entity.Entity entity) {
         var dispatcher = mc.getEntityRenderDispatcher();
         try (var empty = new Provider()) {
-            if (!(entity instanceof LivingEntity
-                            && VanillaLivingReplacement.eligible(dispatcher, entity, empty, empty)
+            if (!(entity instanceof LivingEntity && eligibleLiving(dispatcher, entity)
                     || com.radiance.adapter.vanilla.VanillaEntityReplacement.eligible(
                             dispatcher, entity, empty, empty)))
                 return Map.of(
@@ -1165,9 +1562,8 @@ public final class RendererReplacementProbe {
         try {
             for (float partial : new float[] {0, .37F, .91F}) {
                 if (entity instanceof LivingEntity living) living.hurtTime = partial > .5F ? 8 : 0;
-                try (var reference = new Provider();
+                try (var reference = new Reference();
                         var candidate = new Provider()) {
-                    candidate.takeoverStaticState(true);
                     candidate.declaredParts(
                             entity.getId(), dispatcher.getRenderer(entity).getClass().getName());
                     candidate.sourceOwner = entity;
@@ -1179,9 +1575,8 @@ public final class RendererReplacementProbe {
                     float ex = 0, ey = 0, ez = 0;
                     Object oldModel = null;
                     int oldPuff = 0;
-                    if (dispatcher.getRenderer(entity)
-                            instanceof
-                            com.radiance.adapter.vanilla.VanillaLivingReplacement.ModelSelection) {
+                    if (entity instanceof net.minecraft.world.entity.animal.Pufferfish
+                            || entity instanceof net.minecraft.world.entity.animal.TropicalFish) {
                         oldModel =
                                 ((net.minecraft.client.renderer.entity.LivingEntityRenderer<?, ?>)
                                                 dispatcher.getRenderer(entity))
@@ -1211,9 +1606,7 @@ public final class RendererReplacementProbe {
                     var originalParts = referenceInputs;
                     referenceInputs = null;
                     if (oldModel != null) {
-                        ((VanillaLivingReplacement.StateAccess) dispatcher.getRenderer(entity))
-                                .radiance$selectModel(
-                                        (net.minecraft.client.model.EntityModel<?>) oldModel);
+                        selectModel(dispatcher.getRenderer(entity), oldModel);
                         if (entity instanceof net.minecraft.world.entity.animal.Pufferfish)
                             try {
                                 var field =
@@ -1234,8 +1627,7 @@ public final class RendererReplacementProbe {
                     }
                     try {
                         if (entity instanceof LivingEntity living
-                                && VanillaLivingReplacement.eligible(
-                                        dispatcher, entity, candidate, candidate))
+                                && eligibleLiving(dispatcher, entity))
                             VanillaLivingReplacement.render(
                                     dispatcher, living, partial, pose, candidate, 15728640);
                         else
@@ -1255,7 +1647,12 @@ public final class RendererReplacementProbe {
                     var replacementParts = candidateInputs;
                     candidateInputs = null;
                     if (originalParts.size() != replacementParts.size())
-                        throw new AssertionError(source + " part count");
+                        throw new AssertionError(
+                                source
+                                        + " part count "
+                                        + originalParts.size()
+                                        + "/"
+                                        + replacementParts.size());
                     for (int i = 0; i < originalParts.size(); i++) {
                         var x = originalParts.get(i);
                         var y = replacementParts.get(i);
@@ -1301,7 +1698,18 @@ public final class RendererReplacementProbe {
                             var x = a.get(i);
                             var y = b.get(i);
                             if (!sameLayer(x.layer, y.layer) || x.count != y.count)
-                                throw new AssertionError(source + " layer/order/vertex count " + i);
+                                throw new AssertionError(
+                                        source
+                                                + " layer/order/vertex count "
+                                                + i
+                                                + " expected "
+                                                + x.layer.name
+                                                + "/"
+                                                + x.count
+                                                + " observed "
+                                                + y.layer.name
+                                                + "/"
+                                                + y.count);
                             if (!x.state.equals(y.state))
                                 throw new AssertionError(
                                         source + " source draw state " + x.state + "/" + y.state);
@@ -1436,14 +1844,21 @@ public final class RendererReplacementProbe {
                     try (var scope =
                                     com.radiance.client.vertex.PBRMaterialContext
                                             .pushAlbedoEmission(emission);
-                            var reference = new Provider();
+                            var reference = new Reference();
                             var candidate = new Provider()) {
                         candidate.declaredParts(3333333, "world-item-comparison");
                         var a = renderer.getModel(stack, mc.level, mc.player, 42);
                         var b = renderer.getModel(stack, mc.level, mc.player, 42);
-                        if (!com.radiance.adapter.vanilla.VanillaItemReplacement.eligible(
-                                stack, context, candidate, b))
-                            throw new AssertionError("Expected declared vanilla item " + item);
+                        if (net.neoforged.neoforge.client.extensions.common.IClientItemExtensions
+                                                .of(stack)
+                                        != net.neoforged.neoforge.client.extensions.common
+                                                .IClientItemExtensions.DEFAULT
+                                || !com.radiance.mixin_related.SourceCompatibility.producer(
+                                        b.getClass())
+                                || (!b.isCustomRenderer()
+                                        && !com.radiance.client.vertex.BakedModelTakeover.declared(
+                                                b)))
+                            throw new AssertionError("Expected a published vanilla item " + item);
                         var pose = new PoseStack();
                         pose.translate(.25, -.75, 1.5);
                         pose.mulPose(new org.joml.Quaternionf().rotationXYZ(.13F, -.21F, .31F));
@@ -1456,15 +1871,30 @@ public final class RendererReplacementProbe {
                                 15728640,
                                 net.minecraft.client.renderer.texture.OverlayTexture.NO_OVERLAY,
                                 a);
-                        com.radiance.adapter.vanilla.VanillaItemReplacement.render(
-                                stack,
-                                context,
-                                true,
-                                pose,
+                        com.radiance.client.vertex.BoundPartCapture.collect(
                                 candidate,
-                                15728640,
-                                net.minecraft.client.renderer.texture.OverlayTexture.NO_OVERLAY,
-                                b);
+                                null,
+                                () ->
+                                        renderer.render(
+                                                stack,
+                                                context,
+                                                true,
+                                                pose,
+                                                candidate,
+                                                15728640,
+                                                net.minecraft.client.renderer.texture.OverlayTexture
+                                                        .NO_OVERLAY,
+                                                b));
+                        if (reference.hasCapturedRigidModels()
+                                || (item == net.minecraft.world.item.Items.STONE
+                                        && !candidate.hasCapturedRigidModels()))
+                            throw new AssertionError(
+                                    "Missing independent item submission "
+                                            + item
+                                            + " "
+                                            + context
+                                            + " "
+                                            + emission);
                         var x = meshes(reference);
                         var y = meshes(candidate);
                         if (x.size() != y.size())
@@ -1624,15 +2054,11 @@ public final class RendererReplacementProbe {
         }
         long vertices = 0;
         for (float partial : new float[] {0, .37F, .91F})
-            try (var original = new Provider();
+            try (var original = new Reference();
                     var candidate = new Provider()) {
                 candidate.firstPerson(player);
                 hands.radiance$renderItem(partial, new PoseStack(), original, player, 15728640);
-                try (var evaluation =
-                        com.radiance.adapter.vanilla.VanillaModelPose.source(player)) {
-                    hands.radiance$renderItem(
-                            partial, new PoseStack(), candidate, player, 15728640);
-                }
+                hands.radiance$renderItem(partial, new PoseStack(), candidate, player, 15728640);
                 vertices +=
                         compareMeshes(
                                 "first-person " + pair[0] + " / " + pair[1] + " use=" + use,
@@ -1690,13 +2116,14 @@ public final class RendererReplacementProbe {
             for (var particle : List.of(apparition, pickup))
                 for (int tick = 0; tick < 3; tick++) {
                     for (float partial : new float[] {0, .37F, .91F})
-                        try (var original = new Provider();
+                        try (var original = new Reference();
                                 var candidate = new Provider()) {
                             buffer.set(mc.renderBuffers(), original);
                             try (var emission =
                                     com.radiance.client.vertex.PBRMaterialContext
                                             .pushAlbedoEmission(particle == apparition ? 1 : 0)) {
                                 particle.render(null, camera, partial);
+                                buffer.set(mc.renderBuffers(), candidate);
                                 if (!((com.radiance.adapter.vanilla.VanillaNestedParticleRequests
                                                         .Source)
                                                 particle)
@@ -1811,7 +2238,7 @@ public final class RendererReplacementProbe {
                     "World producer evaluated discarded raster illumination: "
                             + queries[0]
                             + " preview="
-                            + com.radiance.client.render.RasterPreviewScope.active()
+                            + com.radiance.api.render.RasterPreviewScope.active()
                             + " sites="
                             + querySites);
         boolean tintChanged = false;
@@ -1838,7 +2265,7 @@ public final class RendererReplacementProbe {
                         com.radiance.client.render.RenderCaptureContract.enter(
                                 com.radiance.render.contract.DrawTargetContract.ScopeKind.GUI,
                                 "preview-material-probe");
-                var scope = com.radiance.client.render.RasterPreviewScope.enter();
+                var scope = com.radiance.api.render.RasterPreviewScope.enter();
                 var provider = new Provider()) {
             illumination[0] = 0;
             tint[0] = 0x429a31;
@@ -1946,14 +2373,33 @@ public final class RendererReplacementProbe {
             try (var provider = new Provider()) {
                 provider.enablePartModels(
                         sign, mc.getBlockEntityRenderDispatcher().getRenderer(sign), true);
-                com.radiance.adapter.vanilla.VanillaSignRequests.text(
-                        sign,
-                        mc.font,
-                        new PoseStack(),
-                        provider,
-                        15728880,
-                        1,
-                        net.minecraft.world.phys.Vec3.ZERO);
+                try {
+                    var draw =
+                            net.minecraft.client.renderer.blockentity.SignRenderer.class
+                                    .getDeclaredMethod(
+                                            "renderSignText",
+                                            net.minecraft.core.BlockPos.class,
+                                            net.minecraft.world.level.block.entity.SignText.class,
+                                            PoseStack.class,
+                                            net.minecraft.client.renderer.MultiBufferSource.class,
+                                            int.class,
+                                            int.class,
+                                            int.class,
+                                            boolean.class);
+                    draw.setAccessible(true);
+                    draw.invoke(
+                            mc.getBlockEntityRenderDispatcher().getRenderer(sign),
+                            sign.getBlockPos(),
+                            sign.getFrontText(),
+                            new PoseStack(),
+                            provider,
+                            15728880,
+                            sign.getTextLineHeight(),
+                            sign.getMaxTextLineWidth(),
+                            true);
+                } catch (ReflectiveOperationException error) {
+                    throw new AssertionError("Sign text renderer", error);
+                }
                 int vertices = 0;
                 for (var draw : meshes(provider)) {
                     if (draw.stride != 128) throw new AssertionError("Unexpected text encoding");
@@ -2007,7 +2453,7 @@ public final class RendererReplacementProbe {
                     for (int stage : new int[] {0, 4, 9}) {
                         progress.setProgress(stage);
                         for (int warm = 0; warm < 2; warm++)
-                            try (var original = new Provider();
+                            try (var original = new Reference();
                                     var candidate = new Provider()) {
                                 var pose = new PoseStack();
                                 pose.mulPose(
@@ -2443,8 +2889,16 @@ public final class RendererReplacementProbe {
         }
     }
 
-    private static final class Provider extends StorageVertexConsumerProvider
-            implements AutoCloseable {
+    // Always execute the source callbacks on the reference side, even on known factories.
+    private static final class Reference extends Provider {
+        @Override
+        protected com.radiance.render.contract.DrawStateSnapshot captureDrawState(
+                net.minecraft.client.renderer.RenderType layer) {
+            return com.radiance.client.render.MaterialFaces.captureSnapshot(layer);
+        }
+    }
+
+    private static class Provider extends StorageVertexConsumerProvider implements AutoCloseable {
         Provider() {
             super(256);
         }

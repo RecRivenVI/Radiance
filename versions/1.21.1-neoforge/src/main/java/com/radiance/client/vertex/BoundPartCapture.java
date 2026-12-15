@@ -3,23 +3,86 @@ package com.radiance.client.vertex;
 import com.mojang.blaze3d.vertex.*;
 import com.radiance.adapter.vanilla.VanillaEmissionAdapter;
 import com.radiance.adapter.vanilla.VanillaMaterialAdapter;
-import com.radiance.adapter.vanilla.VanillaModelPose;
 import com.radiance.client.proxy.vulkan.TextureProxy;
 import com.radiance.client.render.MaterialFaces;
 import com.radiance.render.contract.*;
+import com.radiance.render.contract.TextureHandle;
+import it.unimi.dsi.fastutil.Hash;
+import it.unimi.dsi.fastutil.objects.Object2ObjectLinkedOpenCustomHashMap;
 import java.util.*;
 import net.minecraft.client.model.geom.ModelPart;
 import net.minecraft.client.renderer.RenderType;
 import net.minecraft.client.renderer.SpriteCoordinateExpander;
 import net.minecraft.client.renderer.texture.TextureAtlasSprite;
-import org.joml.Matrix4f;
 
 /** Bind same-part layers before world-space vertices exist. Native composes each resource once. */
 public final class BoundPartCapture {
-    private record PartPose(ModelPart part, Matrix4f pose) {}
+    public record Part(ModelPart part, PoseStack.Pose pose, int color) {}
+
+    public interface PoseCopy {
+        void radiance$copyFrom(PoseStack.Pose source);
+    }
+
+    // A draw copies its transform before the capture closes. Never lend this storage to
+    // a nested renderer or keep model, material or entity references between invocations.
+    static final class Scratch {
+        private static final ThreadLocal<Scratch> NEXT = new ThreadLocal<>();
+        private static final int LIMIT = 128;
+        private final Object2ObjectLinkedOpenCustomHashMap<Part, List<Input>> groups =
+                new Object2ObjectLinkedOpenCustomHashMap<>(6, PART_POSES);
+        private final ArrayList<PoseStack.Pose> poses = new ArrayList<>(8);
+        private int used;
+
+        static Scratch borrow() {
+            var scratch = NEXT.get();
+            if (scratch == null) return new Scratch();
+            NEXT.set(null);
+            return scratch;
+        }
+
+        Part snapshot(ModelPart part, PoseStack.Pose pose, int color) {
+            PoseStack.Pose saved;
+            if (used == poses.size()) {
+                saved = pose.copy();
+                poses.add(saved);
+            } else {
+                saved = poses.get(used);
+                if ((Object) saved instanceof PoseCopy target) target.radiance$copyFrom(pose);
+                else saved = pose.copy();
+            }
+            ++used;
+            return new Part(part, saved, color);
+        }
+
+        void release() {
+            if (poses.size() > LIMIT) return;
+            groups.clear();
+            used = 0;
+            NEXT.set(this);
+        }
+    }
+
+    // Layers can differ in tint and still share a draw. Geometry and pose must agree.
+    static final Hash.Strategy<Part> PART_POSES =
+            new Hash.Strategy<>() {
+                @Override
+                public int hashCode(Part key) {
+                    // Most parts have only one pose. Compare matrices only on a shared part.
+                    return key == null ? 0 : key.part().hashCode();
+                }
+
+                @Override
+                public boolean equals(Part a, Part b) {
+                    return a == b
+                            || (a != null
+                                    && b != null
+                                    && a.part().equals(b.part())
+                                    && a.pose().pose().equals(b.pose().pose()));
+                }
+            };
 
     private record Input(
-            VanillaModelPose.Part part,
+            Part part,
             RenderType layer,
             VertexConsumer consumer,
             int light,
@@ -30,11 +93,11 @@ public final class BoundPartCapture {
 
     private record LayerInput(
             RenderType layer,
-            com.radiance.client.texture.TextureTasks.Owner texture,
+            TextureHandle texture,
             TextureAtlasSprite sprite,
             SurfaceMaterial.MaterialPolicy policy,
             RenderType glint,
-            com.radiance.client.texture.TextureTasks.Owner glintTexture,
+            TextureHandle glintTexture,
             PBRMaterialContext.State context,
             int type,
             DrawStateSnapshot ordinary,
@@ -42,25 +105,17 @@ public final class BoundPartCapture {
 
     private record Key(List<RigidModelCapture.Binding> bindings) {}
 
-    // Oldest successful use first. A failed binding match must not refresh its resource.
-    private static final LinkedHashMap<Key, Resource> RESOURCES = new LinkedHashMap<>();
-    private static final long BYTE_CAPACITY = 16L * 1024 * 1024;
-    private static long frame, bytes;
+    private static final LocalGeometryCache.Index<Key, Resource> RESOURCES =
+            LocalGeometryCache.WORLD.index(resource -> {});
+    private static long frame;
 
     static void invalidate() {
         SourceBindings.invalidateResources();
         RESOURCES.clear();
-        bytes = 0;
     }
 
     static void beginFrame(long value) {
         frame = value;
-        while (!RESOURCES.isEmpty()) {
-            var oldest = RESOURCES.firstEntry().getValue();
-            if (frame - oldest.used <= 120) break;
-            RESOURCES.pollFirstEntry();
-            bytes -= oldest.bytes;
-        }
     }
 
     private static final class Resource implements RigidModelCapture.Geometry {
@@ -68,7 +123,6 @@ public final class BoundPartCapture {
         final Key key;
         final RigidModelCapture.Geometry base;
         final long bytes;
-        long used = -1;
 
         Resource(Key key) {
             this.key = key;
@@ -84,7 +138,7 @@ public final class BoundPartCapture {
             return base.layer();
         }
 
-        public com.radiance.client.texture.TextureTasks.Owner texture() {
+        public TextureHandle texture() {
             return base.texture();
         }
 
@@ -98,38 +152,53 @@ public final class BoundPartCapture {
     }
 
     private final StorageVertexConsumerProvider owner;
-    private final LinkedHashMap<PartPose, List<Input>> groups = new LinkedHashMap<>();
+    final Scratch scratch = Scratch.borrow();
     private RenderType lastSampleLayer;
     private VertexConsumer lastSampleLeaf;
     private RenderType lastSampleGlint;
-    private com.radiance.client.texture.TextureTasks.Owner lastSampleGlintTexture;
+    private TextureHandle lastSampleGlintTexture;
     private PBRMaterialContext.State lastSampleContext;
     private DrawStateSnapshot lastSampleState;
     private LayerInput lastSampleBinding;
 
-    public BoundPartCapture(StorageVertexConsumerProvider owner) {
+    private BoundPartCapture(StorageVertexConsumerProvider owner) {
         this.owner = owner;
     }
 
-    public StorageVertexConsumerProvider owner() {
-        return owner;
+    private net.minecraft.client.renderer.entity.LivingEntityRenderer<?, ?> renderer;
+    private Object currentModel;
+
+    // A Pre listener may replace the checked model. Let its original consumer write vertices.
+    boolean acceptsModel() {
+        if (renderer == null) return true;
+        var model = renderer.getModel();
+        if (currentModel == model) return true;
+        if (!com.radiance.mixin_related.SourceCompatibility.producer(model.getClass()))
+            return false;
+        currentModel = model;
+        return true;
     }
 
-    public void add(
-            List<VanillaModelPose.Part> parts,
-            RenderType layer,
-            VertexConsumer consumer,
-            int light,
-            int overlay) {
-        if (parts.isEmpty()) return;
-        light = VanillaMaterialAdapter.lightmap(light);
-        if (consumer
-                instanceof
-                StorageOutlineVertexConsumerProvider.WorldOutlineVertexConsumer outline) {
-            for (var part : parts) PartModelCapture.outline(part.part(), part.pose(), outline);
-            if (layer.isOutline()) return;
-            consumer = outline.delegate();
+    public static void collect(
+            StorageVertexConsumerProvider owner,
+            net.minecraft.client.renderer.entity.LivingEntityRenderer<?, ?> renderer,
+            Runnable render) {
+        var previous = owner.collecting;
+        if (previous != null) previous.flush();
+        var parts = new BoundPartCapture(owner);
+        parts.renderer = renderer;
+        owner.collecting = parts;
+        try {
+            render.run();
+            parts.submit();
+        } finally {
+            owner.collecting = previous;
+            parts.scratch.release();
         }
+    }
+
+    void add(Part part, RenderType layer, VertexConsumer consumer, int light, int overlay) {
+        light = VanillaMaterialAdapter.lightmap(light);
         var context = PBRMaterialContext.snapshot();
         DrawStateSnapshot state;
         if (layer == lastSampleLayer
@@ -140,23 +209,31 @@ public final class BoundPartCapture {
             state = owner.captureDrawState(layer);
         }
         var binding = sample(layer, consumer, context, state);
-        for (var part : parts)
-            groups.computeIfAbsent(
-                            new PartPose(part.part(), part.pose().pose()), k -> new ArrayList<>(1))
-                    .add(new Input(part, layer, consumer, light, overlay, context, state, binding));
+        var input = new Input(part, layer, consumer, light, overlay, context, state, binding);
+        scratch.groups.merge(part, List.of(input), BoundPartCapture::appendLayer);
+    }
+
+    static <T> List<T> appendLayer(List<T> layers, List<T> next) {
+        if (layers.size() == 1) {
+            var pair = new ArrayList<T>(2);
+            pair.add(layers.getFirst());
+            layers = pair;
+        }
+        layers.add(next.getFirst());
+        return layers;
     }
 
     private record Descriptor(
             PartModelCapture.Snapshot snapshot,
             RenderType layer,
-            com.radiance.client.texture.TextureTasks.Owner texture,
+            TextureHandle texture,
             TextureAtlasSprite sprite,
             SurfaceMaterial.MaterialPolicy policy,
             int light,
             int overlay,
             int color,
             RenderType glint,
-            com.radiance.client.texture.TextureTasks.Owner glintTexture,
+            TextureHandle glintTexture,
             PBRMaterialContext.State context,
             int type,
             DrawStateSnapshot colour) {
@@ -195,7 +272,7 @@ public final class BoundPartCapture {
             leaf = expanded.radiance$delegate();
         }
         RenderType glint = null;
-        com.radiance.client.texture.TextureTasks.Owner glintTexture = null;
+        TextureHandle glintTexture = null;
         if (leaf instanceof PBRVertexConsumer.GLint decorated) {
             glint = decorated.sourceLayer();
             glintTexture = decorated.textureOwner();
@@ -310,7 +387,7 @@ public final class BoundPartCapture {
 
     public void submit() {
         groups:
-        for (var group : groups.values()) {
+        for (var group : scratch.groups.values()) {
             var first = group.getFirst();
             var access = (PartModelCapture.SourceAccess) (Object) first.part.part();
             if (!access.radiance$declaredPart()) {
@@ -352,17 +429,7 @@ public final class BoundPartCapture {
             Resource resource = null;
             if (slot != null
                     && slot.recipe instanceof Resource cached
-                    && RESOURCES.get(cached.key) == cached) {
-                boolean allResident = true;
-                var cachedBindings = cached.key.bindings;
-                for (int i = 0; i < cachedBindings.size(); i++) {
-                    if (!PartModelCapture.resident(cachedBindings.get(i).geometry())) {
-                        allResident = false;
-                        break;
-                    }
-                }
-                if (allResident) resource = cached;
-            }
+                    && RESOURCES.peek(cached.key) == cached) resource = cached;
             if (resource != null) {
                 if (!(slot.signature instanceof List<?> previous)
                         || previous.size() != group.size()) resource = null;
@@ -373,6 +440,17 @@ public final class BoundPartCapture {
                             resource = null;
                             break;
                         }
+            }
+            if (resource != null) {
+                // A cached binding can outlive one of its base meshes under budget pressure.
+                for (int index = 0; index < resource.key.bindings.size(); index++) {
+                    var binding = resource.key.bindings.get(index);
+                    if (!PartModelCapture.touch(binding.geometry())) {
+                        resource = null;
+                        break;
+                    }
+                }
+                if (resource != null) RESOURCES.get(resource.key);
             }
             if (resource == null) {
                 var signature = new ArrayList<Descriptor>(group.size());
@@ -396,18 +474,12 @@ public final class BoundPartCapture {
                 var key = new Key(List.copyOf(bindings));
                 resource = RESOURCES.get(key);
                 if (resource == null) {
-                    long required = key.bindings.size() * 128L;
-                    while (bytes + required > BYTE_CAPACITY) {
-                        var oldest = RESOURCES.firstEntry();
-                        if (oldest == null || oldest.getValue().used == frame) {
-                            group.forEach(BoundPartCapture::emit);
-                            continue groups;
-                        }
-                        RESOURCES.pollFirstEntry();
-                        bytes -= oldest.getValue().bytes;
+                    var candidate = new Resource(key);
+                    resource = RESOURCES.admit(key, candidate, candidate.bytes);
+                    if (resource == null) {
+                        group.forEach(BoundPartCapture::emit);
+                        continue groups;
                     }
-                    resource = new Resource(key);
-                    bytes += resource.bytes;
                 }
                 if (slot != null) {
                     slot.signature = List.copyOf(signature);
@@ -417,14 +489,10 @@ public final class BoundPartCapture {
                         "SOURCE", "BINDING_PREPARED", 1, "");
             } else
                 com.radiance.api.audit.RenderAuditBridge.counter("SOURCE", "BINDING_REUSED", 1, "");
-            if (resource.used != frame) {
-                RESOURCES.putLast(resource.key, resource);
-                resource.used = frame;
-            }
-            for (var binding : resource.key.bindings) PartModelCapture.touch(binding.geometry());
+            var active = resource.key.bindings;
             var draw =
                     RigidModelCapture.draw(resource, first.part.pose().pose(), history)
-                            .withState(resource.key.bindings.getFirst().state());
+                            .withState(active.getFirst().state());
             if (uniform)
                 draw.surface(
                         slot == null
@@ -444,7 +512,8 @@ public final class BoundPartCapture {
 
     public void flush() {
         submit();
-        groups.clear();
+        scratch.groups.clear();
+        scratch.used = 0;
     }
 
     private static void emit(Input input) {
@@ -470,24 +539,6 @@ public final class BoundPartCapture {
                             input.light,
                             input.overlay,
                             input.part.color());
-        }
-    }
-
-    /** Emit an immutable local template to procedural control/preview consumers. */
-    public static void emitTemplate(
-            List<VanillaModelPose.Part> parts, VertexConsumer consumer, int light, int overlay) {
-        for (var part : parts) {
-            var access = (PartModelCapture.SourceAccess) (Object) part.part();
-            var source = PartModelCapture.localSource(part.part(), access.radiance$cubes());
-            var snapshot =
-                    source == null
-                            ? PartModelCapture.Snapshot.read(access.radiance$cubes())
-                            : source.snapshot;
-            if (snapshot != null)
-                snapshot.emit(consumer, part.pose(), light, overlay, part.color());
-            else
-                for (var cube : access.radiance$cubes())
-                    cube.compile(part.pose(), consumer, light, overlay, part.color());
         }
     }
 }

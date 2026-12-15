@@ -8,6 +8,7 @@ import com.radiance.client.option.Options;
 import com.radiance.client.texture.EmissionRecorder;
 import com.radiance.client.texture.TextureTasks;
 import com.radiance.client.texture.TextureTracker;
+import com.radiance.render.contract.TextureHandle;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
 import org.lwjgl.system.MemoryUtil;
@@ -55,7 +56,7 @@ public class TextureProxy {
         releaseTextureId(TASKS.owner(id), fallbackId);
     }
 
-    public static synchronized void releaseTextureId(TextureTasks.Owner owner, int fallbackId) {
+    public static synchronized void releaseTextureId(TextureHandle owner, int fallbackId) {
         if (owner == null) return;
         int id = owner.id();
         if (id == fallbackId) {

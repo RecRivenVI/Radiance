@@ -47,6 +47,38 @@ class BlockEntityPublicationsTest {
     }
 
     @Test
+    void eachPublicationCanAdvanceWhileAnotherWaits() {
+        class Source implements SectionHandoff.Participant {
+            int polls;
+            boolean ready;
+
+            public boolean ready() {
+                polls++;
+                return ready;
+            }
+
+            public void publish() {
+                throw new AssertionError("Publishing while polling");
+            }
+
+            public void cancel() {
+                throw new AssertionError("Cancelling while polling");
+            }
+        }
+
+        var first = new Source();
+        var second = new Source();
+        var pair = java.util.List.<SectionHandoff.Participant>of(first, second);
+        assertEquals(0, SectionHandoff.firstBlocked(pair));
+        first.ready = true;
+        assertEquals(1, SectionHandoff.firstBlocked(pair));
+        second.ready = true;
+        assertEquals(-1, SectionHandoff.firstBlocked(pair));
+        assertEquals(3, first.polls);
+        assertEquals(3, second.polls);
+    }
+
+    @Test
     void visibleUnseenRemovedAndHeldOwnersKeepIndependentLifetimes() {
         var first = owner();
         var unseen = owner();
@@ -65,7 +97,7 @@ class BlockEntityPublicationsTest {
             assertEquals(1, BlockEntityPublications.counters()[0]);
             assertFalse(BlockEntityPublications.removed(unseen));
             assertFalse(BlockEntityPublications.removed(removed));
-            var hold = BlockEntityPublications.retainSource(null, null, () -> true);
+            var hold = SectionHandoff.retainBlockEntities(null, null, () -> true);
             BlockEntityPublications.removed(first);
             BlockEntityPublications.endFrame();
             assertEquals(1, BlockEntityPublications.counters()[0]);
@@ -83,7 +115,7 @@ class BlockEntityPublicationsTest {
             assertFalse(
                     BlockEntityPublications.capture(entity, storage, List.of(), data(), data()));
             assertTrue(BlockEntityPublications.removed(entity));
-            var hold = BlockEntityPublications.retainSource(null, null, () -> true);
+            var hold = SectionHandoff.retainBlockEntities(null, null, () -> true);
             BlockEntityPublications.endFrame();
             assertEquals(1, BlockEntityPublications.counters()[0]);
             assertTrue(hold.ready());

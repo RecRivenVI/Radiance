@@ -74,8 +74,8 @@ void main() {
     loadTriangle(geometryBufferIndex, gl_PrimitiveID, i0, i1, i2, p0, p1, p2, m0, m1, m2);
     if (!selectMainSurfaceLayer(mainRay,geometryBufferIndex,gl_PrimitiveID,
         vec3(1.0-attribs.x-attribs.y,attribs),gl_HitKindEXT==gl_HitKindFrontFacingTriangleEXT,
-        gl_WorldRayOriginEXT,gl_WorldRayDirectionEXT,worldUBO.seed,gl_HitTEXT,
-        mat3(gl_ObjectToWorldEXT),p0,p1,p2,m0,m1,m2)) { raySetStop(mainRay, true); return; }
+        sceneCameraPosition(gl_WorldRayOriginEXT, worldUBO),gl_WorldRayDirectionEXT,worldUBO.seed,gl_HitTEXT,
+        mat3(sceneCameraPose(gl_ObjectToWorldEXT, worldUBO)),p0,p1,p2,m0,m1,m2)) { raySetStop(mainRay, true); return; }
 
 
     vec3 bary = vec3(1.0 - (attribs.x + attribs.y), attribs.x, attribs.y);
@@ -143,7 +143,7 @@ void main() {
         mainRay.throughput *= vec3(1.0 - alpha);
     }
 
-    vec3 worldPos = gl_WorldRayOriginEXT + gl_WorldRayDirectionEXT * gl_HitTEXT;
+    vec3 worldPos = sceneCameraPosition(gl_WorldRayOriginEXT, worldUBO) + gl_WorldRayDirectionEXT * gl_HitTEXT;
     vec3 geoNormalObj = normalize(cross(p1.pos - p0.pos, p2.pos - p0.pos));
     mat3 normalMatrix = mat3(gl_WorldToObject3x4EXT);
     vec3 normal = normalize(normalMatrix * geoNormalObj);

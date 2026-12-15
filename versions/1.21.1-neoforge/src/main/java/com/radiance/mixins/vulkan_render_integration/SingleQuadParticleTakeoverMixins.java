@@ -1,7 +1,7 @@
 package com.radiance.mixins.vulkan_render_integration;
 
 import com.mojang.blaze3d.vertex.VertexConsumer;
-import com.radiance.client.render.RasterPreviewScope;
+import com.radiance.api.render.RasterPreviewScope;
 import com.radiance.client.vertex.ParticleQuadTakeover;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.particle.Particle;

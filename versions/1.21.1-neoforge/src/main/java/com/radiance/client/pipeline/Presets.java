@@ -7,6 +7,11 @@ public enum Presets {
     RT_NRD_XESS("RT_NRD_XESS", "render_pipeline.preset.rt_nrd_xess"),
     ;
 
+    static Presets find(String key) {
+        for (Presets preset : values()) if (preset.key.equals(key)) return preset;
+        return null;
+    }
+
     public final String name;
     public final String key;
 

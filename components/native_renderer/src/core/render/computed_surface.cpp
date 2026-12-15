@@ -1,3 +1,4 @@
+#include "core/vulkan/image_sync.hpp"
 #include "computed_surface.hpp"
 #include "render_framework.hpp"
 #include "core/diagnostics/frame_profile.hpp"
@@ -107,16 +108,9 @@ void ComputedSurfaceDispatch::record(Framework &f, const std::shared_ptr<vk::Com
     f.frameResourceRetainer().retain(shared_from_this());
     auto cmd = commands->vkCommandBuffer();
     auto stamp = f.safeAcquireCurrentContext()->auditGpu.begin(cmd, "surface-compute");
-    VkImageMemoryBarrier image{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-    image.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-    image.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    image.oldLayout = field->imageLayout();
-    image.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-    image.srcQueueFamilyIndex = image.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    image.image = field->vkImage();
-    image.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr,
-                         0, nullptr, 1, &image);
+    vk::recordImageBarrier(cmd, vk::imageBarrier(field, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                                                 VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT));
+    field->imageLayout() = VK_IMAGE_LAYOUT_GENERAL;
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, program->pipeline->vkPipeline());
     auto set = table->descriptorSet()[0];
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, table->vkPipelineLayout(), 0, 1, &set, 0, nullptr);
@@ -128,18 +122,14 @@ void ComputedSurfaceDispatch::record(Framework &f, const std::shared_ptr<vk::Com
         vkCmdDispatch(cmd, groups, 1, 1);
         first += uint64_t(groups) * 64;
     }
-    image.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    image.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-    image.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-    image.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    VkMemoryBarrier memory{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-    memory.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    memory.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                         VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
-                             VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
-                         0, 1, &memory, 0, nullptr, 1, &image);
-    field->imageLayout() = image.newLayout;
+    commands->barriersMemory(
+        {{VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+          VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR | VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR,
+          VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR}});
+    vk::recordImageBarrier(cmd, vk::imageBarrier(field, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                                 VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR,
+                                                 VK_ACCESS_2_SHADER_SAMPLED_READ_BIT));
+    field->imageLayout() = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     mcvr::audit::computedSurface(f, commands, *this);
     f.safeAcquireCurrentContext()->auditGpu.end(cmd, stamp);
     recorded = true;

@@ -22,60 +22,6 @@ extern "C" JNIEXPORT jintArray JNICALL Java_com_radiance_client_proxy_world_Enti
     });
 }
 
-extern "C" JNIEXPORT void JNICALL Java_com_radiance_client_proxy_world_EntityProxy_queueRigidModelsV2(JNIEnv *env,
-                                                                                                      jclass,
-                                                                                                      jint abiVersion,
-                                                                                                      jint recordStride,
-                                                                                                      jint byteCount,
-                                                                                                      jlong records,
-                                                                                                      jint count,
-                                                                                                      jlong groups,
-                                                                                                      jint groupCount) {
-    jni::invokeVoid(
-        env, "Queue rigid models",
-        [&] {
-            mcvr::rigid::validateBatch(abiVersion, recordStride, byteCount, count);
-            auto world = Renderer::instance().inputWorld();
-            if (!world) throw std::logic_error("Rigid models submitted without a world");
-            if (count < 0 || groupCount < 0) throw std::invalid_argument("Negative rigid model batch size");
-            world->entities()->queueRigidModels(
-                reinterpret_cast<const mcvr::rigid::SubmissionRecord *>(records), static_cast<size_t>(count),
-                reinterpret_cast<const char *const *>(groups), static_cast<size_t>(groupCount));
-        },
-        jni::BoundaryPolicy::producerWorld);
-}
-
-extern "C" JNIEXPORT void JNICALL
-Java_com_radiance_client_proxy_world_EntityProxy_queueRigidModelsV3(JNIEnv *env,
-                                                                    jclass,
-                                                                    jint abiVersion,
-                                                                    jint recordStride,
-                                                                    jint byteCount,
-                                                                    jlong records,
-                                                                    jint count,
-                                                                    jlong groups,
-                                                                    jint groupCount,
-                                                                    jint bindingVersion,
-                                                                    jint bindingBytes,
-                                                                    jlong bindings,
-                                                                    jint bindingCount) {
-    jni::invokeVoid(
-        env, "Queue declared local model bindings",
-        [&] {
-            mcvr::rigid::validateBatch(abiVersion, recordStride, byteCount, count);
-            mcvr::rigid::validateBindingBatch(bindingVersion, bindingBytes, bindingCount);
-            if (groupCount < 0 || (bindingCount && !bindings))
-                throw std::invalid_argument("Missing local model binding input");
-            auto world = Renderer::instance().inputWorld();
-            if (!world) throw std::logic_error("Local model submitted without a world");
-            world->entities()->queueRigidModels(
-                reinterpret_cast<const mcvr::rigid::SubmissionRecord *>(records), size_t(count),
-                reinterpret_cast<const char *const *>(groups), size_t(groupCount),
-                {reinterpret_cast<const mcvr::rigid::ModelBinding *>(bindings), size_t(bindingCount)});
-        },
-        jni::BoundaryPolicy::producerWorld);
-}
-
 JNIEXPORT jboolean JNICALL Java_com_radiance_client_proxy_world_EntityProxy_beginCachedCloud(
     JNIEnv *env, jclass, jlong revision, jdouble x, jdouble y, jdouble z) {
     return jni::invoke<jboolean>(

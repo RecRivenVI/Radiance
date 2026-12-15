@@ -40,6 +40,8 @@ struct InstancingInstance {
     mcvr::scene::InstanceParameters parameters{};
     glm::mat4 embeddingPose{1.0f};
     glm::mat3 embeddingNormal{1.0f};
+    glm::mat4 decodedTransform{1.0f};
+    InstancingAppearance decodedAppearance{};
 };
 
 struct PreparedInstance {
@@ -86,7 +88,9 @@ class Instancing : public SharedObject<Instancing> {
                                       bool embedded);
     void deleteInstance(uint64_t id);
     void bindSpace(uint64_t id, uint64_t space) {
-        instances_.at(id).space = space;
+        auto instance = instances_.at(id);
+        instance.space = space;
+        instances_.put(id, std::move(instance), false);
     }
     MCVR_CORE_API void beginFrame(glm::ivec3 renderOrigin, double renderTicks);
     MCVR_CORE_API void renderCrumbling(const uint64_t *instances,
@@ -98,7 +102,7 @@ class Instancing : public SharedObject<Instancing> {
         return crumbling_.contains(id);
     }
     std::vector<std::shared_ptr<vk::BLASBatchBuilder>> drainPendingBlasBuilders();
-    std::vector<PreparedInstance> preparedInstances() const;
+    std::span<const PreparedInstance> preparedInstances();
     size_t residentModelCount() const;
     void close();
 
@@ -110,7 +114,15 @@ class Instancing : public SharedObject<Instancing> {
     glm::ivec3 renderOrigin_{0};
     double renderTicks_ = 0.0;
     std::unordered_map<int, std::shared_ptr<InstancingModel>> models_;
-    std::unordered_map<uint64_t, InstancingInstance> instances_;
+    mcvr::scene::PersistentInstanceEngine<InstancingInstance> instances_;
+    struct Source {
+        const Instancing *engine;
+        const InstancingInstance *instance;
+    };
+    std::vector<std::pair<uint64_t, uint64_t>> signatureScratch_, acceptedSignature_;
+    std::vector<Source> preparedOrder_;
+    std::vector<PreparedInstance> preparedScratch_;
+    void collectOrder(std::vector<std::pair<uint64_t, uint64_t>> &signature, std::vector<Source> *sources) const;
     std::vector<std::shared_ptr<vk::BLASBatchBuilder>> pendingBlasBuilders_;
     struct Crumbling {
         int64_t position;

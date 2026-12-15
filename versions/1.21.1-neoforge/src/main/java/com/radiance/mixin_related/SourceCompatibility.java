@@ -40,6 +40,7 @@ public final class SourceCompatibility {
                 MixinPlugin.STATE_SOURCE_PROPERTY,
                 List.of(
                         "net.minecraft.client.renderer.RenderType",
+                        "net.minecraft.client.renderer.RenderType$CompositeRenderType",
                         "net.minecraft.client.renderer.RenderType$CompositeState",
                         "net.minecraft.client.renderer.RenderStateShard",
                         "net.minecraft.client.renderer.Sheets")),
@@ -51,6 +52,8 @@ public final class SourceCompatibility {
 
         final String property;
         final List<String> classes;
+
+        private volatile Verdict verdict;
 
         Source(String property, List<String> classes) {
             this.property = property;
@@ -64,112 +67,110 @@ public final class SourceCompatibility {
         }
     }
 
-    private static final Map<Source, Verdict> VERDICTS = new EnumMap<>(Source.class);
-    private static final Map<Class<?>, Verdict> PRODUCERS = new WeakHashMap<>();
-    private static final Map<Class<?>, Verdict> DECLARATIONS = new WeakHashMap<>();
+    // Preserve the report without retaining class loaders. Normal frame queries only read
+    // the per-class decision and never re-enter the audit or its reporting lock.
+    private static final Map<Class<?>, Verdict> REPORT =
+            Collections.synchronizedMap(new WeakHashMap<>());
+    private static final ClassValue<Verdict> PRODUCERS = cache(true);
+    private static final ClassValue<Verdict> DECLARATIONS = cache(false);
 
     private SourceCompatibility() {}
 
-    public static synchronized boolean compatible(Source source) {
-        var verdict = VERDICTS.get(source);
+    public static boolean compatible(Source source) {
+        var verdict = source.verdict;
         if (verdict == null) {
-            verdict = inspect(source);
-            VERDICTS.put(source, verdict);
-            com.mojang.logging.LogUtils.getLogger()
-                    .info(
-                            "TAKEOVER_SOURCE source={} route={} reason={} evidence={}",
-                            source,
-                            verdict.compatible ? "DIRECT" : "CAPTURE",
-                            verdict.reason,
-                            verdict.evidence);
+            synchronized (source) {
+                verdict = source.verdict;
+                if (verdict == null) {
+                    verdict = inspect(source);
+                    source.verdict = verdict;
+                    com.mojang.logging.LogUtils.getLogger()
+                            .info(
+                                    "TAKEOVER_SOURCE source={} route={} reason={} evidence={}",
+                                    source,
+                                    verdict.compatible ? "DIRECT" : "CAPTURE",
+                                    verdict.reason,
+                                    verdict.evidence);
+                }
+            }
         }
         return verdict.compatible;
     }
 
-    public static synchronized Map<String, Verdict> coverage() {
+    public static Map<String, Verdict> coverage() {
         var result = new LinkedHashMap<String, Verdict>();
-        for (var entry : VERDICTS.entrySet()) result.put(entry.getKey().name(), entry.getValue());
-        for (var entry : PRODUCERS.entrySet())
-            result.put(entry.getKey().getName(), entry.getValue());
+        for (var source : Source.values()) {
+            var verdict = source.verdict;
+            if (verdict != null) result.put(source.name(), verdict);
+        }
+        REPORT.forEach((type, verdict) -> result.put(type.getName(), verdict));
         return Map.copyOf(result);
     }
 
-    public static synchronized boolean producer(Class<?> actual) {
-        return producer(actual, true, PRODUCERS);
+    public static boolean producer(Class<?> actual) {
+        return PRODUCERS.get(actual).compatible;
     }
 
     /** A known leaf algorithm whose ambient parent query is deliberately not evaluated. */
-    public static synchronized boolean declaredProducer(Class<?> actual) {
-        return producer(actual, false, DECLARATIONS);
+    public static boolean declaredProducer(Class<?> actual) {
+        return DECLARATIONS.get(actual).compatible;
     }
 
-    private static boolean producer(
-            Class<?> actual, boolean hierarchy, Map<Class<?>, Verdict> cache) {
-        var existing = cache.get(actual);
-        if (existing != null) return existing.compatible;
-        var evidence = new ArrayList<String>();
-        Verdict verdict;
-        try {
-            if (!actual.getName().startsWith("net.minecraft.")) {
-                verdict =
-                        new Verdict(
-                                false, "Producer is outside the current vanilla stage", evidence);
-                cache.put(actual, verdict);
+    private static ClassValue<Verdict> cache(boolean hierarchy) {
+        return new ClassValue<>() {
+            @Override
+            protected Verdict computeValue(Class<?> type) {
+                var verdict = inspectProducer(type, hierarchy);
+                if (hierarchy) REPORT.put(type, verdict);
                 com.mojang.logging.LogUtils.getLogger()
                         .info(
-                                "TAKEOVER_SOURCE source={} route=CAPTURE reason={}",
-                                actual.getName(),
-                                verdict.reason);
-                return false;
+                                "TAKEOVER_SOURCE source={} route={} reason={} evidence={}",
+                                (hierarchy ? "" : "declared/") + type.getName(),
+                                verdict.compatible
+                                        ? (hierarchy ? "DIRECT_ELIGIBLE" : "DECLARATION_VERIFIED")
+                                        : "CAPTURE",
+                                verdict.reason,
+                                verdict.evidence);
+                return verdict;
             }
+        };
+    }
+
+    private static Verdict inspectProducer(Class<?> actual, boolean hierarchy) {
+        var evidence = new ArrayList<String>();
+        if (!actual.getName().startsWith("net.minecraft.")) {
+            return new Verdict(false, "Producer is outside the current vanilla stage", evidence);
+        }
+        try {
             var trail =
                     Launcher.INSTANCE
                             .environment()
                             .getProperty(IEnvironment.Keys.AUDITTRAIL.get())
                             .orElseThrow(
                                     () -> new IllegalStateException("No ModLauncher class audit"));
-            verdict =
-                    new Verdict(
-                            true,
-                            hierarchy
-                                    ? "loaded producer hierarchy verified"
-                                    : "loaded algorithm declaration verified",
-                            evidence);
             for (var type = actual;
                     type != null && !type.getName().startsWith("java.");
                     type = hierarchy ? type.getSuperclass() : null) {
                 var activities = trail.getActivityFor(type.getName());
-                if (activities.isEmpty()) {
-                    verdict =
-                            new Verdict(
-                                    false, "No loaded producer audit: " + type.getName(), evidence);
-                    break;
-                }
+                if (activities.isEmpty())
+                    return new Verdict(
+                            false, "No loaded producer audit: " + type.getName(), evidence);
                 for (var activity : activities) {
                     evidence.add(type.getName() + ":" + activity.getActivityString());
-                    var reason = rejection(activity.getType().name(), activity.getContext());
-                    if (reason != null) {
-                        verdict = new Verdict(false, type.getName() + ":" + reason, evidence);
-                        break;
-                    }
+                    var reason = rejection(type, activity.getType().name(), activity.getContext());
+                    if (reason != null)
+                        return new Verdict(false, type.getName() + ":" + reason, evidence);
                 }
-                if (!verdict.compatible) break;
             }
-            if (verdict.compatible) verdict = new Verdict(true, verdict.reason, evidence);
+            return new Verdict(
+                    true,
+                    hierarchy
+                            ? "loaded producer hierarchy verified"
+                            : "loaded algorithm declaration verified",
+                    evidence);
         } catch (LinkageError | RuntimeException failure) {
-            verdict = new Verdict(false, "Loaded producer audit unavailable: " + failure, evidence);
+            return new Verdict(false, "Loaded producer audit unavailable: " + failure, evidence);
         }
-        cache.put(actual, verdict);
-        com.mojang.logging.LogUtils.getLogger()
-                .info(
-                        "TAKEOVER_SOURCE source={} route={} reason={} evidence={}",
-                        (hierarchy ? "" : "declared/") + actual.getName(),
-                        verdict.compatible
-                                ? (hierarchy ? "DIRECT_ELIGIBLE" : "DECLARATION_VERIFIED")
-                                : "CAPTURE",
-                        verdict.reason,
-                        verdict.evidence);
-        return verdict.compatible;
     }
 
     private static Verdict inspect(Source source) {
@@ -197,7 +198,8 @@ public final class SourceCompatibility {
                     return new Verdict(false, "No loaded-class audit: " + name, evidence);
                 for (var activity : activities) {
                     evidence.add(name + ":" + activity.getActivityString());
-                    String reason = rejection(activity.getType().name(), activity.getContext());
+                    String reason =
+                            rejection(actual, activity.getType().name(), activity.getContext());
                     if (reason != null) return new Verdict(false, name + ": " + reason, evidence);
                 }
             }
@@ -207,153 +209,7 @@ public final class SourceCompatibility {
         }
     }
 
-    @FunctionalInterface
-    interface AuditActivityProvider {
-        List<ActivityRecord> activitiesFor(String className);
-    }
-
-    record ActivityRecord(String type, String[] context, String description) {}
-
-    public static synchronized com.radiance.render.contract.SourceAdmission.FamilyVerdict
-            evaluateStateContract(
-                    String family,
-                    Class<?> sourceClass,
-                    long expectedResourceEpoch,
-                    long actualResourceEpoch,
-                    boolean stateCompatible) {
-        Objects.requireNonNull(family, "family");
-        Objects.requireNonNull(sourceClass, "sourceClass");
-        boolean base = producer(sourceClass);
-        var verdict =
-                evaluateStateContract(
-                        family,
-                        sourceClass.getName(),
-                        base,
-                        expectedResourceEpoch,
-                        actualResourceEpoch,
-                        stateCompatible,
-                        modLauncherActivityProvider());
-        recordStateDivergence(verdict);
-        return verdict;
-    }
-
-    static com.radiance.render.contract.SourceAdmission.FamilyVerdict evaluateStateContract(
-            String family,
-            String sourceClassName,
-            boolean baseCompatible,
-            long expectedResourceEpoch,
-            long actualResourceEpoch,
-            boolean stateCompatible,
-            AuditActivityProvider activityProvider) {
-        Objects.requireNonNull(family, "family");
-        Objects.requireNonNull(sourceClassName, "sourceClassName");
-        long safeEpoch = Math.max(0L, actualResourceEpoch);
-        if (!baseCompatible) {
-            return new com.radiance.render.contract.SourceAdmission.FamilyVerdict(
-                    family,
-                    com.radiance.render.contract.SourceAdmission.FamilyKind.OPTIONAL_ADAPTER,
-                    com.radiance.render.contract.SourceAdmission.Stage.STATE_EPOCH_VALIDATION,
-                    com.radiance.render.contract.SourceAdmission.Status.DEGRADED_TO_CAPTURE,
-                    "Base source contract is incompatible for " + sourceClassName,
-                    List.of("base:incompatible", sourceClassName),
-                    safeEpoch);
-        }
-        if (expectedResourceEpoch != actualResourceEpoch) {
-            return new com.radiance.render.contract.SourceAdmission.FamilyVerdict(
-                    family,
-                    com.radiance.render.contract.SourceAdmission.FamilyKind.OPTIONAL_ADAPTER,
-                    com.radiance.render.contract.SourceAdmission.Stage.STATE_EPOCH_VALIDATION,
-                    com.radiance.render.contract.SourceAdmission.Status.DEGRADED_TO_CAPTURE,
-                    "Resource epoch drifted for "
-                            + sourceClassName
-                            + ": expected "
-                            + expectedResourceEpoch
-                            + ", actual "
-                            + actualResourceEpoch,
-                    List.of("epoch:" + expectedResourceEpoch + "!=" + actualResourceEpoch),
-                    safeEpoch);
-        }
-        if (!stateCompatible) {
-            return new com.radiance.render.contract.SourceAdmission.FamilyVerdict(
-                    family,
-                    com.radiance.render.contract.SourceAdmission.FamilyKind.OPTIONAL_ADAPTER,
-                    com.radiance.render.contract.SourceAdmission.Stage.STATE_EPOCH_VALIDATION,
-                    com.radiance.render.contract.SourceAdmission.Status.DEGRADED_TO_CAPTURE,
-                    "Runtime custom state or hook divergence detected for " + sourceClassName,
-                    List.of("state:diverged", sourceClassName),
-                    safeEpoch);
-        }
-        if (activityProvider != null) {
-            List<ActivityRecord> activities = activityProvider.activitiesFor(sourceClassName);
-            if (activities != null) {
-                var evidence = new ArrayList<String>();
-                for (ActivityRecord activity : activities) {
-                    evidence.add(sourceClassName + ":" + activity.description());
-                    String reason = rejection(activity.type(), activity.context());
-                    if (reason != null) {
-                        return new com.radiance.render.contract.SourceAdmission.FamilyVerdict(
-                                family,
-                                com.radiance.render.contract.SourceAdmission.FamilyKind
-                                        .OPTIONAL_ADAPTER,
-                                com.radiance.render.contract.SourceAdmission.Stage
-                                        .STATE_EPOCH_VALIDATION,
-                                com.radiance.render.contract.SourceAdmission.Status
-                                        .DEGRADED_TO_CAPTURE,
-                                "Unreviewed bytecode mutation in "
-                                        + sourceClassName
-                                        + ": "
-                                        + reason,
-                                evidence,
-                                safeEpoch);
-                    }
-                }
-            }
-        }
-        return new com.radiance.render.contract.SourceAdmission.FamilyVerdict(
-                family,
-                com.radiance.render.contract.SourceAdmission.FamilyKind.OPTIONAL_ADAPTER,
-                com.radiance.render.contract.SourceAdmission.Stage.STATE_EPOCH_VALIDATION,
-                com.radiance.render.contract.SourceAdmission.Status.ADMITTED,
-                "State and resource epoch verified for " + sourceClassName,
-                List.of("epoch:" + safeEpoch, sourceClassName),
-                safeEpoch);
-    }
-
-    public static void recordStateDivergence(
-            com.radiance.render.contract.SourceAdmission.FamilyVerdict verdict) {
-        Objects.requireNonNull(verdict, "verdict");
-        if (verdict.status() != com.radiance.render.contract.SourceAdmission.Status.ADMITTED) {
-            com.radiance.api.render.RenderPlatform.recordAdmission(verdict);
-            com.mojang.logging.LogUtils.getLogger()
-                    .info(
-                            "TAKEOVER_STATE family={} stage={} status={} epoch={} reason={} evidence={}",
-                            verdict.family(),
-                            verdict.stage(),
-                            verdict.status(),
-                            verdict.resourceEpoch(),
-                            verdict.reason(),
-                            verdict.evidence());
-        }
-    }
-
-    private static AuditActivityProvider modLauncherActivityProvider() {
-        return className -> {
-            var opt =
-                    Launcher.INSTANCE.environment().getProperty(IEnvironment.Keys.AUDITTRAIL.get());
-            if (opt.isEmpty()) return List.of();
-            var list = new ArrayList<ActivityRecord>();
-            for (var activity : opt.get().getActivityFor(className)) {
-                list.add(
-                        new ActivityRecord(
-                                activity.getType().name(),
-                                activity.getContext(),
-                                activity.getActivityString()));
-            }
-            return list;
-        };
-    }
-
-    static String rejection(String type, String[] context) {
+    static String rejection(Class<?> target, String type, String[] context) {
         if (type.equals(ITransformerActivity.Type.REASON.name())) return null;
         if (context.length == 0) return "Unattributed bytecode transformation";
         if (!type.equals(ITransformerActivity.Type.PLUGIN.name()))
@@ -368,6 +224,7 @@ public final class SourceCompatibility {
                         && context[1].equals("APP")
                         && (context[2].startsWith("radiance.mixins.json:")
                                 || context[2].startsWith("com.radiance.mixins.")
+                                || AccessorMixins.applied(target, context[2])
                                 || com.radiance.api.render.ReviewedTransformations.accepts(
                                         context[2]))) yield null;
                 yield "Unregistered Mixin activity " + String.join(":", context);

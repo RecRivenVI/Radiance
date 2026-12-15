@@ -43,9 +43,6 @@ class ScreenEffectsTest {
     void nativeCannotReceiveMalformedProgramOrNonFiniteParameters() {
         assertThrows(
                 IllegalArgumentException.class,
-                () -> new ScreenEffects.SpirvProgram("probe:bad", new byte[21], 1));
-        assertThrows(
-                IllegalArgumentException.class,
                 () ->
                         new ScreenEffects.Pass(
                                 ScreenEffects.Program.BLUR,

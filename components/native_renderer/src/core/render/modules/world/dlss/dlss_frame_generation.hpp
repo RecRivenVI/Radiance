@@ -4,16 +4,15 @@
 class Framework;
 class FrameworkContext;
 struct PipelineContext;
-// Inputs are produced only on the presenting queue. The default SL queue mode
-// orders subsequent GPU reuse; teardown follows proxy device-wait-idle.
+// Inputs tagged until presentation are owned by their recording slot.
+// Teardown follows the synchronized framework idle boundary.
 class DlssFrameGeneration {
   public:
     ~DlssFrameGeneration();
-    void captureHudless(Framework &, FrameworkContext &, const std::shared_ptr<vk::DeviceLocalImage> &);
-    void blurHudless(Framework &,
-                     FrameworkContext &,
-                     const vk::Data::OverlayPostUBO &,
-                     const std::shared_ptr<vk::DeviceLocalImage> &);
+    void captureHudless(Framework &,
+                        FrameworkContext &,
+                        const std::shared_ptr<vk::DeviceLocalImage> &,
+                        const std::shared_ptr<vk::DeviceLocalImage> &target);
     std::shared_ptr<vk::DeviceLocalImage>
     record(Framework &, FrameworkContext &, const std::shared_ptr<PipelineContext> &);
     bool generated() const {
@@ -31,17 +30,10 @@ class DlssFrameGeneration {
                     const std::shared_ptr<vk::DeviceLocalImage> &,
                     const std::shared_ptr<vk::DeviceLocalImage> &);
     std::shared_ptr<vk::Device> device_;
-    std::shared_ptr<vk::DeviceLocalImage> depth_, uiAlpha_;
+    std::vector<std::shared_ptr<vk::DeviceLocalImage>> depth_, uiAlpha_;
     std::vector<std::shared_ptr<vk::DeviceLocalImage>> hudless_;
     std::vector<std::shared_ptr<vk::DescriptorTable>> coverageResetTables_;
     std::shared_ptr<vk::ComputePipeline> coverageResetPipeline_;
-    std::vector<std::shared_ptr<vk::DeviceLocalImage>> hudlessBlurScratch_;
-    std::vector<std::shared_ptr<vk::DeviceLocalImage>> hudlessBlurWeighted_;
-    std::vector<std::shared_ptr<vk::DescriptorTable>> hudlessWeightTables_;
-    std::shared_ptr<vk::ComputePipeline> hudlessWeightPipeline_;
-    std::vector<std::shared_ptr<vk::DescriptorTable>> hudlessBlurTables_;
-    std::shared_ptr<vk::ComputePipeline> hudlessBlurPipeline_;
-    std::shared_ptr<vk::Sampler> hudlessBlurSampler_;
     std::vector<std::shared_ptr<vk::DescriptorTable>> depthTables_, uiTables_;
     std::shared_ptr<vk::ComputePipeline> depthPipeline_, uiPipeline_;
     bool backgroundLimitReported_ = false;

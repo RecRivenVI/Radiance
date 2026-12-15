@@ -5,13 +5,13 @@ import static org.junit.jupiter.api.Assertions.*;
 import com.mojang.blaze3d.vertex.MeshData;
 import com.radiance.client.texture.TextureTasks;
 import com.radiance.render.contract.DrawStateSnapshot;
+import com.radiance.render.contract.TextureHandle;
 import java.util.*;
 import net.minecraft.client.renderer.RenderType;
 import org.junit.jupiter.api.Test;
 
 class RigidTextureDependenciesTest {
-    private record Geometry(List<TextureTasks.Owner> textures)
-            implements RigidModelCapture.Geometry {
+    private record Geometry(List<TextureHandle> textures) implements RigidModelCapture.Geometry {
         public long id() {
             return 1;
         }
@@ -20,7 +20,7 @@ class RigidTextureDependenciesTest {
             throw new AssertionError("No rendering required");
         }
 
-        public TextureTasks.Owner texture() {
+        public TextureHandle texture() {
             return textures.getFirst();
         }
 
@@ -41,7 +41,7 @@ class RigidTextureDependenciesTest {
                 List.of(
                         new RigidModelCapture.Binding(baseGeometry, 0, DrawStateSnapshot.IDENTITY),
                         new RigidModelCapture.Binding(trimGeometry, 0, DrawStateSnapshot.IDENTITY));
-        Set<TextureTasks.Owner> owners = new HashSet<>();
+        Set<TextureHandle> owners = new HashSet<>();
         RigidModelCapture.collectTextures(baseGeometry, bindings, owners);
         assertEquals(Set.of(base, foil, trim), owners);
         assertTrue(tasks.useAll(owners, () -> {}));

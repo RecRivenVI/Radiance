@@ -15,6 +15,7 @@ targets { register("1.21.1-neoforge") }
 
 components {
     product("native_renderer")
+    product("render_api")
     tool("render_diagnostics")
 }
 

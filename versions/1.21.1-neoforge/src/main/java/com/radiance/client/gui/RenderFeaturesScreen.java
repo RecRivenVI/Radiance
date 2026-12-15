@@ -1,7 +1,6 @@
 package com.radiance.client.gui;
 
 import com.radiance.client.pipeline.Pipeline;
-import com.radiance.client.pipeline.Presets;
 import com.radiance.client.pipeline.RenderFeaturePlan;
 import com.radiance.client.pipeline.RenderFeaturePlan.Denoising;
 import com.radiance.client.pipeline.RenderFeaturePlan.Reconstruction;
@@ -21,21 +20,9 @@ public final class RenderFeaturesScreen extends Screen {
     public RenderFeaturesScreen(Screen parent) {
         super(Component.translatable("options.video.features"));
         this.parent = parent;
-        var preset = Pipeline.getActivePreset();
-        denoising = Presets.RT_DLSSRR.key.equals(preset) ? Denoising.RR : Denoising.NRD;
-        reconstruction =
-                Presets.RT_NRD_FSR.key.equals(preset)
-                        ? Reconstruction.FSR
-                        : Presets.RT_NRD_XESS.key.equals(preset)
-                                ? Reconstruction.XESS
-                                : Reconstruction.DLSS;
-        if (denoising == Denoising.RR)
-            for (var module : Pipeline.INSTANCE.getModules())
-                if ("render_pipeline.module.dlss.name".equals(module.name))
-                    for (var attr : module.attributeConfigs)
-                        if ("render_pipeline.module.dlss.attribute.mode".equals(attr.name)
-                                && attr.value.endsWith(".dlaa"))
-                            reconstruction = Reconstruction.NATIVE;
+        var plan = RenderFeaturePlan.active();
+        denoising = plan.denoising();
+        reconstruction = plan.reconstruction();
     }
 
     @Override
@@ -81,8 +68,13 @@ public final class RenderFeaturesScreen extends Screen {
                         Button.builder(
                                         Component.translatable("options.video.features.apply"),
                                         b -> {
-                                            plan.assemble();
-                                            rebuild = CompletableFuture.runAsync(Pipeline::build);
+                                            var editor = Pipeline.edit();
+                                            plan.apply(editor);
+                                            if (!editor.changed()) {
+                                                onClose();
+                                                return;
+                                            }
+                                            rebuild = CompletableFuture.runAsync(editor::apply);
                                             init();
                                         })
                                 .bounds(x, y + 60, 145, 20)
@@ -108,6 +100,7 @@ public final class RenderFeaturesScreen extends Screen {
             rebuild.join();
             minecraft.setScreen(parent);
         } catch (RuntimeException failure) {
+            if (Pipeline.isDeviceLostFailure(failure)) throw failure;
             rebuild = null;
             init();
             error = "options.video.features.failed";

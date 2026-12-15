@@ -35,7 +35,7 @@ public class BlockModelRendererMixins {
             BlockState state,
             BlockPos pos,
             com.llamalad7.mixinextras.injector.wrapoperation.Operation<Integer> original) {
-        return com.radiance.client.render.RasterPreviewScope.active()
+        return com.radiance.api.render.RasterPreviewScope.active()
                 ? original.call(world, state, pos)
                 : 0;
     }
@@ -52,7 +52,7 @@ public class BlockModelRendererMixins {
             net.minecraft.core.Direction direction,
             boolean shade,
             com.llamalad7.mixinextras.injector.wrapoperation.Operation<Float> original) {
-        return com.radiance.client.render.RasterPreviewScope.active()
+        return com.radiance.api.render.RasterPreviewScope.active()
                 ? original.call(world, direction, shade)
                 : 1;
     }
@@ -74,7 +74,7 @@ public class BlockModelRendererMixins {
             net.minecraft.client.renderer.RenderType layer,
             com.llamalad7.mixinextras.injector.wrapoperation.Operation<Void> original) {
         if (com.radiance.client.vertex.BakedModelTakeover.block(
-                model, r, g, b, light, overlay, pose, consumer)) return;
+                model, r, g, b, overlay, pose, consumer)) return;
         com.radiance.client.vertex.RigidModelCapture.render(
                 model,
                 pose,
@@ -111,7 +111,7 @@ public class BlockModelRendererMixins {
             int light3,
             int overlay,
             CallbackInfo ci) {
-        boolean pathTraced = !com.radiance.client.render.RasterPreviewScope.active();
+        boolean pathTraced = !com.radiance.api.render.RasterPreviewScope.active();
         VertexConsumer bulkDataConsumer = SourceHooks.bulkConsumer(vertexConsumer, pathTraced);
         if (!pathTraced && bulkDataConsumer == vertexConsumer) {
             // Catnip preview draws retain their original raster producer.

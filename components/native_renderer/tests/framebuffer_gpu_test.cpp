@@ -4,6 +4,7 @@
 #include <vulkan/vulkan.h>
 #include "core/vulkan/image_format.hpp"
 #include "core/vulkan/inline_update.hpp"
+#include "core/vulkan/mapped_buffer_read.hpp"
 
 #include <algorithm>
 #include <array>
@@ -867,6 +868,9 @@ class FramebufferHarness {
             const VkClearColorValue zero{{0.0f, 0.0f, 0.0f, 0.0f}};
             VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
             vkCmdClearColorImage(commands, destination.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &range);
+            transition(commands, destination, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                       VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
 
             VkImageBlit region{};
             region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
@@ -1021,7 +1025,8 @@ class FramebufferHarness {
                                             &range);
                 transition(commands, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                            VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
-                           VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                           VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                           VK_PIPELINE_STAGE_TRANSFER_BIT,
                            VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT);
                 VkRenderPassBeginInfo begin{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
                 begin.renderPass = renderPass;
@@ -1163,6 +1168,8 @@ class FramebufferHarness {
             throw SkipError("Framebuffer depth-blit shader requires shaderDemoteToHelperInvocation");
         VkPhysicalDeviceVulkan13Features enabled{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
         enabled.shaderDemoteToHelperInvocation = VK_TRUE;
+        if (!supported.synchronization2) throw SkipError("Inline update contract requires synchronization2");
+        enabled.synchronization2 = VK_TRUE;
         float priority = 1.0f;
         VkDeviceQueueCreateInfo queueInfo{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
         queueInfo.queueFamilyIndex = queueFamily_;
@@ -1296,11 +1303,13 @@ class FramebufferHarness {
         auto readback = createBuffer(8, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
         submit([&](VkCommandBuffer commands) {
             std::array<uint32_t, 1> value{17};
-            vk::recordInlineUpdate(commands, shared.handle, value);
+            vk::recordInlineUpdate(commands, shared.handle, value, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                   VK_ACCESS_2_TRANSFER_READ_BIT);
             VkBufferCopy first{0, 0, 4};
             vkCmdCopyBuffer(commands, shared.handle, readback.handle, 1, &first);
             value[0] = 93;
-            vk::recordInlineUpdate(commands, shared.handle, value);
+            vk::recordInlineUpdate(commands, shared.handle, value, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                   VK_ACCESS_2_TRANSFER_READ_BIT);
             VkBufferCopy second{0, 4, 4};
             vkCmdCopyBuffer(commands, shared.handle, readback.handle, 1, &second);
             value[0] = 0; // stack contents change before submission; recorded values must survive.
@@ -1315,7 +1324,58 @@ class FramebufferHarness {
         });
         auto result = static_cast<const uint32_t *>(readback.mapped);
         require(result[0] == 17 && result[1] == 93, "Per-dispatch constants aliased another view");
+        uint32_t offsetRead = 0;
+        vk::readMappedBuffer(&offsetRead, {static_cast<const std::byte *>(readback.mapped), 8}, 4, 4);
+        require(offsetRead == 93, "Device readback ignored its mapped staging offset");
         std::cout << "[PASS] sequential view constants retain their recorded values\n";
+    }
+
+    void slotIsolationCase() {
+        constexpr size_t slots = 3;
+        std::array<Image, slots> depth, uiAlpha;
+        std::array<Buffer, slots> depthRead, alphaRead;
+        for (size_t slot = 0; slot < slots; ++slot) {
+            for (auto *image : {&depth[slot], &uiAlpha[slot]})
+                *image = createImage(4, 4, VK_FORMAT_R32_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT,
+                                     VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                         VK_IMAGE_USAGE_STORAGE_BIT);
+            depthRead[slot] = createBuffer(64, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+            alphaRead[slot] = createBuffer(64, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        }
+        submit([&](VkCommandBuffer commands) {
+            // Keep every slot's write pending before consuming any slot, as with until-present inputs.
+            for (size_t slot = 0; slot < slots; ++slot) {
+                for (auto *image : {&depth[slot], &uiAlpha[slot]}) {
+                    transition(commands, *image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
+                               VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                               VK_PIPELINE_STAGE_TRANSFER_BIT);
+                    const float value = float(slot + (image == &depth[slot] ? 11 : 31));
+                    VkClearColorValue color{{value, 0, 0, 0}};
+                    VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                    vkCmdClearColorImage(commands, image->handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &color, 1,
+                                         &range);
+                }
+            }
+            for (size_t slot = 0; slot < slots; ++slot) {
+                for (auto *image : {&depth[slot], &uiAlpha[slot]})
+                    transition(commands, *image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+                               VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                               VK_PIPELINE_STAGE_TRANSFER_BIT);
+                copyImageToBuffer(commands, depth[slot], VK_IMAGE_ASPECT_COLOR_BIT, depthRead[slot]);
+                copyImageToBuffer(commands, uiAlpha[slot], VK_IMAGE_ASPECT_COLOR_BIT, alphaRead[slot]);
+            }
+        });
+        for (size_t slot = 0; slot < slots; ++slot) {
+            for (size_t pixel = 0; pixel < 16; ++pixel) {
+                require(static_cast<const float *>(depthRead[slot].mapped)[pixel] == float(slot + 11),
+                        "Depth input crossed recording slots");
+                require(static_cast<const float *>(alphaRead[slot].mapped)[pixel] == float(slot + 31),
+                        "UI alpha input crossed recording slots");
+            }
+        }
+        require(validationErrors_ == 0, "Recording-slot image validation failed");
+        std::cout << "[PASS] three slots retain six distinct until-present input images; validation errors=0\n";
     }
 
   private:
@@ -1699,8 +1759,13 @@ int main(int argc, char **argv) {
         return 1;
     }
     try {
-        FramebufferHarness harness(std::filesystem::absolute(argv[1]), std::filesystem::absolute(argv[2]),
-                                   std::filesystem::absolute(argv[3]), std::string_view(argv[4]) == "--post-sync");
+        FramebufferHarness harness(
+            std::filesystem::absolute(argv[1]), std::filesystem::absolute(argv[2]), std::filesystem::absolute(argv[3]),
+            std::string_view(argv[4]) == "--post-sync" || std::string_view(argv[4]) == "--slot-isolation");
+        if (std::string_view(argv[4]) == "--slot-isolation") {
+            harness.slotIsolationCase();
+            return 0;
+        }
         if (std::string_view(argv[4]) == "--post-sync") {
             harness.postColorSyncCase();
             return 0;

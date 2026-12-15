@@ -30,7 +30,9 @@ set(MCVR_SPIRV_REFLECT_DIR "${spirv_reflect_SOURCE_DIR}")
 add_library(mcvr_spirv_reflect STATIC "${MCVR_SPIRV_REFLECT_DIR}/spirv_reflect.c")
 set_target_properties(mcvr_spirv_reflect PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(mcvr_spirv_reflect PUBLIC "${MCVR_SPIRV_REFLECT_DIR}")
-target_link_libraries(core PRIVATE mcvr_spirv_reflect)
+# Reflection validates computed surfaces and resolves the pinned NRD restart constant ABI.
+set_property(SOURCE render/computed_surface.cpp render/modules/world/nrd/nrd_activity.cpp APPEND PROPERTY INCLUDE_DIRECTORIES "${MCVR_SPIRV_REFLECT_DIR}")
+target_link_libraries(core PRIVATE $<LINK_ONLY:mcvr_spirv_reflect>)
 
 # Immutable sampling data is independent of the selected upscaler runtime.
 file(DOWNLOAD
@@ -67,9 +69,6 @@ target_include_directories(core PUBLIC ${MCVR_STREAMLINE_INCLUDE_DIR} ${GENTOOL_
 target_link_libraries(core PUBLIC ${SHADERC_LIBRARY})
 target_compile_definitions(core PUBLIC VK_NO_PROTOTYPES CORE_LIB)
 target_compile_definitions(core PRIVATE MCVR_CORE_EXPORTS)
-if(USE_AMD)
-    target_compile_definitions(core PUBLIC USE_AMD)
-endif()
 if(MCVR_ENABLE_FFX_UPSCALER)
     target_link_libraries(core PUBLIC mcvr_ffx)
     target_compile_definitions(core PUBLIC MCVR_ENABLE_FFX_UPSCALER)

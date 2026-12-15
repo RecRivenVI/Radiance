@@ -195,13 +195,11 @@ public class RendererProxy {
             float emissionScale);
 
     /** Returns true only when the Vulkan UI context recorded the blur candidate. */
-    public static native boolean postBlur();
 
     /** Changes the role for subsequent recorded GUI draws and returns the previous role. */
     public static native int setGuiDrawRole(int role);
 
     /** Returns true only when the Vulkan UI context recorded the entity-effect candidate. */
-    public static native boolean postEntityEffect(int effect);
 
     /** One-second presentation rates: high 32 bits rendered, low 32 bits generated. */
     public static long presentationRates() {

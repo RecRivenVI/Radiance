@@ -25,6 +25,13 @@ public final class SectionScene implements AutoCloseable {
         this.origin = new org.joml.Vector3d(origin);
     }
 
+    /**
+     * Forward a source notification. Only currently published section registrations can rebuild.
+     */
+    public static void markDirty(SectionRenderDispatcher.RenderSection section) {
+        ChunkProxy.enqueueExternalRebuild(section);
+    }
+
     public void members(Collection<? extends SectionRenderDispatcher.RenderSection> sections) {
         if (closed) throw new IllegalStateException("Section scene closed");
         enterEpoch(ChunkProxy.sectionEpoch());
@@ -75,10 +82,6 @@ public final class SectionScene implements AutoCloseable {
         priorityVersion = next;
     }
 
-    public int size() {
-        return members.size();
-    }
-
     void hold(long handoff) {
         if (closed) throw new IllegalStateException("Section scene closed");
         prepareFrame();
@@ -91,5 +94,9 @@ public final class SectionScene implements AutoCloseable {
         members.keySet().forEach(ChunkProxy::releaseExternalSection);
         members.clear();
         closed = true;
+    }
+
+    public int size() {
+        return members.size();
     }
 }

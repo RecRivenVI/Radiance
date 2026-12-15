@@ -77,15 +77,15 @@ public final class RigidModelProbe {
                             field(entry, "light"),
                             field(entry, "overlay"),
                             field(entry, "color"));
-                } else
-                    for (Object quad : (List<?>) field(entry, "quads")) {
-                        Method emit =
-                                quad.getClass()
-                                        .getDeclaredMethod(
-                                                "emit", VertexConsumer.class, PoseStack.Pose.class);
-                        emit.setAccessible(true);
-                        emit.invoke(quad, reference, pose.last());
-                    }
+                } else {
+                    Object recipe = field(entry, "recipe");
+                    Method emit =
+                            recipe.getClass()
+                                    .getDeclaredMethod(
+                                            "emit", VertexConsumer.class, PoseStack.Pose.class);
+                    emit.setAccessible(true);
+                    emit.invoke(recipe, reference, pose.last());
+                }
                 try (MeshData expected = reference.end()) {
                     if (expected.drawState().vertexCount() != local.drawState().vertexCount())
                         throw new AssertionError("vertex count");

@@ -33,6 +33,12 @@ RECOVERED_MARKERS = {
 }
 # Each user-authorized recovery names one retained event; a registration only clears its exact markers.
 RECOVERIES = {
+    # Exact user authorization: Phase 0 build, GPU tests and isolated Validation Smoke only.
+    'phase0/cow-city-a2-20261207-184251': {
+        '../../performance-vanilla/result/phase1-grand-closeout/'
+        'stage1a-cow-city-frame-a2-FRAME_ONLY-r32-1440-20261207-184027/SYSTEM_MEMORY_STOP.json':
+            'a91135abe003d89ec2e1561c3fcaecdaf5f01dc5d197b5d25b26a58577d83c2a',
+    },
     RECOVERED_EVENT: RECOVERED_MARKERS,
     'tradeoff/city-ser': {
         'tradeoff/STOP.json': '7b6cf3fde85b1d5722c505f669ee31116ef96dac6d75c436f34aa297ec658531',
@@ -68,6 +74,12 @@ RECOVERIES = {
         '../../performance-vanilla/result/phase1-performance-closeout/'
         'wave0-clean-city-flight-a-TIMED-r32-1440-20261206-190703/SYSTEM_MEMORY_STOP.json':
             '5d2a21dc9eecb444942a57b106a344571700164a6bdae69f26d7e5a32c0cd678',
+    },
+    # User explicitly approved this TDR/secondary memory-stop event on 2026-12-07.
+    'phase1-grand-closeout/stage0-stochastic-20261207-130959': {
+        '../../conformance-takeover/result/phase1-grand-closeout/'
+        'stage0r1-settings-persistence-write-stochastic-true-false-20261207-130919/SYSTEM_MEMORY_STOP.json':
+            'c33a6f801582535ec22a9afeda8aaf65147b58c3d901e95a99b8d68df76d8fd5',
     },
 }
 RESOLVED_DEVICE_LOSSES = {
@@ -172,6 +184,8 @@ def guarded_process(case, args, *, read=system_memory, **popen_options):
     pressure = Pressure()
     process = None
     failure = None
+    body_failed = False
+    incident_utc = None
 
     def sample():
         while not stopped.is_set():
@@ -204,12 +218,14 @@ def guarded_process(case, args, *, read=system_memory, **popen_options):
             stop_owned(str(error) or type(error).__name__)
 
     def stop_owned(reason):
-        nonlocal failure
+        nonlocal failure, incident_utc
         with launch_lock:
             if stopped.is_set() or (process is not None and process.poll() is not None):
                 return
+            incident_utc = datetime.datetime.now(datetime.timezone.utc).isoformat()
             failure = dict(reason=reason, automaticRetry=False, pid=process.pid if process else None,
-                           floors=FLOORS, samples=list(pressure.samples))
+                           floors=FLOORS, samples=list(pressure.samples), timeUtc=incident_utc,
+                           windowsEventsSummary='windows-gpu-events.json')
             ready.set()
             if process is not None:
                 # On Windows Popen.kill() uses the handle returned when this child was created.
@@ -233,12 +249,19 @@ def guarded_process(case, args, *, read=system_memory, **popen_options):
                 raise RuntimeError(failure['reason'])
             process = subprocess.Popen(args, **popen_options)
         yield process
+    except BaseException:
+        body_failed = True
+        raise
     finally:
         stopped.set()
         controller.join(timeout=SAMPLE_TIMEOUT + EXIT_TIMEOUT + .5)
         if process is not None and process.poll() is None:
             process.kill()
             process.wait(timeout=EXIT_TIMEOUT)
+        # Event-log I/O runs after termination, never on the fail-closed control thread.
+        if failure or body_failed or (process is not None and process.returncode not in (None, 0)):
+            from windows_gpu_events import capture
+            capture(case, incident_utc or datetime.datetime.now(datetime.timezone.utc).isoformat())
         if failure:
             raise RuntimeError(f'Memory protection stopped the run: {failure["reason"]}')
 

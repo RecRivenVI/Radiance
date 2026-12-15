@@ -25,9 +25,18 @@ public final class ModelSourceRegistryProbe {
 
     private ModelSourceRegistryProbe() {}
 
-    @SuppressWarnings("unchecked")
     public static void begin(Minecraft mc) throws ReflectiveOperationException {
         if (!sources.isEmpty()) throw new IllegalStateException("Registry audit already started");
+        sources.addAll(discover(mc));
+    }
+
+    static List<String> rendererIds(Minecraft mc) throws ReflectiveOperationException {
+        return discover(mc).stream().map(Source::id).toList();
+    }
+
+    @SuppressWarnings("unchecked")
+    private static List<Source> discover(Minecraft mc) throws ReflectiveOperationException {
+        var sources = new ArrayList<Source>();
         var entities =
                 (Map<net.minecraft.world.entity.EntityType<?>, ?>)
                         RigidModelProbe.field(mc.getEntityRenderDispatcher(), "renderers");
@@ -52,6 +61,7 @@ public final class ModelSourceRegistryProbe {
                         sources.add(new Source("ber/" + id, renderer));
                 });
         sources.sort(Comparator.comparing(Source::id));
+        return sources;
     }
 
     public static boolean poll(Minecraft mc) throws ReflectiveOperationException {

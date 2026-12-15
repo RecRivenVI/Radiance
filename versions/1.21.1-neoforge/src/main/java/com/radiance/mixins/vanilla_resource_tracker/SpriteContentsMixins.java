@@ -4,6 +4,7 @@ import com.llamalad7.mixinextras.sugar.Local;
 import com.mojang.blaze3d.platform.NativeImage;
 import com.radiance.mixin_related.extensions.vanilla_resource_tracker.INativeImageExt;
 import com.radiance.mixin_related.extensions.vanilla_resource_tracker.ISpriteContentsExt;
+import com.radiance.render.contract.TextureHandle;
 import net.minecraft.client.renderer.texture.SpriteContents;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Unique;
@@ -16,7 +17,7 @@ public class SpriteContentsMixins implements ISpriteContentsExt {
 
     @Unique private int targetID;
 
-    @Unique private com.radiance.client.texture.TextureTasks.Owner targetOwner;
+    @Unique private TextureHandle targetOwner;
 
     @Override
     public int radiance$getTargetID() {

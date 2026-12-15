@@ -1,9 +1,9 @@
 package com.radiance.client.vertex;
 
 import com.mojang.blaze3d.vertex.*;
+import com.radiance.api.render.RasterPreviewScope;
 import com.radiance.client.proxy.vulkan.TextureProxy;
-import com.radiance.client.render.RasterPreviewScope;
-import com.radiance.client.texture.TextureTasks;
+import com.radiance.render.contract.TextureHandle;
 import java.util.*;
 import java.util.function.IntSupplier;
 import net.minecraft.client.renderer.RenderType;
@@ -19,11 +19,9 @@ public final class PaintingModelCapture {
             RigidModelCapture.ENABLED
                     && Boolean.parseBoolean(System.getProperty("radiance.rigidPaintings", "true"));
     public static final int NOT_HANDLED = 0, CAPTURED = 1, FALLBACK_RENDERED = 2;
-    private static final int CAPACITY = 512;
-    private static final long BYTE_CAPACITY = 16L * 1024 * 1024;
-    private static final LinkedHashMap<Key, Entry> CACHE = new LinkedHashMap<>(16, 0.75F, true);
+    private static final LocalGeometryCache.Index<Key, Entry> CACHE =
+            LocalGeometryCache.WORLD.index(Entry::close);
     private static final ThreadLocal<Replay> REPLAY = new ThreadLocal<>();
-    private static long frame, residentBytes;
 
     private PaintingModelCapture() {}
 
@@ -32,21 +30,8 @@ public final class PaintingModelCapture {
         void render(PoseStack pose, VertexConsumer consumer);
     }
 
-    static void beginFrame(long currentFrame) {
-        frame = currentFrame;
-        while (!CACHE.isEmpty() && frame - CACHE.firstEntry().getValue().used > 120) retireOldest();
-    }
-
     static void invalidate() {
-        CACHE.values().forEach(Entry::close);
         CACHE.clear();
-        residentBytes = 0;
-    }
-
-    private static void retireOldest() {
-        Entry entry = CACHE.pollFirstEntry().getValue();
-        residentBytes -= entry.bytes;
-        entry.close();
     }
 
     public static int capture(
@@ -101,12 +86,9 @@ public final class PaintingModelCapture {
                             painting.getY(),
                             painting.getZ());
             long required = (long) width * height * 24 * 128;
-            while (CACHE.size() >= CAPACITY || residentBytes + required > BYTE_CAPACITY) {
-                if (CACHE.isEmpty() || CACHE.firstEntry().getValue().used == frame) {
-                    renderLit(pose, consumer, lights, painting.level(), renderer);
-                    return FALLBACK_RENDERED;
-                }
-                retireOldest();
+            if (!LocalGeometryCache.WORLD.fits(required)) {
+                renderLit(pose, consumer, lights, painting.level(), renderer);
+                return FALLBACK_RENDERED;
             }
             try {
                 found =
@@ -116,10 +98,9 @@ public final class PaintingModelCapture {
                 // An altered helper must retain its complete original rendering path.
                 return NOT_HANDLED;
             }
-            CACHE.put(key, found);
-            residentBytes += found.bytes;
+            found = CACHE.admit(key, found, required);
+            if (found == null) return NOT_HANDLED;
         }
-        found.used = frame;
         var owner = pbr.rigidOwner;
         if (owner.rigidOrdinal >= 1024) {
             renderLit(
@@ -173,7 +154,7 @@ public final class PaintingModelCapture {
     public static int light(BlockAndTintGetter world, BlockPos position, IntSupplier original) {
         Replay replay = REPLAY.get();
         if (replay == null)
-            return com.radiance.client.render.RasterPreviewScope.active() ? original.getAsInt() : 0;
+            return com.radiance.api.render.RasterPreviewScope.active() ? original.getAsInt() : 0;
         return replay.next(world, position);
     }
 
@@ -191,7 +172,7 @@ public final class PaintingModelCapture {
             int bv0,
             int bv1) {}
 
-    private record Key(Shape shape, RenderType layer, TextureTasks.Owner texture) {}
+    private record Key(Shape shape, RenderType layer, TextureHandle texture) {}
 
     @FunctionalInterface
     interface LightReader {
@@ -264,23 +245,21 @@ public final class PaintingModelCapture {
         final long id = RigidModelCapture.nextResourceId();
         final Shape shape;
         final RenderType layer;
-        final TextureTasks.Owner texture;
+        final TextureHandle texture;
         final ByteBufferBuilder allocator;
         final MeshData mesh;
-        final long bytes;
-        long used;
 
         Entry(
                 Shape shape,
                 RenderType layer,
-                TextureTasks.Owner texture,
+                TextureHandle texture,
                 LightSnapshot lights,
                 BlockAndTintGetter world,
                 Renderer renderer) {
             this.shape = shape;
             this.layer = layer;
             this.texture = texture;
-            bytes = (long) shape.width * shape.height * 24 * 128;
+            long bytes = (long) shape.width * shape.height * 24 * 128;
             allocator = new ByteBufferBuilder((int) bytes);
             try {
                 PBRVertexConsumer target = new PBRVertexConsumer(allocator, layer);
@@ -304,7 +283,7 @@ public final class PaintingModelCapture {
             return layer;
         }
 
-        public TextureTasks.Owner texture() {
+        public TextureHandle texture() {
             return texture;
         }
 

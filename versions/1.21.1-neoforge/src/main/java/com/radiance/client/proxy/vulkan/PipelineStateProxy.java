@@ -8,19 +8,6 @@ public class PipelineStateProxy {
     public static final boolean BATCH_MATERIAL_STATE =
             Boolean.parseBoolean(System.getProperty("radiance.materialStateBatch", "false"));
 
-    public static class DiagramState {
-
-        public static native void begin(int x, int y, int width, int height);
-
-        public static native void post();
-
-        public static native void beginTarget(int framebufferId, int width, int height);
-
-        public static native void postTarget(int framebufferId);
-
-        public static native void abortTarget();
-    }
-
     public static class ViewportState {
         public static native int[] getViewport();
 
@@ -35,9 +22,6 @@ public class PipelineStateProxy {
 
         // region <common>
         public static native void setBlendEnable(boolean enable);
-
-        public static native void setColorBlendConstants(
-                float const1, float const2, float const3, float const4);
 
         public static native void setColorLogicOpEnable(boolean enable);
 
@@ -235,7 +219,6 @@ public class PipelineStateProxy {
     public static class RasterizationState {
 
         // region <common>
-        public static native void setLineWidth(float lineWidth);
 
         // endregion
 

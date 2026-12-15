@@ -6,8 +6,6 @@ import com.radiance.client.proxy.vulkan.RendererProxy;
 import com.radiance.client.proxy.vulkan.TextureProxy;
 import com.radiance.client.texture.AuxiliaryTextures;
 import com.radiance.mixin_related.extensions.vanilla_resource_tracker.INativeImageExt;
-import java.util.function.IntUnaryOperator;
-import org.lwjgl.system.MemoryUtil;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
@@ -28,12 +26,6 @@ public abstract class NativeImageMixins
     @Final @Shadow private NativeImage.Format format;
 
     @Final @Shadow private int height;
-
-    @Shadow
-    public abstract NativeImage mappedCopy(IntUnaryOperator operator);
-
-    @Shadow
-    public abstract NativeImage.Format format();
 
     @com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod(method = "upload(IIIIIIIZZZZ)V")
     private void radiance$ownedUpload(
@@ -186,68 +178,6 @@ public abstract class NativeImageMixins
             }
         }
         ci.cancel();
-    }
-
-    @Inject(method = "close()V", at = @At(value = "HEAD"))
-    public void closeImage(CallbackInfo ci) {
-        INativeImageExt self = (INativeImageExt) this;
-        NativeImage specularImage = self.radiance$getSpecularNativeImage();
-        NativeImage normalImage = self.radiance$getNormalNativeImage();
-        NativeImage flagImage = self.radiance$getFlagNativeImage();
-        if (specularImage != null) {
-            specularImage.close();
-        }
-        if (normalImage != null) {
-            normalImage.close();
-        }
-        if (flagImage != null) {
-            flagImage.close();
-        }
-    }
-
-    @Override
-    public NativeImage radiance$alignTo(NativeImage source) {
-        int targetWidth = source.getWidth();
-        int targetHeight = source.getHeight();
-        NativeImage.Format targetFormat = source.format();
-
-        if (width == targetWidth && height == targetHeight && format == targetFormat) {
-            return (NativeImage) (Object) this;
-        }
-
-        NativeImage dest = new NativeImage(targetFormat, targetWidth, targetHeight, false);
-
-        int srcChannels = this.format.components();
-        int destChannels = targetFormat.components();
-        int commonChannels = Math.min(srcChannels, destChannels);
-
-        for (int y = 0; y < targetHeight; y++) {
-            for (int x = 0; x < targetWidth; x++) {
-                int sampleX = (x < this.width) ? x : (x % this.width);
-                int sampleY = (y < this.height) ? y : (y % this.height);
-
-                long srcPixelPtr =
-                        this.pixels + (sampleX + (long) sampleY * this.width) * srcChannels;
-                long destPixelPtr =
-                        ((com.radiance.mixin_related.extensions.vulkan_render_integration
-                                                        .INativeImageExt)
-                                                (Object) dest)
-                                        .radiance$getPointer()
-                                + (long) (x + (long) y * targetWidth) * destChannels;
-
-                for (int c = 0; c < commonChannels; c++) {
-                    byte val = MemoryUtil.memGetByte(srcPixelPtr + c);
-                    MemoryUtil.memPutByte(destPixelPtr + c, val);
-                }
-
-                if (destChannels > srcChannels) {
-                    for (int c = srcChannels; c < destChannels; c++) {
-                        MemoryUtil.memPutByte(destPixelPtr + c, (byte) 0);
-                    }
-                }
-            }
-        }
-        return dest;
     }
 
     @Override

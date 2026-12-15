@@ -3,6 +3,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <thread>
 
 using namespace mcvr::hitgroups;
 
@@ -13,6 +14,19 @@ void require(bool value, const char *what) {
 } // namespace
 
 int main() {
+    require(builtinNames.size() == 12, "built-in program palette has exactly twelve canonical groups");
+    require(canonicalize("priority_outline_dark_blue") == "priority_outline", "outline alias");
+    require(canonicalize("text_intensity_see_through") == "text", "text alias");
+    require(canonicalize("text_background_see_through") == "text_background", "background alias");
+    require(canonicalize("lightning") == "transparent_only" && canonicalize("beacon_beam") == "transparent_only",
+            "transparent aliases");
+    require(canonicalize("custom:layer") == "custom:layer", "unknown external names remain intact");
+    for (auto alias : {"text_intensity", "text_see_through", "text_intensity_see_through", "text_polygon_offset",
+                       "text_intensity_polygon_offset"})
+        require(canonicalize(alias) == "text", "every text alias retains the text shader");
+    for (auto alias :
+         {"lightning", "beacon_beam", "entity_translucent_emissive", "energy_swirl", "dragon_rays", "crumbling"})
+        require(canonicalize(alias) == "transparent_only", "every blend mode retains its transparent shader");
     Registry registry;
     require(registry.size() == 1 && registry.name(shadow) == "shadow", "shadow is id 0");
     require(registry.intern("shadow") == shadow, "shadow name maps to the shadow id");
@@ -21,73 +35,53 @@ int main() {
     require(block != shadow && outline != block, "distinct names get distinct ids");
     require(registry.intern(std::string_view("block")) == block, "ids are stable");
     require(registry.size() == 3 && registry.name(outline) == "priority_outline_red", "append-only table");
-
-    // Same rule as the former per-geometry string lookup: shadow -> shadow index, known -> its
-    // index, unknown -> fallback. A later pipeline map simply produces a new table.
-    std::unordered_map<std::string, uint32_t> pass{{"block", 7}, {"shadow", 99}};
-    auto table = registry.resolve(pass, 1, 2);
-    require(table.size() == 3, "one entry per registered name");
-    require(table[shadow] == 2 && table[block] == 7 && table[outline] == 1, "resolution rule");
-    pass["priority_outline_red"] = 5;
-    table = registry.resolve(pass, 1, 2);
-    require(table[outline] == 5 && table[block] == 7, "resolution follows the current pass map");
-
-    ResolvedLayout resolved;
-    size_t resolutions = 0;
-    auto palette = [&] {
-        ++resolutions;
-        return registry.resolve(pass, 1, 2);
-    };
-    const auto first = std::make_shared<const std::vector<Id>>(std::vector<Id>{shadow, block, outline});
-    auto accepted = resolved.resolve(first, palette);
-    require(*accepted == std::vector<uint32_t>({2, 7, 5}), "exact per-pass hit ordering");
-    for (size_t i = 0; i < 1000; ++i)
-        require(resolved.resolve(first, palette) == accepted, "unchanged version skips resolving and allocation");
-    require(resolutions == 1, "one resolution for a stable version and all its consumers");
-    const auto invalid = std::make_shared<const std::vector<Id>>(std::vector<Id>{1000});
-    bool failed = false;
+    require(registry.builtinPairOffset(shadow) == 0, "shadow pair remains zero");
+    require(registry.builtinPairOffset(block) == 2 * builtinIndex("default"), "unknown product name uses default pair");
+    require(registry.builtinPairOffset(outline) == 2 * builtinIndex("priority_outline"),
+            "interned alias has precomputed pair");
+    Registry concurrent;
+    const auto textId = concurrent.intern("text_intensity");
+    std::array<std::atomic<Id>, 4096> published;
+    for (auto &id : published) id.store(UINT32_MAX);
+    std::thread producer([&] {
+        for (size_t i = 0; i < published.size(); ++i)
+            published[i].store(concurrent.intern("external-" + std::to_string(i)), std::memory_order_release);
+    });
+    for (auto &id : published) {
+        Id value;
+        while ((value = id.load(std::memory_order_acquire)) == UINT32_MAX)
+            require(concurrent.builtinPairOffset(textId) == 2 * builtinIndex("text"),
+                    "lookup remains valid during registry growth");
+        require(concurrent.builtinPairOffset(value) == 2 * builtinIndex("default"),
+                "newly published id is visible without locking");
+    }
+    producer.join();
+    bool unknownPair = false;
     try {
-        resolved.resolve(invalid, palette);
-    } catch (const std::logic_error &) { failed = true; }
-    require(failed && resolved.resolve(first, palette) == accepted,
-            "failed resolution preserves the last accepted version");
-    const auto unknownA = registry.intern("unknown-a"), unknownB = registry.intern("unknown-b");
-    auto fallback = resolved.resolve(std::make_shared<const std::vector<Id>>(std::vector<Id>{unknownA}), palette);
-    require(resolved.resolve(std::make_shared<const std::vector<Id>>(std::vector<Id>{unknownB}), palette) == fallback,
-            "different source names with equal resolved indices preserve the SBT version");
-    ResolvedLayout otherPass;
-    auto other = otherPass.resolve(first, [&] { return registry.resolve(pass, 10, 20); });
-    require((*other)[0] == 20 && (*accepted)[0] == 2, "pass/frame mappings and old versions stay isolated");
-    pass["block"] = 9;
-    resolved.reset();
-    auto reloaded = resolved.resolve(first, palette);
-    require((*reloaded)[1] == 9 && (*accepted)[1] == 7, "pipeline reload resolves a new immutable version");
+        (void)registry.builtinPairOffset(1000);
+    } catch (const std::out_of_range &) { unknownPair = true; }
+    require(unknownPair, "unpublished pair ids fail closed");
 
-    auto sharedPass = ResolvedLayout::shared(pass, 1, 2);
-    auto sharedSlot = sharedPass;
-    auto matchingPass = ResolvedLayout::shared(pass, 1, 2);
-    auto differentPass = ResolvedLayout::shared(pass, 10, 20);
-    size_t sharedResolutions = 0;
-    auto sharedPalette = [&] {
-        ++sharedResolutions;
-        return registry.resolve(pass, 1, 2);
-    };
-    const auto sharedIndices = sharedPass.resolve(first, sharedPalette);
-    require(sharedSlot.resolve(first, sharedPalette) == sharedIndices &&
-                matchingPass.resolve(std::make_shared<const std::vector<Id>>(*first), sharedPalette) == sharedIndices &&
-                sharedResolutions == 1,
-            "identical pass mappings and recording slots resolve one immutable layout");
-    require(differentPass.resolve(first, [&] { return registry.resolve(pass, 10, 20); })->front() == 20,
-            "different shadow/fallback mappings cannot share resolved layout state");
-    const auto slotPalette = sharedSlot.palette();
-    matchingPass.reset();
-    require(sharedSlot.palette() == slotPalette && *sharedIndices == std::vector<uint32_t>({2, 9, 5}),
-            "resetting another pass cannot clear a recording slot's accepted palette");
-    const auto late = registry.intern("late-hit-group");
-    matchingPass.resolve(std::make_shared<const std::vector<Id>>(std::vector<Id>{late}), sharedPalette);
-    require(sharedSlot.palette() == slotPalette && matchingPass.palette().size() > slotPalette.size(),
-            "a later registry version cannot rewrite an older recording's palette snapshot");
-
+    Palette builtin;
+    require(builtin.names().size() == 12, "fixed builtin palette");
+    require(builtin.index("lightning") == builtinIndex("transparent_only"), "canonical pair index");
+    require(builtin.index("foreign:layer") == builtinIndex("default"), "unknown builtin fallback");
+    Palette external;
+    external.add("lightning");
+    external.add("foreign:layer");
+    const auto exact = external.index("lightning");
+    require(exact != external.index("transparent_only"), "external exact alias has independent class");
+    require(external.index("foreign:layer") != external.index("default"), "external custom class");
+    external.add("lightning");
+    require(external.names().size() == 14, "classes deduplicate");
+    const std::unordered_map<std::string, uint32_t> mapping{
+        {"shadow", 8}, {"default", 3}, {"transparent_only", 6}, {"lightning", 7}};
+    const auto records = external.records(mapping, 3, 8);
+    require(records.size() == 28, "two records per class");
+    for (size_t i = 0; i < external.names().size(); ++i) require(records[i * 2] == 8, "every class starts with shadow");
+    require(records[exact * 2 + 1] == 7 && records[external.index("transparent_only") * 2 + 1] == 6,
+            "exact and canonical programs remain distinct");
+    require(records[external.index("foreign:layer") * 2 + 1] == 3, "pass fallback is independent of class id");
     bool unknown = false;
     try {
         (void)registry.name(1000);

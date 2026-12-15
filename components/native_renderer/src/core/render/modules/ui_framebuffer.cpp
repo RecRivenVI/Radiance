@@ -1,3 +1,4 @@
+#include "core/vulkan/image_sync.hpp"
 #include "core/render/modules/ui_module.hpp"
 
 #include "core/render/buffers.hpp"
@@ -26,18 +27,9 @@ void transition(const std::shared_ptr<vk::CommandBuffer> &commands,
                 VkImageLayout layout) {
     // Image currently tracks a single layout; transition the whole allocation consistently.
     const auto aspects = mcvr::framebuffer::formatAspects(attachment.format);
-    commands->barriersBufferImage({}, {{
-                                          .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                                          .srcAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-                                          .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                                          .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-                                          .oldLayout = attachment.image->imageLayout(),
-                                          .newLayout = layout,
-                                          .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                                          .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                                          .image = attachment.image,
-                                          .subresourceRange = {aspects, 0, VK_REMAINING_MIP_LEVELS, 0, 1},
-                                      }});
+    commands->barriersBufferImage(
+        {}, {vk::imageBarrierFrom(attachment.image, attachment.image->imageLayout(), layout, VK_PIPELINE_STAGE_2_NONE,
+                                  VK_ACCESS_2_NONE, {aspects, 0, VK_REMAINING_MIP_LEVELS, 0, 1})});
     attachment.image->imageLayout() = layout;
 }
 
@@ -183,31 +175,13 @@ void UIModuleContext::captureMainAliases() {
                     const std::shared_ptr<vk::DeviceLocalImage> &destination, VkImageAspectFlags aspects,
                     VkImageLayout finalSource, VkImageLayout finalDestination) {
         const VkImageAspectFlags barrierAspects = mcvr::framebuffer::formatAspects(source->vkFormat());
-        commands->barriersBufferImage({},
-                                      {{
-                                           .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                                           .srcAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-                                           .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-                                           .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT,
-                                           .oldLayout = source->imageLayout(),
-                                           .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                           .srcQueueFamilyIndex = queue,
-                                           .dstQueueFamilyIndex = queue,
-                                           .image = source,
-                                           .subresourceRange = {barrierAspects, 0, 1, 0, 1},
-                                       },
-                                       {
-                                           .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                                           .srcAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-                                           .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-                                           .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                                           .oldLayout = destination->imageLayout(),
-                                           .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                           .srcQueueFamilyIndex = queue,
-                                           .dstQueueFamilyIndex = queue,
-                                           .image = destination,
-                                           .subresourceRange = {barrierAspects, 0, 1, 0, 1},
-                                       }});
+        commands->barriersBufferImage(
+            {}, {vk::imageBarrierFrom(source, source->imageLayout(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                      VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
+                                      {barrierAspects, 0, 1, 0, 1}),
+                 vk::imageBarrierFrom(destination, destination->imageLayout(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                      VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                                      {barrierAspects, 0, 1, 0, 1})});
         VkImageCopy region{};
         region.srcSubresource = {aspects, 0, 0, 1};
         region.dstSubresource = {aspects, 0, 0, 1};
@@ -226,12 +200,7 @@ void UIModuleContext::captureMainAliases() {
     };
     if (captureColor) {
         copy(overlayDrawColorImage, mainColorAliasImage, VK_IMAGE_ASPECT_COLOR_BIT,
-#ifdef USE_AMD
-             VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-#else
-             VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-#endif
-             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+             VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     }
     if (captureDepth) {
         copy(overlayDrawDepthStencilImage, mainDepthAliasImage, VK_IMAGE_ASPECT_DEPTH_BIT,
@@ -273,8 +242,6 @@ Framebuffers::Snapshot UIModuleContext::framebufferSnapshot(uint32_t target) con
 
 VkExtent2D UIModuleContext::drawExtent() const {
     if (overlayMode == FRAMEBUFFER_DRAW) return activeFramebuffer.extent;
-    if (overlayMode == DIAGRAM_DRAW && diagramDrawColorImage)
-        return {diagramDrawColorImage->width(), diagramDrawColorImage->height()};
     auto registry = Renderer::instance().framebuffers(frameworkContext.lock().get());
     if (registry && registry->drawFramebufferBinding() != 0) {
         auto snapshot = registry->snapshot(mcvr::framebuffer::DRAW_FRAMEBUFFER);
@@ -284,7 +251,9 @@ VkExtent2D UIModuleContext::drawExtent() const {
 }
 
 uint32_t UIModuleContext::drawAttachmentCount() const {
-    return overlayMode == FRAMEBUFFER_DRAW ? static_cast<uint32_t>(activeFramebuffer.drawBuffers.size()) : 1;
+    return overlayMode == FRAMEBUFFER_DRAW ? static_cast<uint32_t>(activeFramebuffer.drawBuffers.size()) :
+           frameworkContext.lock()->hasHudlessTarget && overlayMode != POST ? 2u :
+                                                                              1u;
 }
 
 void UIModuleContext::syncColorAttachments() {
@@ -305,6 +274,14 @@ void UIModuleContext::syncColorAttachments() {
     }
     std::vector<VkColorBlendEquationEXT> equations(count, effectiveEquation);
     std::vector<VkColorComponentFlags> masks(count, overlayColorWriteMask);
+    if (count == 2 && overlayMode != FRAMEBUFFER_DRAW && context->hasHudlessTarget && overlayMode != POST) {
+        const auto state = mcvr::ui::hudlessBlend(
+            context->fgGuiRole,
+            mcvr::ui::drawComposition(false, overlayBlendEnabled, overlayColorLogicOpEnable, overlayColorBlendEquation),
+            overlayColorBlendEquation, overlayColorWriteMask);
+        masks[1] = state.writeMask;
+        equations[1] = state.equation;
+    }
     auto commands = context->recordingOverlayCommands()->vkCommandBuffer();
     vkCmdSetColorBlendEnableEXT(commands, 0, count, enabled.data());
     vkCmdSetColorBlendEquationEXT(commands, 0, count, equations.data());
@@ -470,15 +447,16 @@ void UIModuleContext::clearMaskedFramebuffer(bool color, bool depth, bool stenci
     VkRect2D scissor = overlayScissorEnabled ? overlayScissor : VkRect2D{{0, 0}, extent};
     if (scissor.extent.width == 0 || scissor.extent.height == 0) return;
     const auto count = drawAttachmentCount();
+    const bool mrt = overlayMode != FRAMEBUFFER_DRAW && frame->hasHudlessTarget;
     const std::string key = overlayMode == FRAMEBUFFER_DRAW ? activeFramebufferPassKey :
-                            overlayMode == DIAGRAM_DRAW     ? "diagram" :
+                            mrt                             ? "default-mrt" :
                                                               "default";
     auto &pipeline = module->framebufferClearPipelines_[key];
     if (!pipeline) {
         auto renderPass = overlayMode == FRAMEBUFFER_DRAW ?
                               module->framebufferRenderPasses_.at(activeFramebufferPassKey) :
-                          overlayMode == DIAGRAM_DRAW ? module->diagramDrawRenderPass_ :
-                                                        module->overlayDrawRenderPass_;
+                          mrt ? module->overlayMrtRenderPass_ :
+                                module->overlayDrawRenderPass_;
         auto shaderPath = Renderer::folderPath / "shaders/overlay";
         auto vertex = vk::Shader::create(frame->device, (shaderPath / "clear_vert.spv").string());
         auto fragmentFile = count <= 1 ? "clear_frag.spv" : "clear_" + std::to_string(count) + "_frag.spv";
@@ -521,6 +499,7 @@ void UIModuleContext::clearMaskedFramebuffer(bool color, bool depth, bool stenci
         std::vector<VkBool32> enabled(count, VK_TRUE);
         std::vector<VkColorBlendEquationEXT> equations(count, replaceWithConstant);
         std::vector<VkColorComponentFlags> masks(count, color ? overlayColorWriteMask : 0);
+        if (mrt) masks[1] = 0;
         std::array<float, 4> values = overlayClearColors;
         for (auto &value : values) value = std::clamp(value, 0.0f, 1.0f);
         vkCmdSetBlendConstants(commands, values.data());

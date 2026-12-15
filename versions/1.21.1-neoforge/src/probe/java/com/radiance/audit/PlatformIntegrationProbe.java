@@ -106,26 +106,18 @@ public final class PlatformIntegrationProbe {
         try (var parent = new RenderSpace();
                 var child = new RenderSpace(parent);
                 var unrelated = new RenderSpace()) {
-            var before =
-                    new PoseEndpoint(
-                            new org.joml.Vector3d(1, 2, 3),
-                            new org.joml.Quaterniond(),
-                            new org.joml.Vector3d(1));
-            var after =
-                    new PoseEndpoint(
-                            new org.joml.Vector3d(5, 4, -3),
-                            new org.joml.Quaterniond().rotationY(.7),
-                            new org.joml.Vector3d(2, 1, .5));
-            parent.motion(before, after, 10, 11, 10.25);
+            parent.pose(new org.joml.Matrix4d().translation(1, 2, 3), new org.joml.Matrix3f());
             child.handle();
             unrelated.handle();
             long unrelatedRevision = unrelated.version();
-            for (double time : new double[] {9, 10.5, 11, 12}) {
-                parent.sample(time);
+            for (double position : new double[] {2, 3, 4, 5}) {
+                parent.pose(
+                        new org.joml.Matrix4d().translation(position, 2, 3),
+                        new org.joml.Matrix3f());
                 RenderSpace.flushUpdates();
                 child.handle();
                 if (!child.transform(new org.joml.Matrix4d()).isFinite())
-                    throw new AssertionError("Sampled child is not finite");
+                    throw new AssertionError("Updated child is not finite");
             }
             if (unrelated.version() != unrelatedRevision)
                 throw new AssertionError("Unrelated space invalidated");
@@ -133,10 +125,10 @@ public final class PlatformIntegrationProbe {
             RenderSpace.flushUpdates();
             if (!child.transform(new org.joml.Matrix4d())
                     .equals(new org.joml.Matrix4d().translation(9, 8, 7), 1e-9))
-                throw new AssertionError("Final pose retained source motion");
+                throw new AssertionError("Final explicit pose was not published");
         }
         return Map.of(
-                "nativeMotionAndSampleCalled",
+                "nativeExplicitPoseUpdatesCalled",
                 true,
                 "finalPoseRestored",
                 true,

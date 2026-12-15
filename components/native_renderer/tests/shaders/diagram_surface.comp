@@ -12,7 +12,7 @@ vec3 legacyBasePlaneWorldPosAtUv(vec2 uv,
     vec2 uvOffset = uv - referenceUv;
     return referenceWorldPos + dPduWorld * uvOffset.x + dPdvWorld * uvOffset.y;
 }
-#include "util/diagram_math.glsl"
+#include "diagram_math.glsl"
 #include "util/surface_overlay.glsl"
 #include "util/source_draw_colour.glsl"
 #include "common/final_position.hpp"
@@ -52,14 +52,6 @@ void main() {
     vec3 expectedStress = mix(albedo * g.rgb, red, coverage);
     vec3 actualStress = applySurfaceMaterialColor(albedo, vec4(red, coverage), true, false, vec4(0), g);
     priorityError = max(priorityError, max(max(abs(actualStress-expectedStress).r, abs(actualStress-expectedStress).g), abs(actualStress-expectedStress).b));
-    uint geometryIndex;
-    if (!decodeSurfaceGeometryTag(1.0, 5u, geometryIndex) || geometryIndex != 0u) priorityError = 1.0;
-    if (!decodeSurfaceGeometryTag(5.0, 5u, geometryIndex) || geometryIndex != 4u) priorityError = 1.0;
-    if (!decodeSurfaceGeometryTag(11671106.0, 11671106u, geometryIndex) || geometryIndex != 11671105u) priorityError = 1.0;
-    if (decodeSurfaceGeometryTag(0.0, 5u, geometryIndex) || decodeSurfaceGeometryTag(6.0, 5u, geometryIndex)
-        || decodeSurfaceGeometryTag(1.5, 5u, geometryIndex) || decodeSurfaceGeometryTag(-1.0, 5u, geometryIndex)
-        || decodeSurfaceGeometryTag(uintBitsToFloat(0x7FC00000u), 5u, geometryIndex)
-        || decodeSurfaceGeometryTag(uintBitsToFloat(0x7F800000u), 5u, geometryIndex)) priorityError = 1.0;
     if (resolveDrawColour(1u, g) != vec4(1.0) || resolveDrawColour(8192u, g) != g) priorityError = 1.0;
     if (resolveEyeColour(2u, g) != vec4(1.0) || resolveEyeColour(APPEARANCE_EYE_COLOUR, g) != g) priorityError = 1.0;
     vec3 eyeExpected=vec3(.2,.4,.6)*g.rgb*.5;

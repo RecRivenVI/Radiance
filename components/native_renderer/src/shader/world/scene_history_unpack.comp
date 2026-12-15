@@ -3,7 +3,6 @@
 layout(local_size_x = 64) in;
 layout(set = 0, binding = 0, std430) readonly buffer Input { uvec4 words[]; } inputData;
 layout(set = 0, binding = 1, std430) writeonly buffer History { uvec4 words[]; } history;
-layout(set = 0, binding = 2, std430) readonly buffer Instances { uvec4 words[]; } instances;
 layout(push_constant) uniform Range {
     uint first;
     uint count;
@@ -19,10 +18,9 @@ void main() {
     bool reuseInstance = i >= range.staticFirst && i < staticEnd;
     uvec4 record;
     if (reuseInstance) {
-        record = uvec4(instances.words[outputOffset].w,
-                       instances.words[outputOffset + 1u].w,
-                       instances.words[outputOffset + 2u].w,
-                       0xffffffffu);
+        // Static geometry has zero previous geometry addresses. Keep its unused
+        // history prefix initialized without reading or uploading per-chunk poses.
+        record = uvec4(0u, 0u, 0u, 0xffffffffu);
     } else {
         record = inputData.words[i < range.staticFirst ? i : i - range.staticCount];
     }

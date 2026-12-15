@@ -39,6 +39,25 @@
 
 发行 JAR 位于 `versions/1.21.1-neoforge/build/libs/`；GAME JAR 位于 Target 的 `build/intermediates/`。目标是 `check`、`verifyRelease` 与显式 GPU 测试成功，标题界面日志包含 Radiance 且无崩溃报告。
 
+启动画面有两项按需 GPU 测试。普通构建缺少运行库环境变量时会跳过。先完成本地原生构建，确认 `<runtime>` 里有本次的 `core.dll`、XeSS 库与 `shaders` 目录。每项使用独立的 JVM，以下命令在仓库根目录分别执行。
+
+```powershell
+$env:RADIANCE_PARITY_RUNTIME = (Resolve-Path '<runtime>').Path
+.\gradlew.bat :version:1.21.1-neoforge:bootstrapTest --rerun --tests '*LoadingSceneGpuParityTest'
+$env:RADIANCE_HANDOFF_RUNTIME = $env:RADIANCE_PARITY_RUNTIME
+.\gradlew.bat :version:1.21.1-neoforge:bootstrapTest --rerun --tests '*LoadingHandoffGpuTest'
+```
+
+第一项逐像素比较官方 OpenGL 参考画布与 Vulkan 画布。第二项覆盖窗口尺寸变化、线程所有权与首个游戏帧的交接。结果默认写入 Target 的 `build/test-artifacts/bootstrap/`，可分别用 `RADIANCE_PARITY_OUTPUT` 和 `RADIANCE_HANDOFF_OUTPUT` 指定空目录。画布测试不覆盖实际菜单的淡出观感。
+
+联调同级配套仓时先执行以下任务。它只发布到本机 Maven 仓库。
+
+```powershell
+.\gradlew.bat :version:1.21.1-neoforge:publishToMavenLocal
+```
+
+核对 `radiance-api`、`Radiance-game` 的 `host` 分类、`Radiance-probe` 及其 `access` 配置同源后，再在配套仓运行 `check verifyRelease`。开发构件不作为游戏模组安装。
+
 冻结验收包时，在所有会触发 Native 构建的检查结束后重新打包，并核对 JAR 内 DLL 的 CodeView GUID／age 与保留 PDB 一致，再同时固定 JAR、符号和源码身份。后续检查可能再次链接 Native；不能用更新后的 PDB 解释旧 JAR。重包若只改变链接调试信息或着色器 ZIP 容器信息，也应保留差异核验与实际包运行回执，启动缓存与性能数据按各自产物身份记录。
 
 二进制云噪声资源由 `.gitattributes` 的 `*.raw binary` 登记，合规检查跳过其文本编码检查。具体执行证据见[当前状态](../project/status-current.md)。Windows CI 安装固定版本的 Python、渲染诊断工具依赖与完整 Vulkan SDK 后执行 `checkRepository`。SDK 位于托管运行器的临时目录；CI 只上传合规报告，不上传原生运行库或发行包。本地验证与实际 GitHub Actions 结果分别记录。
@@ -58,11 +77,11 @@
 .\gradlew.bat :version:1.21.1-neoforge:runClientAeronautics
 ```
 
-日常运行供手工操作，不自动进行性能测试。自动采样使用项目内验证实例与 `radiance_probe`，只有使用者授权对应调查后执行。smoke 验证会自动停止客户端，不是持续手工游玩的入口；`runPackagedClient` 使用 Target 的 `build/run/`，开发源码启动不能代替完整发行 JAR 验证。
+日常运行供手工操作。自动采样使用项目内验证实例与 `radiance_probe`，遵守[项目规范](../AGENTS.md)的资源与故障保护要求。smoke 验证会自动停止客户端。`runPackagedClient` 使用 Target 的 `build/run/`，发行验证使用完整发行 JAR。
 
 ### Prism 实例维护
 
-Prism 实例由使用者手工启动，Agent 的自动运行使用项目内实例。获准投放 JAR 或修改简单配置时，确认目标实例已退出，再直接操作该实例目录。旧 JAR 移入回收站，投放后核对目标 JAR 的 SHA-256。日常操作无需实例锁、Agent 运行记录或回滚目录。
+Prism 实例由使用者手工启动，Agent 的自动运行使用项目内实例。使用者已授权持续投放的开发实例，每次交付经过验证的新构件前先检查游戏进程。实例已退出时直接更新模组，旧 JAR 移入回收站，核对目标 JAR 的 SHA-256。游戏仍在运行或无法确认时保留现状，说明尚未投放。投放不改存档和设置，不代为启动或关闭游戏。日常操作无需实例锁、Agent 运行记录或回滚目录。
 
 早期 Prism Agent 指南和投放回执归档在 `D:/Workspaces/Archives/PrismLauncherAgentSystem_20261202/`，供历史查询。
 

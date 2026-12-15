@@ -288,32 +288,96 @@ public final class TakeoverStageProbe {
                         .invoke(null);
     }
 
-    private static void verifyStates() {
+    static int verifyStates() {
         var saved = com.radiance.client.render.MaterialFaces.state();
         var colour = RenderSystem.getShaderColor().clone();
+        var uv = new org.joml.Matrix4f(RenderSystem.getTextureMatrix());
+        var width = RenderSystem.getShaderLineWidth();
+        var texture = net.minecraft.client.renderer.texture.TextureAtlas.LOCATION_BLOCKS;
+        var layers =
+                List.of(
+                        net.minecraft.client.renderer.Sheets.solidBlockSheet(),
+                        net.minecraft.client.renderer.Sheets.cutoutBlockSheet(),
+                        net.minecraft.client.renderer.Sheets.translucentItemSheet(),
+                        net.minecraft.client.renderer.Sheets.translucentCullBlockSheet(),
+                        RenderType.solid(),
+                        RenderType.cutoutMipped(),
+                        RenderType.cutout(),
+                        RenderType.translucent(),
+                        RenderType.translucentMovingBlock(),
+                        RenderType.createArmorDecalCutoutNoCull(texture),
+                        RenderType.beaconBeam(texture, false),
+                        RenderType.beaconBeam(texture, true),
+                        RenderType.entityShadow(texture),
+                        RenderType.dragonExplosionAlpha(texture),
+                        RenderType.waterMask(),
+                        RenderType.lightning(),
+                        RenderType.crumbling(texture),
+                        RenderType.text(texture),
+                        RenderType.textBackground(),
+                        RenderType.textIntensity(texture),
+                        RenderType.textPolygonOffset(texture),
+                        RenderType.textIntensityPolygonOffset(texture),
+                        RenderType.textSeeThrough(texture),
+                        RenderType.textBackgroundSeeThrough(),
+                        RenderType.textIntensitySeeThrough(texture),
+                        RenderType.armorCutoutNoCull(texture),
+                        RenderType.entitySolid(texture),
+                        RenderType.entityCutout(texture),
+                        RenderType.entityCutoutNoCull(texture, false),
+                        RenderType.entityCutoutNoCull(texture),
+                        RenderType.entityCutoutNoCullZOffset(texture, false),
+                        RenderType.entityCutoutNoCullZOffset(texture),
+                        RenderType.itemEntityTranslucentCull(texture),
+                        RenderType.entityTranslucentCull(texture),
+                        RenderType.entityTranslucent(texture, false),
+                        RenderType.entityTranslucent(texture),
+                        RenderType.entityTranslucentEmissive(texture, false),
+                        RenderType.entityTranslucentEmissive(texture),
+                        RenderType.entitySmoothCutout(texture),
+                        RenderType.entityDecal(texture),
+                        RenderType.entityNoOutline(texture),
+                        RenderType.eyes(texture),
+                        RenderType.breezeEyes(texture),
+                        RenderType.energySwirl(texture, .125f, -.25f),
+                        RenderType.breezeWind(texture, .125f, -.25f));
+        int compared = 0;
         try {
+            require(
+                    com.radiance.client.render.StaticDrawStates.capture(RenderType.lines()) == null,
+                    "custom-width lines must still execute their callbacks");
             for (boolean enabled : new boolean[] {false, true})
-                for (int winding : new int[] {2304, 2305}) {
-                    com.radiance.client.render.MaterialFaces.enabled(enabled);
-                    com.radiance.client.render.MaterialFaces.frontFace(winding);
-                    RenderSystem.setShaderColor(.2f, .4f, .6f, .75f);
-                    for (var layer :
-                            List.of(
-                                    net.minecraft.client.renderer.Sheets.solidBlockSheet(),
-                                    net.minecraft.client.renderer.Sheets.cutoutBlockSheet(),
-                                    net.minecraft.client.renderer.Sheets.translucentItemSheet())) {
-                        var actual = com.radiance.client.render.StaticDrawStates.capture(layer);
-                        var reference =
-                                com.radiance.client.render.MaterialFaces.captureSnapshot(layer);
-                        require(
-                                actual != null && actual.equals(reference),
-                                "actual source material state");
+                for (int winding : new int[] {2304, 2305})
+                    for (int mode : new int[] {1028, 1029}) {
+                        com.radiance.client.render.MaterialFaces.enabled(enabled);
+                        com.radiance.client.render.MaterialFaces.cullFace(mode);
+                        com.radiance.client.render.MaterialFaces.frontFace(winding);
+                        RenderSystem.setShaderColor(.2f, .4f, .6f, .75f);
+                        RenderSystem.lineWidth(2.5f);
+                        RenderSystem.setTextureMatrix(
+                                new org.joml.Matrix4f().translation(.5f, .1f, 0));
+                        for (var layer : layers) {
+                            var actual = com.radiance.client.render.StaticDrawStates.capture(layer);
+                            var reference =
+                                    com.radiance.client.render.MaterialFaces.captureSnapshot(layer);
+                            require(
+                                    actual != null && actual.equals(reference),
+                                    "actual source material state "
+                                            + layer
+                                            + " "
+                                            + actual
+                                            + " vs "
+                                            + reference);
+                            compared++;
+                        }
                     }
-                }
         } finally {
             saved.apply();
+            RenderSystem.setTextureMatrix(uv);
+            RenderSystem.lineWidth(width);
             RenderSystem.setShaderColor(colour[0], colour[1], colour[2], colour[3]);
         }
+        return compared;
     }
 
     private static void finish(Minecraft mc) throws java.io.IOException {

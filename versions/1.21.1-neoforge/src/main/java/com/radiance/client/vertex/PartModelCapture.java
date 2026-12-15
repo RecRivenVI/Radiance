@@ -1,9 +1,10 @@
 package com.radiance.client.vertex;
 
 import com.mojang.blaze3d.vertex.*;
+import com.radiance.api.render.RasterPreviewScope;
 import com.radiance.client.proxy.vulkan.TextureProxy;
-import com.radiance.client.render.RasterPreviewScope;
-import com.radiance.client.texture.TextureTasks;
+import com.radiance.render.contract.TextureHandle;
+import it.unimi.dsi.fastutil.objects.Reference2ObjectLinkedOpenHashMap;
 import java.util.*;
 import net.minecraft.client.model.geom.ModelPart;
 import net.minecraft.client.renderer.RenderType;
@@ -18,14 +19,15 @@ public final class PartModelCapture {
     public static final boolean ENABLED =
             RigidModelCapture.ENABLED
                     && Boolean.parseBoolean(System.getProperty("radiance.rigidParts", "true"));
-    private static final long BYTE_CAPACITY = 16L * 1024 * 1024;
     private static final long SOURCE_BYTE_CAPACITY = 8L * 1024 * 1024;
-    private static final IdentityHashMap<Object, Source> SOURCES = new IdentityHashMap<>();
-    private static final List<Entry> CACHE = new ArrayList<>();
-    private static final Map<VersionKey, Entry> VERSIONS = new HashMap<>();
-    private static final IdentityHashMap<Object, Owner> OWNERS = new IdentityHashMap<>();
+    private static final Reference2ObjectLinkedOpenHashMap<Object, Source> SOURCES =
+            new Reference2ObjectLinkedOpenHashMap<>();
+    private static final LocalGeometryCache.Index<VersionKey, Entry> VERSIONS =
+            LocalGeometryCache.WORLD.index(Entry::close);
+    private static final Reference2ObjectLinkedOpenHashMap<Object, Owner> OWNERS =
+            new Reference2ObjectLinkedOpenHashMap<>();
     private static Object level;
-    private static long reload, frame, nextPart, nextOwner, bytes, sourceBytes;
+    private static long reload, frame, nextPart, nextOwner, sourceBytes;
     private static long registrations, builds, draws;
 
     /** Set only by the real PartDefinition baker; no renderer/class-name stability inference. */
@@ -48,14 +50,14 @@ public final class PartModelCapture {
     private record VersionKey(
             Snapshot source,
             RenderType layer,
-            TextureTasks.Owner texture,
+            TextureHandle texture,
             TextureAtlasSprite sprite,
             com.radiance.render.contract.SurfaceMaterial.MaterialPolicy policy,
             int light,
             int overlay,
             int color,
             RenderType glint,
-            TextureTasks.Owner glintTexture,
+            TextureHandle glintTexture,
             PBRMaterialContext.State context) {}
 
     private record Binding(RenderType layer, TextureAtlasSprite sprite) {}
@@ -76,7 +78,7 @@ public final class PartModelCapture {
 
     /** Separate history namespace for block entities; object hashes are not resource identities. */
     static long blockOwner(Object value) {
-        Owner owner = OWNERS.get(value);
+        Owner owner = OWNERS.getAndMoveToLast(value);
         if (owner == null) {
             if (OWNERS.size() >= 8192 || nextOwner >= 0xffff_ffffL) return -1;
             owner = new Owner();
@@ -88,27 +90,27 @@ public final class PartModelCapture {
 
     private PartModelCapture() {}
 
-    static boolean resident(RigidModelCapture.Geometry geometry) {
+    static boolean touch(RigidModelCapture.Geometry geometry) {
         return geometry instanceof Entry entry && VERSIONS.get(entry.key) == entry;
-    }
-
-    static void touch(RigidModelCapture.Geometry geometry) {
-        if (geometry instanceof Entry entry) entry.used = frame;
     }
 
     public static long[] counters() {
         return new long[] {
-            registrations, builds, draws, SOURCES.size(), CACHE.size(), sourceBytes, bytes
+            registrations,
+            builds,
+            draws,
+            SOURCES.size(),
+            VERSIONS.size(),
+            sourceBytes,
+            VERSIONS.bytes()
         };
     }
 
     static void invalidate() {
-        CACHE.forEach(Entry::close);
-        CACHE.clear();
         VERSIONS.clear();
         SOURCES.clear();
         OWNERS.clear();
-        bytes = sourceBytes = 0;
+        sourceBytes = 0;
         level = null;
         BoundPartCapture.invalidate();
     }
@@ -122,22 +124,12 @@ public final class PartModelCapture {
         }
         ++frame;
         BoundPartCapture.beginFrame(frame);
-        CACHE.removeIf(
-                e -> {
-                    if (frame - e.used <= 120) return false;
-                    VERSIONS.remove(e.key);
-                    bytes -= (long) e.snapshot.vertices() * 128;
-                    e.close();
-                    return true;
-                });
-        SOURCES.values()
-                .removeIf(
-                        s -> {
-                            if (frame - s.used <= 120) return false;
-                            sourceBytes -= s.snapshot.data.length * 4L;
-                            return true;
-                        });
-        OWNERS.values().removeIf(o -> frame - o.used > 120);
+        while (!SOURCES.isEmpty()
+                && frame - SOURCES.get(SOURCES.firstKey()).used > LocalGeometryCache.MAX_IDLE)
+            sourceBytes -= SOURCES.removeFirst().snapshot.data.length * 4L;
+        while (!OWNERS.isEmpty()
+                && frame - OWNERS.get(OWNERS.firstKey()).used > LocalGeometryCache.MAX_IDLE)
+            OWNERS.removeFirst();
     }
 
     public static boolean capture(
@@ -154,20 +146,41 @@ public final class PartModelCapture {
                 || !sourceCompatible()
                 || !((Object) part instanceof SourceAccess sourceAccess)
                 || !sourceAccess.radiance$declaredPart()
-                || RasterPreviewScope.active()
-                || !RigidModelCapture.compatiblePose(pose)) return false;
+                || RasterPreviewScope.active()) return false;
+        if (consumer
+                instanceof StorageOutlineVertexConsumerProvider.WorldOutlineVertexConsumer outline)
+            consumer = outline.delegate();
+        VertexConsumer original = consumer;
         TextureAtlasSprite sprite = null;
         if (consumer.getClass() == SpriteCoordinateExpander.class
                 && consumer instanceof SpriteAccess expanded) {
             sprite = expanded.radiance$sprite();
             consumer = expanded.radiance$delegate();
         }
-        if (consumer.getClass() != PBRVertexConsumer.class) return false;
+        VertexConsumer leaf =
+                consumer instanceof PBRVertexConsumer.GLint foil ? foil.delegate() : consumer;
+        if (leaf instanceof PBRVertexConsumer captured && captured.allocatorOwner != null) {
+            var parts = captured.allocatorOwner.collecting;
+            if (parts != null && captured.allocatorOwner.declaredPartsEnabled) {
+                if (!parts.acceptsModel()) return false;
+                parts.add(
+                        parts.scratch.snapshot((ModelPart) part, pose, color),
+                        captured.rigidLayer,
+                        original,
+                        light,
+                        overlay);
+                return true;
+            }
+        }
+        // Collected parts validate their transforms together at submit time. An individual
+        // rejected transform (e.g. riptide's zero-scale shell) stays in its source order.
+        if (consumer.getClass() != PBRVertexConsumer.class
+                || !RigidModelCapture.compatiblePose(pose)) return false;
         PBRVertexConsumer pbr = (PBRVertexConsumer) consumer;
         if (pbr.rigidOwner == null || !pbr.rigidOwner.partCaptureEnabled || !pbr.rigidEligible())
             return false;
         var owner = pbr.rigidOwner;
-        TextureTasks.Owner texture = TextureProxy.TASKS.owner(pbr.rigidTexture());
+        TextureHandle texture = TextureProxy.TASKS.owner(pbr.rigidTexture());
         if (texture == null) return false;
 
         Source source = localSource(part, cubes);
@@ -211,10 +224,10 @@ public final class PartModelCapture {
             if (snapshot == null || snapshot.vertices() == 0) return null;
             // A changed local topology gets fresh part identities, even at equal vertex count.
             source = new Source(snapshot);
-            SOURCES.put(part, source);
+            SOURCES.putAndMoveToLast(part, source);
             ++registrations;
             sourceBytes += snapshot.data.length * 4L - oldBytes;
-        }
+        } else if (source.used != frame) SOURCES.getAndMoveToLast(part);
         source.used = frame;
         return source;
     }
@@ -222,7 +235,7 @@ public final class PartModelCapture {
     static Entry localVersion(
             Snapshot snapshot,
             RenderType layer,
-            TextureTasks.Owner texture,
+            TextureHandle texture,
             TextureAtlasSprite sprite,
             com.radiance.render.contract.SurfaceMaterial.MaterialPolicy policy,
             int light,
@@ -235,14 +248,14 @@ public final class PartModelCapture {
     static Entry localVersion(
             Snapshot snapshot,
             RenderType layer,
-            TextureTasks.Owner texture,
+            TextureHandle texture,
             TextureAtlasSprite sprite,
             com.radiance.render.contract.SurfaceMaterial.MaterialPolicy policy,
             int light,
             int overlay,
             int color,
             RenderType glint,
-            TextureTasks.Owner glintTexture) {
+            TextureHandle glintTexture) {
         light = com.radiance.adapter.vanilla.VanillaMaterialAdapter.lightmap(light);
         VersionKey key =
                 new VersionKey(
@@ -260,19 +273,7 @@ public final class PartModelCapture {
         Entry found = VERSIONS.get(key);
         if (found == null) {
             long required = (long) snapshot.vertices() * 128;
-            if (required > BYTE_CAPACITY) return null;
-            while (bytes + required > BYTE_CAPACITY) {
-                Entry oldest =
-                        CACHE.stream()
-                                .filter(e -> e.used != frame)
-                                .min(Comparator.comparingLong(e -> e.used))
-                                .orElse(null);
-                if (oldest == null) return null;
-                CACHE.remove(oldest);
-                VERSIONS.remove(oldest.key);
-                oldest.close();
-                bytes -= (long) oldest.snapshot.vertices() * 128;
-            }
+            if (!LocalGeometryCache.WORLD.fits(required)) return null;
             found =
                     new Entry(
                             snapshot,
@@ -285,12 +286,9 @@ public final class PartModelCapture {
                             policy,
                             glint,
                             glintTexture);
-            CACHE.add(found);
-            ++builds;
-            VERSIONS.put(key, found);
-            bytes += required;
+            found = VERSIONS.admit(key, found, required);
+            if (found != null) ++builds;
         }
-        found.used = frame;
         return found;
     }
 
@@ -329,7 +327,8 @@ public final class PartModelCapture {
             PartIdentity identity = layers.get(layer);
             if (identity == null) {
                 // Dynamic RenderTypes must not grow the history map indefinitely.
-                layers.values().removeIf(id -> currentFrame - id.used > 120);
+                layers.values()
+                        .removeIf(id -> currentFrame - id.used > LocalGeometryCache.MAX_IDLE);
                 if (layers.size() >= 64 || nextPart >= 0xff_ffffL) return null;
                 identity = new PartIdentity(++nextPart);
                 layers.put(layer, identity);
@@ -458,20 +457,19 @@ public final class PartModelCapture {
         final long id = RigidModelCapture.nextResourceId();
         final Snapshot snapshot;
         final RenderType layer;
-        final TextureTasks.Owner texture;
-        final TextureTasks.Owner glintTexture;
+        final TextureHandle texture;
+        final TextureHandle glintTexture;
         final int light, overlay, color;
         final TextureAtlasSprite sprite;
         final com.radiance.render.contract.SurfaceMaterial.MaterialPolicy policy;
         final VersionKey key;
         final ByteBufferBuilder allocator;
         final MeshData mesh;
-        long used;
 
         Entry(
                 Snapshot snapshot,
                 RenderType layer,
-                TextureTasks.Owner texture,
+                TextureHandle texture,
                 int light,
                 int overlay,
                 int color) {
@@ -481,7 +479,7 @@ public final class PartModelCapture {
         Entry(
                 Snapshot snapshot,
                 RenderType layer,
-                TextureTasks.Owner texture,
+                TextureHandle texture,
                 int light,
                 int overlay,
                 int color,
@@ -501,7 +499,7 @@ public final class PartModelCapture {
         Entry(
                 Snapshot snapshot,
                 RenderType layer,
-                TextureTasks.Owner texture,
+                TextureHandle texture,
                 int light,
                 int overlay,
                 int color,
@@ -513,14 +511,14 @@ public final class PartModelCapture {
         Entry(
                 Snapshot snapshot,
                 RenderType layer,
-                TextureTasks.Owner texture,
+                TextureHandle texture,
                 int light,
                 int overlay,
                 int color,
                 TextureAtlasSprite sprite,
                 com.radiance.render.contract.SurfaceMaterial.MaterialPolicy policy,
                 RenderType glint,
-                TextureTasks.Owner glintTexture) {
+                TextureHandle glintTexture) {
             this.snapshot = snapshot;
             this.layer = layer;
             this.texture = texture;
@@ -570,11 +568,11 @@ public final class PartModelCapture {
             return layer;
         }
 
-        public TextureTasks.Owner texture() {
+        public TextureHandle texture() {
             return texture;
         }
 
-        public List<TextureTasks.Owner> textures() {
+        public List<TextureHandle> textures() {
             return glintTexture == null ? List.of(texture) : List.of(texture, glintTexture);
         }
 

@@ -3,7 +3,7 @@
 #define COVERAGE_TRACE_LAYER(origin, incident) \
     traceImagingRay(queryTraversalFlags(rayQueryPurpose(mainRay), VPT_RAY_FLAGS), \
         queryMask(rayQueryPurpose(mainRay), worldUBO.isFirstPerson > 0), \
-        1, 1, VPT_WORLD_MISS_INDEX, origin, 0.0, incident, imagingTraceLimit(mainRay, 1000.0), 0)
+        1, 0, VPT_WORLD_MISS_INDEX, origin, 0.0, incident, imagingTraceLimit(mainRay, 1000.0), 0)
 #endif
 // Every foreground runs the existing PT lighting path. The straight sibling keeps
 // the original query ownership and its own immutable state, not the reflected ray.
@@ -15,7 +15,6 @@ vec3 traceCoverageBackground(MainRay source, MediumHistory sourceHistory, vec3 p
     layerRay.direction = direction;
     layerRay.throughput = vec3(1.0);
     layerRay.radiance = vec3(0.0);
-    raySetCaptureSurface(layerRay, false);
     vec3 radiance = vec3(0.0);
     float remaining = 1.0;
     for (int layer = 0; layer <= coverageDeterministicLayers; ++layer) {

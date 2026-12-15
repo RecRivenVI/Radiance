@@ -2,7 +2,7 @@ package com.radiance.api.render;
 
 import com.radiance.api.render.internal.ComputedSurfaceNative;
 import com.radiance.client.proxy.vulkan.TextureProxy;
-import com.radiance.client.texture.TextureTasks;
+import com.radiance.render.contract.TextureHandle;
 import java.nio.ByteBuffer;
 import java.util.List;
 import net.minecraft.world.phys.Vec3;
@@ -49,14 +49,14 @@ public final class ComputedSurface implements AutoCloseable {
             ComputedSurface source,
             ComputedSurface contacts,
             ByteBuffer parameters,
-            TextureTasks.Owner noise,
-            TextureTasks.Owner field,
+            TextureHandle noise,
+            TextureHandle field,
             int work,
             int vertices,
             int indices,
             int identity,
             Vec3 origin,
-            TextureTasks.Owner... materialImages) {
+            TextureHandle... materialImages) {
         var stage = stage();
         if (handle == 0
                 || source.handle == 0
@@ -77,7 +77,7 @@ public final class ComputedSurface implements AutoCloseable {
                 || !Double.isFinite(origin.z))
             throw new IllegalArgumentException("Invalid computed surface submission");
         boolean[] accepted = {false};
-        var dependencies = new java.util.ArrayList<TextureTasks.Owner>(2 + materialImages.length);
+        var dependencies = new java.util.ArrayList<TextureHandle>(2 + materialImages.length);
         dependencies.add(noise);
         dependencies.add(field);
         dependencies.addAll(List.of(materialImages));

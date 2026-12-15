@@ -178,8 +178,10 @@ void NrdWrapper::init(std::shared_ptr<Framework> framework, uint16_t width, uint
         const VkImageLayout layout = VK_IMAGE_LAYOUT_GENERAL;
 
         std::shared_ptr<vk::Fence> fence = vk::Fence::create(framework->device());
-        std::shared_ptr<vk::CommandBuffer> oneTimeBuffer =
-            vk::CommandBuffer::create(framework->device(), framework->mainCommandPool());
+        // Lazy optical history initialization can run on the recording worker.
+        // Its command pool must not share host access with producer uploads.
+        auto initPool = vk::CommandPool::create(framework->physicalDevice(), framework->device());
+        std::shared_ptr<vk::CommandBuffer> oneTimeBuffer = vk::CommandBuffer::create(framework->device(), initPool);
         VkCommandBuffer cmd = oneTimeBuffer->vkCommandBuffer();
 
         oneTimeBuffer->begin();
@@ -210,6 +212,10 @@ void NrdWrapper::init(std::shared_ptr<Framework> framework, uint16_t width, uint
         for (auto &t : m_transientTextures) { transitionTexture(t); }
         for (auto &t : m_permanentTextures) { transitionTexture(t); }
 
+        const VkMemoryBarrier initialized{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT,
+                                          VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
+                             &initialized, 0, nullptr, 0, nullptr);
         oneTimeBuffer->end();
 
         VkSubmitInfo vkSubmitInfo = {};
@@ -221,7 +227,8 @@ void NrdWrapper::init(std::shared_ptr<Framework> framework, uint16_t width, uint
         vkSubmitInfo.pCommandBuffers = &oneTimeBuffer->vkCommandBuffer();
         vkSubmitInfo.signalSemaphoreCount = 0;
         vkSubmitInfo.pSignalSemaphores = nullptr;
-        VkResult result = vkQueueSubmit(framework->device()->mainVkQueue(), 1, &vkSubmitInfo, fence->vkFence());
+        VkResult result =
+            framework->device()->submit(framework->device()->mainVkQueue(), 1, &vkSubmitInfo, fence->vkFence());
         if (result != VK_SUCCESS) {
             framework->recordFailure(result, "vkQueueSubmit(NRD initialization)");
             throw std::runtime_error("Failed to submit NRD initialization: VkResult=" + std::to_string(result));
@@ -245,9 +252,9 @@ void NrdWrapper::init(std::shared_ptr<Framework> framework, uint16_t width, uint
     }
 
     // Create the constant buffer
-    m_constantBuffer =
-        vk::HostVisibleBuffer::create(framework->vma(), framework->device(), iDesc->constantBufferMaxDataSize,
-                                      VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    m_constantBuffer = vk::HostVisibleBuffer::create(
+        framework->vma(), framework->device(), iDesc->constantBufferMaxDataSize,
+        VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
 
     createPipelines();
 }
@@ -431,9 +438,22 @@ void NrdWrapper::createPipelines() {
     }
 
     m_pipelines.resize(iDesc->pipelinesNum);
+    for (uint32_t p = 0; p < iDesc->pipelinesNum; ++p) {
+        const auto &pDesc = iDesc->pipelines[p];
+        auto &nrdPipeline = m_pipelines[p];
+        nrdPipeline.resettable = denoiser_ == nrd::Denoiser::REBLUR_SPECULAR && pDesc.hasConstantData &&
+                                 !std::string_view(pDesc.shaderIdentifier).starts_with("Clear.");
+        if (nrdPipeline.resettable)
+            nrdPipeline.resetWords = mcvr::nrd_activity::reblurResetWords(
+                {reinterpret_cast<const uint32_t *>(pDesc.computeShaderSPIRV.bytecode),
+                 pDesc.computeShaderSPIRV.size / 4},
+                iDesc->constantBufferMaxDataSize);
+    }
+
 
 #pragma omp parallel for
     for (int p = 0; p < static_cast<int>(iDesc->pipelinesNum); ++p) {
+        VkResult result;
 #ifdef DEBUG
         mcvr::log::info("NrdWrapper") << "Compiling NRD pipeline " << p << std::endl;
 #endif
@@ -524,22 +544,38 @@ void NrdWrapper::createPipelines() {
     }
 }
 
-void NrdWrapper::denoise(const nrd::Identifier *denoisers, uint32_t denoisersNum, VkCommandBuffer &commandBuffer) {
+void NrdWrapper::denoise(const nrd::Identifier *denoisers,
+                         uint32_t denoisersNum,
+                         VkCommandBuffer &commandBuffer,
+                         const mcvr::nrd_activity::Gate *gate,
+                         const mcvr::nrd_activity::Inputs *activity) {
     const nrd::DispatchDesc *dispatchDescs = nullptr;
     uint32_t dispatchDescsNum = 0;
     nrd::GetComputeDispatches(*m_instance, reinterpret_cast<const nrd::Identifier *>(denoisers), denoisersNum,
                               dispatchDescs, dispatchDescsNum);
 
+    if (gate) {
+        if (!activity || dispatchDescsNum > mcvr::nrd_activity::maxDispatches)
+            throw std::runtime_error("NRD activity plan capacity");
+        std::array<VkDispatchIndirectCommand, mcvr::nrd_activity::maxDispatches> grids{};
+        for (uint32_t i = 0; i < dispatchDescsNum; ++i)
+            grids[i] = {dispatchDescs[i].gridWidth, dispatchDescs[i].gridHeight, 1};
+        gate->mask(commandBuffer, *activity, {grids.data(), dispatchDescsNum});
+    }
     for (uint32_t d = 0; d < dispatchDescsNum; ++d) {
         const nrd::DispatchDesc &dDesc = dispatchDescs[d];
 
-        dispatch(commandBuffer, dDesc);
+        dispatch(commandBuffer, dDesc, gate, activity, d);
     }
 }
 
 // NRD provides us with a description of which image it wants to bind to which
 // descriptor binding index.
-void NrdWrapper::dispatch(VkCommandBuffer commandBuffer, const nrd::DispatchDesc &dispatchDesc) {
+void NrdWrapper::dispatch(VkCommandBuffer commandBuffer,
+                          const nrd::DispatchDesc &dispatchDesc,
+                          const mcvr::nrd_activity::Gate *gate,
+                          const mcvr::nrd_activity::Inputs *activity,
+                          uint32_t dispatchIndex) {
     const nrd::LibraryDesc *lDesc = nrd::GetLibraryDesc();
     const nrd::InstanceDesc *iDesc = nrd::GetInstanceDesc(*m_instance);
     const nrd::PipelineDesc &pDesc = iDesc->pipelines[dispatchDesc.pipelineIndex];
@@ -673,6 +709,9 @@ void NrdWrapper::dispatch(VkCommandBuffer commandBuffer, const nrd::DispatchDesc
         }
     }
 
+    if (gate && pipeline.resettable && !dispatchDesc.constantBufferDataMatchesPreviousDispatch)
+        gate->restart(commandBuffer, *activity, m_constantBuffer->vkBuffer(), pipeline.resetWords);
+
     vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.pipeline);
 
     // Bind the global set with the immutable samplers and constant buffer
@@ -686,5 +725,9 @@ void NrdWrapper::dispatch(VkCommandBuffer commandBuffer, const nrd::DispatchDesc
                               iDesc->resourcesSpaceIndex, numResourceUpdates, descriptorUpdates.data());
 
     // Go!
-    vkCmdDispatch(commandBuffer, dispatchDesc.gridWidth, dispatchDesc.gridHeight, 1);
+    if (gate)
+        vkCmdDispatchIndirect(commandBuffer, activity->control,
+                              mcvr::nrd_activity::dispatchOffset + dispatchIndex * sizeof(VkDispatchIndirectCommand));
+    else
+        vkCmdDispatch(commandBuffer, dispatchDesc.gridWidth, dispatchDesc.gridHeight, 1);
 }

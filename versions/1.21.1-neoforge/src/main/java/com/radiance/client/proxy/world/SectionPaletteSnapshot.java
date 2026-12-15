@@ -1,6 +1,5 @@
 package com.radiance.client.proxy.world;
 
-import java.lang.ref.WeakReference;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 
@@ -8,37 +7,39 @@ import java.util.function.Supplier;
 public final class SectionPaletteSnapshot<T> {
     public interface Source<T> {
         T radiance$renderCopy(Supplier<T> capture);
+
+        void radiance$shareCurrentPaletteData();
     }
 
     private static final boolean AUDIT = Boolean.getBoolean("radiance.audit.paletteSnapshots");
-    private WeakReference<T> cached;
-    private long capturedRevision;
+
+    private record Published<T>(long revision, T value) {}
+
+    private volatile Published<T> cached;
     private final AtomicLong revision = new AtomicLong();
 
     public T copy(Supplier<T> copy) {
         long version = revision.get();
-        if (capturedRevision == version && cached != null) {
-            T existing = cached.get();
-            if (existing != null) {
-                if (AUDIT)
-                    com.radiance.api.audit.RenderAuditBridge.counter(
-                            "SOURCE", "SECTION_PALETTE_REUSED", 1, "");
-                return existing;
-            }
+        Published<T> existing = cached;
+        if (existing != null && existing.revision() == version) {
+            if (AUDIT)
+                com.radiance.api.audit.RenderAuditBridge.counter(
+                        "SOURCE", "SECTION_PALETTE_REUSED", 1, "");
+            return existing.value();
         }
         T snapshot = copy.get();
         if (AUDIT)
             com.radiance.api.audit.RenderAuditBridge.counter(
                     "SOURCE", "SECTION_PALETTE_COPIED", 1, "");
         if (revision.get() == version) {
-            cached = new WeakReference<>(snapshot);
-            capturedRevision = version;
+            cached = new Published<>(version, snapshot);
         }
         return snapshot;
     }
 
     public void changed() {
         revision.incrementAndGet();
+        cached = null;
     }
 
     public static boolean supported() {

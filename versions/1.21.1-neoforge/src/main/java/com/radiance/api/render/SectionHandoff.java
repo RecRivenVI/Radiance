@@ -2,13 +2,17 @@ package com.radiance.api.render;
 
 import com.radiance.client.proxy.world.ChunkProxy;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
+import java.util.function.BooleanSupplier;
+import java.util.function.Function;
 import net.minecraft.core.BlockPos;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.entity.BlockEntity;
 
 /** Holds current section publications until all watched replacements are GPU-ready. */
 public final class SectionHandoff implements AutoCloseable {
     private static final org.slf4j.Logger LOG = com.mojang.logging.LogUtils.getLogger();
-    private static long refreshedFrame = Long.MIN_VALUE;
     private final long epoch = ChunkProxy.sectionEpoch();
     private final long handle = ChunkProxy.beginHandoffNative();
     private long nextReport = System.nanoTime() + 15_000_000_000L;
@@ -25,6 +29,22 @@ public final class SectionHandoff implements AutoCloseable {
 
         /** Release holds on invalidation, including before a replacement could be prepared. */
         void cancel();
+    }
+
+    /** Ordinary block renderers join the same handoff as the source's own instances. */
+    public static Participant transferBlockEntities(
+            Level level,
+            Object from,
+            Object to,
+            Function<BlockPos, BlockPos> mapping,
+            Collection<BlockPos> destination,
+            Function<BlockPos, BlockEntity> lookup) {
+        return BlockEntityPublications.transfer(level, from, to, mapping, destination, lookup);
+    }
+
+    public static Participant retainBlockEntities(
+            Level level, Object source, BooleanSupplier ready) {
+        return BlockEntityPublications.retainSource(level, source, ready);
     }
 
     public void participant(Participant participant) {
@@ -57,14 +77,18 @@ public final class SectionHandoff implements AutoCloseable {
     public void prepareCommit() {
         if (!sealed || closed || nativeSealed) return;
         if (cancelled()) return;
-        for (int i = 0; i < participants.size(); i++)
-            if (!participants.get(i).ready()) {
-                blockingParticipant = i;
-                return;
-            }
-        blockingParticipant = -1;
+        blockingParticipant = firstBlocked(participants);
+        if (blockingParticipant >= 0) return;
         ChunkProxy.sealHandoffNative(handle);
         nativeSealed = true;
+    }
+
+    // Each source advances its own readiness. Poll all of them even while one is blocked.
+    static int firstBlocked(List<Participant> sources) {
+        int first = -1;
+        for (int i = 0; i < sources.size(); i++)
+            if (!sources.get(i).ready() && first < 0) first = i;
+        return first;
     }
 
     public void join(SectionHandoff other) {
@@ -80,16 +104,7 @@ public final class SectionHandoff implements AutoCloseable {
         if (cancelled()) return false;
         prepareCommit();
         if (committed) return true;
-        if (nativeSealed && !closed) {
-            long frame = WorldScene.activeFrameToken();
-            if (frame < 0 || frame != refreshedFrame) {
-                // A just-arrived transfer must hold its old geometry before any refresh.
-                // Multiple scopes share one refresh per active world frame.
-                ChunkProxy.completePendingBuilds();
-                refreshedFrame = frame;
-            }
-        }
-        if (!nativeSealed || closed || !ChunkProxy.commitHandoffNative(handle)) {
+        if (!nativeSealed || closed || !ChunkProxy.commitHandoff(handle)) {
             long now = System.nanoTime();
             if (!closed && now >= nextReport) {
                 nextReport = now + 30_000_000_000L;

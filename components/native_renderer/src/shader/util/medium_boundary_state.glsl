@@ -12,11 +12,15 @@ const uint mediumContactGeometryMask = 0x07ffffffu;
 
 #include "util/medium_contact_filter.glsl"
 #include "util/medium_contact_observe.glsl"
+#if !VPT_SPARSE_GUIDE_READER
+#extension GL_EXT_ray_query : require
+#include "util/opaque_receiver.glsl"
+#endif
 
 bool prepareImagingMedium(inout MainRay ray, float transmission, float ior, vec4 albedo,
     uint faces, bool hardwareFront, vec3 outward, vec3 geometricNormal,
     float distance, uint geometry, uint primitive, bool isWater, vec3 localPosition, vec3 localUncertainty,
-    vec3 planeNormal, float planeDistance) {
+    vec3 planeNormal, float planeDistance, vec3 traceOrigin, vec3 traceDirection) {
 #if VPT_SPARSE_GUIDE_READER
     rayPrepareSurfaceMedium(ray, transmission, ior, albedo, faces, hardwareFront, outward, distance);
     ray.geometricNormal = geometricNormal;
@@ -57,7 +61,10 @@ bool prepareImagingMedium(inout MainRay ray, float transmission, float ior, vec4
         rayQueryPurpose(ray) != queryPriority && potentialOpaqueReceiver(geometry, primitive);
     if (!potential) {
         observeMediumContact(1u);
-        if (!opaqueCover) return false;
+        // Section edges carry conservative receiver hints even over open air.
+        // A real medium contact still needs the raygen probe and resume path.
+        if (!opaqueCover || !possibleOpaqueReceiver(topLevelAS, queryWorld, traceOrigin, traceDirection, planeDistance))
+            return false;
     }
     if (potential) ray.boundaryFlags |= 4u; // Valid only while this request is pending.
     ray.boundaryFlags |= (opaqueCover ? mediumOpaqueProbePending : mediumContactPending) | (geometry << 3u);

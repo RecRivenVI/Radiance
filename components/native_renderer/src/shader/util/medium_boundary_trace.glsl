@@ -5,7 +5,6 @@
 #include "util/water_clip.glsl"
 #include "util/ray_cone.glsl"
 #if !VPT_SPARSE_GUIDE_READER
-#extension GL_EXT_ray_query : require
 #include "util/vertex.glsl"
 #include "util/world_material_faces.glsl"
 #include "util/medium_probe_hit.glsl"
@@ -20,7 +19,7 @@ void traceMediumBoundaries(vec3 origin, vec3 direction, float length, uint sourc
     uint flags = gl_RayFlagsCullOpaqueEXT;
     if ((queryState.queryPadding & 3u) == 2u) flags |= gl_RayFlagsTerminateOnFirstHitEXT;
     rayQueryInitializeEXT(query,topLevelAS,flags,
-        queryMask(queryTransport,true),origin,0.0,direction,length);
+        queryMask(queryTransport,true),sceneTracePosition(origin, worldUBO),0.0,direction,length);
     while(rayQueryProceedEXT(query)) {
         if(rayQueryGetIntersectionTypeEXT(query,false)!=gl_RayQueryCandidateIntersectionTriangleEXT) continue;
         observeMediumContact(3u);
@@ -96,16 +95,13 @@ bool opaqueCoplanarHit(uint flags, uint mask, vec3 origin, vec3 direction, float
     float distance, vec3 sourceNormal, vec3 sourceCorrection, out float floorT, out float ceilT) {
     if ((flags & (gl_RayFlagsNoOpaqueEXT | gl_RayFlagsCullOpaqueEXT)) != 0u ||
         !(distance > 0.0) || isinf(distance)) return false;
-    uint bits = floatBitsToUint(distance);
-    // Separate BLAS transforms can report different t values for the same
-    // world plane. Keep discovery independent of the exact plane test below.
-    const uint discoveryUlps = 64u;
-    floorT = max(minimum, uintBitsToFloat(bits > discoveryUlps ? bits - discoveryUlps : 0u));
-    ceilT = min(maximum, uintBitsToFloat(bits + discoveryUlps));
+    vec2 interval = opaqueReceiverInterval(distance);
+    floorT = max(minimum, interval.x);
+    ceilT = min(maximum, interval.y);
     if (!(ceilT > floorT)) return false;
     rayQueryEXT candidate;
     rayQueryInitializeEXT(candidate, topLevelAS, (flags & ~gl_RayFlagsOpaqueEXT) | gl_RayFlagsCullNoOpaqueEXT,
-        mask, origin, floorT, direction, ceilT);
+        mask,sceneTracePosition(origin, worldUBO), floorT, direction, ceilT);
     while (rayQueryProceedEXT(candidate)) { }
     if (rayQueryGetIntersectionTypeEXT(candidate, true) != gl_RayQueryCommittedIntersectionTriangleEXT) return false;
     uint geometry = getGeometryBufferIndex(rayQueryGetIntersectionInstanceCustomIndexEXT(candidate, true),
@@ -117,7 +113,7 @@ bool opaqueCoplanarHit(uint flags, uint mask, vec3 origin, vec3 direction, float
     dvec3 a = dvec3(meshPosition(addr, first).pos);
     dvec3 b = dvec3(meshPosition(addr, second).pos);
     dvec3 c = dvec3(meshPosition(addr, third).pos);
-    mat4x3 pose = rayQueryGetIntersectionObjectToWorldEXT(candidate, true);
+    mat4x3 pose = sceneCameraPose(rayQueryGetIntersectionObjectToWorldEXT(candidate, true), worldUBO);
     dmat3 linear = dmat3(mat3(pose));
     dvec3 n = normalize(cross(linear * (b - a), linear * (c - a)));
     if (!(abs(dot(n, dvec3(sourceNormal))) > 0.99999)) return false;
@@ -138,15 +134,16 @@ void initializeCameraMedium(inout MainRay ray, SkyUBO sky) {
 // Trace imaging rays through Shader Execution Reordering when enabled for safe non-primary passes.
 void traceSerRay(uint flags, uint mask, uint offset, uint stride, uint miss,
     vec3 origin, float minimum, vec3 direction, float maximum) {
+    vec3 sceneOrigin = sceneTracePosition(origin, worldUBO);
 #if defined(RADIANCE_SER_MODE) && RADIANCE_SER_MODE > 0 && !SHARC_UPDATE && \
     (VPT_SECONDARY_RAYGEN || VPT_COVERAGE_SECONDARY)
 #if RADIANCE_SER_MODE >= 3
     hitObjectEXT hit;
 #if RADIANCE_SER_MODE == 4
     hitObjectTraceReorderExecuteEXT(hit, topLevelAS, flags, mask, offset, stride, miss,
-        origin, minimum, direction, maximum, 0);
+        sceneOrigin, minimum, direction, maximum, 0);
 #else
-    hitObjectTraceRayEXT(hit, topLevelAS, flags, mask, offset, stride, miss, origin, minimum, direction, maximum, 0);
+    hitObjectTraceRayEXT(hit, topLevelAS, flags, mask, offset, stride, miss, sceneOrigin, minimum, direction, maximum, 0);
     hitObjectExecuteShaderEXT(hit, 0);
 #endif
 #else
@@ -156,7 +153,7 @@ void traceSerRay(uint flags, uint mask, uint offset, uint stride, uint miss,
     // divergent reorder control flow fail.
     MainRay _savedMainRay = mainRay;
     hitObjectNV hit;
-    hitObjectTraceRayNV(hit, topLevelAS, flags, mask, offset, stride, miss, origin, minimum, direction, maximum, 0);
+    hitObjectTraceRayNV(hit, topLevelAS, flags, mask, offset, stride, miss, sceneOrigin, minimum, direction, maximum, 0);
 #if RADIANCE_SER_MODE == 2
     // Keep 1-operand reorderThreadNV(hit); the 3-operand hint form causes +5..+10 RGB8 optical drift on driver 621.40.
     reorderThreadNV(hit);
@@ -165,7 +162,7 @@ void traceSerRay(uint flags, uint mask, uint offset, uint stride, uint miss,
     hitObjectExecuteShaderNV(hit, 0);
 #endif
 #else
-    traceRayEXT(topLevelAS, flags, mask, offset, stride, miss, origin, minimum, direction, maximum, 0);
+    traceRayEXT(topLevelAS, flags, mask, offset, stride, miss, sceneOrigin, minimum, direction, maximum, 0);
 #endif
 }
 
@@ -200,7 +197,7 @@ void traceImagingRay(uint flags, uint mask, uint offset, uint stride, uint miss,
             mainRay.coneWidth = coneWidth;
             mainRay.pad0 = incomingAux;
             traceRayEXT(topLevelAS, (flags & ~gl_RayFlagsOpaqueEXT) | gl_RayFlagsCullNoOpaqueEXT,
-                queryWorld, offset, stride, miss, origin, floorT, direction, ceilT, 0);
+                queryWorld, offset, stride, miss,sceneTracePosition(origin, worldUBO), floorT, direction, ceilT, 0);
             if (mainRay.boundaryFlags != opaqueContactMiss) {
                 if (mainRay.boundaryFlags == mediumContactResume) mainRay.boundaryFlags = 0u;
                 return;
@@ -236,13 +233,12 @@ void traceImagingRay(uint flags, uint mask, uint offset, uint stride, uint miss,
     uint resumeFlags = (flags & ~gl_RayFlagsOpaqueEXT) | gl_RayFlagsNoOpaqueEXT;
     // The narrow miss record leaves the prepared payload intact for a retry.
     const uint contactResumeMissIndex = 4u;
-    traceRayEXT(topLevelAS, resumeFlags, mask, offset, stride, contactResumeMissIndex,
-        origin, resumeMin, direction, resumeMax, 0);
+    traceRayEXT(topLevelAS, resumeFlags, mask, offset, stride, contactResumeMissIndex,sceneTracePosition(origin, worldUBO), resumeMin, direction, resumeMax, 0);
     // Any-hit rejects other triangles and closest-hit consumes the request.
     if ((mainRay.boundaryFlags & mediumContactPending) != 0u) {
         observeMediumResumeFallback();
         mainRay.boundaryFlags &= ~mediumContactPending;
-        traceRayEXT(topLevelAS, resumeFlags, mask, offset, stride, miss, origin, minimum, direction, maximum, 0);
+        traceRayEXT(topLevelAS, resumeFlags, mask, offset, stride, miss,sceneTracePosition(origin, worldUBO), minimum, direction, maximum, 0);
     }
 #endif
 #endif

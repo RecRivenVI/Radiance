@@ -1,6 +1,7 @@
 #include "core/render/draw_colour.hpp"
 #include "core/render/source_emission.hpp"
 #include "core/render/emissive_eye_composition.hpp"
+#include "core/render/surface_layers.hpp"
 #include "core/render/entity_gpu_conversion.hpp"
 #include "core/render/computed_surface.hpp"
 #include "core/render/scene_scope.hpp"
@@ -227,22 +228,20 @@ void validateEntitySourceFormat(const EntitiesBuildTask &task) {
     }
 }
 
+template <class... Columns>
 void composeEmissiveEyeOverlays(std::vector<uint32_t> &geometryMaterialFlags,
                                 std::vector<uint32_t> &geometryEmissionPolicies,
                                 std::vector<glm::vec4> &geometryEyeColours,
                                 std::vector<glm::vec4> &geometryDrawColours,
-                                std::vector<bool> &authoredQuads,
-                                std::vector<World::GeometryTypes> &geometryTypes,
-                                std::vector<std::string> &geometryGroupNames,
-                                std::vector<std::string> &geometryContentNames,
                                 std::vector<std::vector<vk::VertexFormat::PBRVertex>> &vertices,
                                 std::vector<std::vector<uint32_t>> &indices,
-                                std::vector<uint32_t> &emissiveOverlayTextureIDs) {
-    const auto attachments =
+                                std::vector<uint32_t> &emissiveOverlayTextureIDs,
+                                Columns &...columns) {
+    auto attachments =
         mcvr::surface::eyeAttachments(geometryMaterialFlags, geometryEmissionPolicies, vertices, indices);
     mcvr::surface::applyEyeAttachments(attachments, geometryDrawColours, geometryEyeColours, emissiveOverlayTextureIDs,
-                                       glm::vec4(1.0f), geometryMaterialFlags, geometryEmissionPolicies, authoredQuads,
-                                       geometryTypes, geometryGroupNames, geometryContentNames, vertices, indices);
+                                       glm::vec4(1.0f), geometryMaterialFlags, geometryEmissionPolicies, vertices,
+                                       indices, columns...);
 }
 
 } // namespace
@@ -401,7 +400,8 @@ void EntityBuildDataBatch::prepareTopology(mcvr::CpuPreparationBatch *cpuPrepara
             mcvr::profile::Phases layersProfile(layerComposeProfile);
             auto layers = mcvr::surface::composeSurfaceLayers(
                 data->geometryMaterialFlags, data->vertices, data->indices, data->geometryDrawColours,
-                data->topologyVertexFlags, data->surfaceLayerQualification);
+                data->topologyVertexFlags, data->surfaceLayerQualification, data->emissiveOverlayTextureIDs,
+                data->geometryEyeColours);
             attachedTriangles += layers.attachedTriangles;
             layersProfile.next(layerEraseProfile);
             mcvr::surface::eraseLayerGeometries(
@@ -412,11 +412,10 @@ void EntityBuildDataBatch::prepareTopology(mcvr::CpuPreparationBatch *cpuPrepara
                 layers.primitives, mediumSheetPairs);
             data->geometryCount = static_cast<uint32_t>(data->vertices.size());
             data->surfaceLayoutKey = layers.topologyKey;
-            data->surfaceLayers = std::move(layers.primitives);
             layersProfile.next(layerUploadProfile);
             if (layers.attachedTriangles) {
                 size_t rangeCount = 0, recordCount = 0;
-                for (const auto &geometry : data->surfaceLayers) {
+                for (const auto &geometry : layers.primitives) {
                     rangeCount += geometry.size();
                     for (const auto &stack : geometry) recordCount += stack.size();
                 }
@@ -434,7 +433,7 @@ void EntityBuildDataBatch::prepareTopology(mcvr::CpuPreparationBatch *cpuPrepara
                     if (mappedBytes != bytes) throw std::length_error("Surface layer staging size mismatch");
                     auto *dst = static_cast<std::byte *>(mapped);
                     size_t rangeIndex = 0, recordIndex = 0;
-                    for (const auto &geometry : data->surfaceLayers) {
+                    for (const auto &geometry : layers.primitives) {
                         bool hasLayers = std::any_of(geometry.begin(), geometry.end(),
                                                      [](const auto &stack) { return !stack.empty(); });
                         data->surfaceLayerAddresses.push_back(hasLayers ? address + rangeIndex * sizeof(Range) : 0);
@@ -445,8 +444,10 @@ void EntityBuildDataBatch::prepareTopology(mcvr::CpuPreparationBatch *cpuPrepara
                             std::memcpy(dst + rangeIndex++ * sizeof(Range), &range, sizeof(range));
                             for (const auto &source : stack) {
                                 Record record{};
-                                for (size_t j = 0; j < 3; ++j)
+                                for (size_t j = 0; j < 3; ++j) {
                                     record.vertices[j] = vk::Vertex::makeMaterialVertex(source.vertices[j]);
+                                    record.vertices[j].emissiveOverlayTextureID = source.additiveTexture;
+                                }
                                 record.faces = source.faces;
                                 record.primitivePolicy = source.primitivePolicy;
                                 record.sourceGeometry = source.sourceGeometry;
@@ -480,6 +481,27 @@ void EntityBuildDataBatch::prepareTopology(mcvr::CpuPreparationBatch *cpuPrepara
     }
 }
 
+namespace {
+void defineModelPartitions(EntityBuildData &data,
+                           const std::shared_ptr<vk::BLASBatchBuilder> &batch,
+                           const std::shared_ptr<vk::Device> &device) {
+    if (data.geometryGroupNames.size() != data.geometryCount)
+        throw std::logic_error("Model geometry group columns do not match");
+    data.blasPartitions = mcvr::modelPartitions(data.geometryGroupNames, mcvr::hitgroups::builtinRole);
+    const mcvr::faces::ModelRules faces(data.geometryMaterialFlags);
+    for (auto &part : data.blasPartitions) {
+        auto builder = batch->defineBLASBuilder();
+        auto geometries = builder->beginGeometries();
+        for (uint32_t g = part.firstGeometry; g < part.firstGeometry + part.geometryCount; ++g)
+            geometries->defineTriangleGeomrtry<vk::VertexFormat::PositionVertex>(
+                data.positionBufferAddresses[g], data.vertexCount(g), data.indexBufferAddresses[g], data.indexCount(g),
+                data.geometryTypes[g] == World::WORLD_SOLID && !faces.needsAnyHit(data.geometryMaterialFlags[g]));
+        geometries->endGeometries();
+        builder->defineBuildProperty(VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR)->querySizeInfo(device);
+    }
+}
+} // namespace
+
 void EntityBuildDataBatch::buildMaterialView(const Entity &geometry) {
     if (datas.size() != 1 || !datas.front()->topologyPrepared)
         throw std::logic_error("Shared geometry needs one prepared model");
@@ -511,8 +533,26 @@ void EntityBuildDataBatch::buildMaterialView(const Entity &geometry) {
     positionBuffer = geometry.positionBuffer;
     indexBuffer = geometry.indexBuffer;
     data.blas = geometry.blas;
+    data.blasPartitions = geometry.blasPartitions;
     data.indexBufferAddresses = *geometry.indexBufferAddresses;
     data.positionBufferAddresses = *geometry.positionBufferAddresses;
+    const auto layout = mcvr::modelPartitions(data.geometryGroupNames, mcvr::hitgroups::builtinRole);
+    bool samePartitions = layout.size() == geometry.blasPartitions.size();
+    for (size_t g = 0; samePartitions && g < layout.size(); ++g)
+        samePartitions = layout[g].firstGeometry == geometry.blasPartitions[g].firstGeometry &&
+                         layout[g].geometryCount == geometry.blasPartitions[g].geometryCount;
+    if (!samePartitions) {
+        // Material views may share vertex/index storage while requiring another
+        // canonical partition layout. Keep their AS build ownership independent.
+        blasBatchBuilder = vk::BLASBatchBuilder::create();
+        defineModelPartitions(data, blasBatchBuilder, framework->device());
+        auto structures =
+            blasBatchBuilder->allocateBuffers(framework->physicalDevice(), framework->device(), framework->vma())
+                ->build(framework->device());
+        if (structures.size() != data.blasPartitions.size()) throw std::logic_error("Incomplete material-view BLAS");
+        for (size_t i = 0; i < structures.size(); ++i) data.blasPartitions[i].blas = std::move(structures[i]);
+        data.blas = data.blasPartitions.empty() ? nullptr : data.blasPartitions.front().blas;
+    }
 }
 
 void EntityBuildDataBatch::build(std::shared_ptr<vk::ComputePipeline> *conversionPipeline,
@@ -625,48 +665,29 @@ void EntityBuildDataBatch::build(std::shared_ptr<vk::ComputePipeline> *conversio
 
     preparation.next("entity.blas-prepare");
     blasBatchBuilder = vk::BLASBatchBuilder::create();
-    std::vector<uint32_t> nonPrebuildInstances;
-    for (int instanceIndex = 0; auto data : datas) {
-        auto instanceOffset = instanceOffsets[instanceIndex];
-        const mcvr::faces::ModelRules faceRules(data->geometryMaterialFlags);
-        std::shared_ptr<vk::BLASBuilder> blasBuilder = nullptr;
-        std::shared_ptr<vk::BLASBuilder::BLASGeometryBuilder> blasGeometryBuilder = nullptr;
-        if (data->prebuiltBLAS < 0) {
-            nonPrebuildInstances.push_back(instanceIndex);
-            blasBuilder = blasBatchBuilder->defineBLASBuilder();
-            blasGeometryBuilder = blasBuilder->beginGeometries();
+    for (size_t instanceIndex = 0; auto &data : datas) {
+        const auto instanceOffset = instanceOffsets[instanceIndex++];
+        for (uint32_t i = 0; i < data->geometryCount; ++i) {
+            data->indexBufferAddresses.push_back(indexBuffer->bufferAddress() +
+                                                 geometryIndexOffsets[instanceOffset + i] * sizeof(uint32_t));
+            data->positionBufferAddresses.push_back(positionBuffer->bufferAddress() +
+                                                    geometryVertexOffsets[instanceOffset + i] *
+                                                        sizeof(vk::VertexFormat::PositionVertex));
+            data->materialBufferAddresses.push_back(materialBuffer->bufferAddress() +
+                                                    geometryVertexOffsets[instanceOffset + i] *
+                                                        sizeof(vk::VertexFormat::MaterialVertex));
         }
-        for (int i = 0; i < data->geometryCount; i++) {
-            VkDeviceAddress indexBufferAddress =
-                indexBuffer->bufferAddress() + geometryIndexOffsets[instanceOffset + i] * sizeof(uint32_t);
-            VkDeviceAddress positionBufferAddress =
-                positionBuffer->bufferAddress() +
-                geometryVertexOffsets[instanceOffset + i] * sizeof(vk::VertexFormat::PositionVertex);
-            VkDeviceAddress materialBufferAddress =
-                materialBuffer->bufferAddress() +
-                geometryVertexOffsets[instanceOffset + i] * sizeof(vk::VertexFormat::MaterialVertex);
-            data->indexBufferAddresses.push_back(indexBufferAddress);
-            data->positionBufferAddresses.push_back(positionBufferAddress);
-            data->materialBufferAddresses.push_back(materialBufferAddress);
-            if (data->prebuiltBLAS < 0) {
-                blasGeometryBuilder->defineTriangleGeomrtry<vk::VertexFormat::PositionVertex>(
-                    positionBufferAddress, data->vertexCount(i), indexBufferAddress, data->indexCount(i),
-                    data->geometryTypes[i] == World::WORLD_SOLID &&
-                        !faceRules.needsAnyHit(data->geometryMaterialFlags[i]));
-            }
-        }
-        if (data->prebuiltBLAS < 0) {
-            blasGeometryBuilder->endGeometries();
-            blasBuilder->defineBuildProperty(VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR)
-                ->querySizeInfo(device);
-        }
-
-        instanceIndex++;
+        if (data->prebuiltBLAS < 0) defineModelPartitions(*data, blasBatchBuilder, device);
     }
-
     preparation.next("entity.blas-allocate");
-    auto blass = blasBatchBuilder->allocateBuffers(physicalDevice, device, vma)->build(device);
-    for (int i = 0; i < nonPrebuildInstances.size(); i++) { datas[nonPrebuildInstances[i]]->blas = blass[i]; }
+    auto structures = blasBatchBuilder->allocateBuffers(physicalDevice, device, vma)->build(device);
+    size_t next = 0;
+    for (auto &data : datas) {
+        if (data->prebuiltBLAS >= 0) continue;
+        for (auto &part : data->blasPartitions) part.blas = structures.at(next++);
+        data->blas = data->blasPartitions.empty() ? nullptr : data->blasPartitions.front().blas;
+    }
+    if (next != structures.size()) throw std::logic_error("Unassigned model BLAS partitions");
 }
 
 void EntityPostBuildDataBatch::addData(std::shared_ptr<EntityBuildData> data) {
@@ -698,6 +719,7 @@ Entity::Entity(std::shared_ptr<EntityBuildData> chunkBuildData) {
     materialKeys = std::make_shared<std::vector<std::string>>(std::move(chunkBuildData->materialKeys));
 
     blas = chunkBuildData->blas;
+    blasPartitions = chunkBuildData->blasPartitions;
     indexBufferAddresses =
         std::make_shared<std::vector<VkDeviceAddress>>(std::move(chunkBuildData->indexBufferAddresses));
     positionBufferAddresses =
@@ -713,11 +735,6 @@ Entity::Entity(std::shared_ptr<EntityBuildData> chunkBuildData) {
     vertexCounts->reserve(geometryCount);
     indexCounts->reserve(geometryCount);
     for (uint32_t i = 0; i < geometryCount; i++) {
-        if (chunkBuildData->geometryTypes[i] == World::BOAT_WATER_MASK) {
-            std::vector<glm::vec3> positions;
-            for (const auto &vertex : chunkBuildData->vertices[i]) positions.push_back(vertex.pos);
-            waterExclusions.push_back(mcvr::water::clipPlanes(positions, chunkBuildData->indices[i]));
-        }
         vertexCounts->push_back(chunkBuildData->vertexCount(i));
         indexCounts->push_back(chunkBuildData->indexCount(i));
     }
@@ -910,15 +927,23 @@ std::shared_ptr<RigidModelResource> Entities::residentRigidModel(const mcvr::rig
     }
     buffers->queueImportantWorldUpload(build->materialBuffer);
     auto resource = std::make_shared<RigidModelResource>();
-    resource->build = geometryOwner ? nullptr : build;
+    resource->sharedBlas = geometryOwner && !build->blasBatchBuilder;
+    resource->build = resource->sharedBlas ? nullptr : build;
     resource->geometryOwner = geometryOwner;
     resource->geometryContent = geometryOwner ? geometryOwner->geometryContent : std::move(content);
     resource->batch = EntityBatch::create(build);
+    if (!geometryOwner) {
+        build->indexBuffer->holdBuildStaging();
+        build->positionBuffer->holdBuildStaging();
+    }
+    build->materialBuffer->holdBuildStaging();
+    if (auto layers = resource->batch->entities.front()->surfaceLayerBuffer) layers->holdBuildStaging();
     resource->world = input.activeWorldToken_;
     resource->generation = input.activeResourceGeneration_;
     const auto &geometry = *resource->batch->entities.front();
     if (!geometry.geometryCount || !geometry.blas) throw std::logic_error("Rigid model must produce a BLAS");
     resource->blas = geometry.blas;
+    resource->blasPartitions = geometry.blasPartitions;
     resource->groupId = mcvr::hitgroups::intern(geometry.geometryGroupNames && !geometry.geometryGroupNames->empty() ?
                                                     std::string_view(geometry.geometryGroupNames->front()) :
                                                     std::string_view("default"));
@@ -940,8 +965,9 @@ std::shared_ptr<RigidModelResource> Entities::residentRigidModel(const mcvr::rig
             g < geometry.geometryDrawColours.size() ? geometry.geometryDrawColours[g] : glm::vec4(1),
             g < geometry.geometryEyeColours.size() ? geometry.geometryEyeColours[g] : glm::vec4(1)});
     }
-    resource->residentBytes = build->indexBuffer->size() + build->positionBuffer->size() +
-                              build->materialBuffer->size() + resource->blas->blasBuffer()->size();
+    resource->residentBytes =
+        build->indexBuffer->size() + build->positionBuffer->size() + build->materialBuffer->size();
+    for (const auto &part : resource->blasPartitions) resource->residentBytes += part.blas->storageBytes();
     // Charge shared ownership conservatively, including the canonical CPU key;
     // cache eviction can never drop the geometry retained by a material view.
     resource->residentBytes += resource->geometryContent->storageBytes();
@@ -991,7 +1017,7 @@ void Entities::queueRigidModels(const mcvr::rigid::SubmissionRecord *records,
         mcvr::rigid::validate(records[i], groupCount);
         if (!Renderer::instance()
                  .world(Renderer::instance().framework()->worldInputSlot())
-                 ->spaces()
+                 ->spaceState()
                  .contains(records[i].space))
             throw std::invalid_argument("Rigid instance references a missing scene space");
     }
@@ -1159,7 +1185,7 @@ std::vector<uint64_t> Entities::updateRigidInstances(mcvr::rigid::SubmissionRows
         mcvr::rigid::validate(record, groupCount);
         if (!Renderer::instance()
                  .world(Renderer::instance().framework()->worldInputSlot())
-                 ->spaces()
+                 ->spaceState()
                  .contains(record.space))
             throw std::invalid_argument("Rigid instance references a missing scene space");
         if (live.contains(record.history)) changed.insert(record.history);
@@ -1254,6 +1280,11 @@ void Entities::commitRigidModels() {
             frr.retain(geometry.build);
             geometry.build.reset();
         }
+        const auto &batch = *model->batch;
+        for (const auto &buffer : {batch.indexBuffer, batch.positionBuffer, batch.materialBuffer})
+            if (buffer && buffer->hasBuildStaging()) buffer->releaseStaging();
+        if (auto layers = batch.entities.front()->surfaceLayerBuffer; layers && layers->hasBuildStaging())
+            layers->releaseStaging();
     }
 }
 
@@ -1316,51 +1347,6 @@ void Entities::commitCachedCloudBuild() {
     auto &input = frameInputs();
     std::lock_guard lock(cloudMutex_);
     if (input.cloudBuildRecorded_) cloudCache_.submitted();
-}
-
-void Entities::publishCachedEntities(std::vector<std::shared_ptr<Entity>> entities) {
-    auto &input = frameInputs();
-    auto &retainer = Renderer::instance().framework()->frameResourceRetainer();
-    retainer.retain(input.entityBatch_);
-    retainer.retain(input.blasBatchBuilder_);
-    input.blasBatchBuilder_.reset();
-    input.entityBatch_ = EntityBatch::create();
-    input.entityBatch_->entities = std::move(entities);
-}
-
-std::shared_ptr<Entity> Entities::buildUiMaterialUpdate(const std::shared_ptr<Entity> &previous) {
-    auto &input = frameInputs();
-    if (!previous || input.entityBuildDataBatch_->datas.size() != 1) return {};
-    const auto &data = input.entityBuildDataBatch_->datas.front();
-    if (data->surfaceLayerOwner || previous->surfaceLayerBuffer || data->geometryCount != previous->geometryCount)
-        return {};
-    std::vector<vk::VertexFormat::MaterialVertex> materials;
-    std::vector<size_t> offsets;
-    for (uint32_t i = 0; i < data->geometryCount; ++i) {
-        if (data->vertices[i].size() != previous->vertexCounts->at(i) ||
-            data->indices[i].size() != previous->indexCounts->at(i) ||
-            data->geometryGroupNames[i] != previous->geometryGroupNames->at(i))
-            return {};
-        offsets.push_back(materials.size());
-        auto part = vk::Vertex::buildMaterialVertices(data->vertices[i]);
-        for (auto &vertex : part) vertex.emissiveOverlayTextureID = data->emissiveOverlayTextureIDs[i];
-        materials.insert(materials.end(), part.begin(), part.end());
-    }
-    if (materials.empty()) return {};
-    auto framework = Renderer::instance().framework();
-    auto next = std::make_shared<Entity>(*previous);
-    next->materialBuffer = vk::DeviceLocalBuffer::create(
-        framework->vma(), framework->device(), false, materials.size() * sizeof(materials[0]),
-        VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-    next->materialBuffer->uploadToStagingBuffer(materials.data());
-    next->materialBufferAddresses = std::make_shared<std::vector<VkDeviceAddress>>();
-    for (auto offset : offsets)
-        next->materialBufferAddresses->push_back(next->materialBuffer->bufferAddress() + offset * sizeof(materials[0]));
-    Renderer::instance()
-        .buffers(Renderer::instance().framework()->worldInputSlot())
-        ->queueImportantWorldUpload(next->materialBuffer);
-    framework->frameResourceRetainer().retain(previous);
-    return next;
 }
 
 void Entities::releaseRigidGeometry(uint64_t identity) {
@@ -1772,7 +1758,6 @@ void Entities::queueBuild(EntitiesBuildTask task) {
         uint32_t geometryCountIncludeGlint = task.entityGeometryCounts[e];
         geometryAccu += geometryCountIncludeGlint;
 
-        uint32_t allVertexCount = 0, allIndexCount = 0;
         bool hasLineGeometry = false;
         std::vector<uint32_t> geometryMaterialFlags;
         std::vector<glm::vec4> geometryDrawColours;
@@ -1937,8 +1922,6 @@ void Entities::queueBuild(EntitiesBuildTask task) {
                 job.emissionBits =
                     task.geometryEmissions ? std::bit_cast<uint32_t>(task.geometryEmissions[geometryIndex + i]) : 0u;
                 // PBR alpha is already encoded. The original contract ignores the RenderType alpha override.
-                allVertexCount += count;
-                allIndexCount += job.indexCount;
                 geometryCountWithoutGlint++;
                 continue;
             }
@@ -2452,22 +2435,20 @@ void Entities::queueBuild(EntitiesBuildTask task) {
                 shaderKeys.pop_back();
                 materialKeys.pop_back();
             } else {
-                allVertexCount += geometryVertices.size();
-                allIndexCount += geometryIndices.size();
                 geometryCountWithoutGlint++;
             }
         }
 
         {
             mcvr::profile::Scope overlayProfile(overlayPhase);
-            if (eyeLayer) rawGeometry.clear();
-            if (!post && (task.worldToken == 0 || task.localModelResource) && !layerOwner) {
+            // Eye draws become emission on their own source. The remaining coatings still
+            // participate in ordered coverage, including those on unrelated parts of this model.
+            if (eyeLayer && !post && (task.worldToken == 0 || task.localModelResource)) {
                 composeEmissiveEyeOverlays(geometryMaterialFlags, geometryEmissionPolicies, geometryEyeColours,
-                                           geometryDrawColours, authoredQuads, geometryTypes, geometryGroupNames,
-                                           geometryContentNames, vertices, indices, emissiveOverlayTextureIDs);
+                                           geometryDrawColours, vertices, indices, emissiveOverlayTextureIDs,
+                                           authoredQuads, geometryTypes, geometryGroupNames, geometryContentNames,
+                                           rawGeometry, surfaceQualification, shaderKeys, materialKeys);
                 geometryCountWithoutGlint = static_cast<uint32_t>(vertices.size());
-                shaderKeys.assign(vertices.size(), "");
-                materialKeys.assign(vertices.size(), "");
             } else {
                 emissiveOverlayTextureIDs.assign(vertices.size(), 0u);
                 geometryEyeColours.assign(vertices.size(), glm::vec4(1.0f));
@@ -2511,7 +2492,7 @@ void Entities::queueBuild(EntitiesBuildTask task) {
         chunkBuildData->geometryEyeColours = std::move(geometryEyeColours);
         chunkBuildData->authoredQuads = std::move(authoredQuads);
         chunkBuildData->rawGeometry = std::move(rawGeometry);
-        chunkBuildData->surfaceLayerOwner = layerOwner && !eyeLayer;
+        chunkBuildData->surfaceLayerOwner = layerOwner && geometryCountWithoutGlint > 1;
         chunkBuildData->surfaceLayerQualification = std::move(surfaceQualification);
         if (task.directEntityInput) {
             if (post)
@@ -2652,25 +2633,42 @@ void Entities::build() {
     auto &input = frameInputs();
     if (!mcvr::FrameExecution::workerRecordingSlot()) sealFrameInputs();
     mcvr::profile::Scope auditProfile("entity-build-dispatch");
-    Renderer::instance().framework()->safeAcquireCurrentContext();
-    auto framework = Renderer::instance().framework();
-    auto vma = framework->vma();
-    auto device = framework->device();
-    auto physicalDevice = framework->physicalDevice();
-
-    bool hasComputed = std::any_of(input.entityBuildDataBatch_->datas.begin(), input.entityBuildDataBatch_->datas.end(),
-                                   [](const auto &d) {
-                                       return std::any_of(d->rawGeometry.begin(), d->rawGeometry.end(),
-                                                          [](const auto &r) { return bool(r.computed); });
-                                   });
-    input.entityBuildDataBatch_->build((gpuEntityConversionEnabled() || hasComputed) ? &conversionPipeline_ : nullptr,
-                                       SceneRecordingScope::active() ? nullptr : cpuPreparation_.get());
-
-    for (const auto &data : input.entityBuildDataBatch_->datas) {
-        if (data != nullptr && data->auditId != 0) {
-            setWorldMeshAuditState(data->auditId, WorldMeshAuditState::Built);
-        }
+    auto pendingBuffers = Renderer::instance().buffers(Renderer::instance().framework()->worldInputSlot());
+    for (const auto &model : input.rigidInputs_->models) {
+        const auto &batch = *model->batch;
+        for (const auto &buffer : {batch.indexBuffer, batch.positionBuffer, batch.materialBuffer})
+            if (buffer && buffer->hasBuildStaging()) pendingBuffers->queueImportantWorldUpload(buffer);
+        if (auto layers = batch.entities.front()->surfaceLayerBuffer; layers && layers->hasBuildStaging())
+            pendingBuffers->queueImportantWorldUpload(layers);
     }
+    Renderer::instance().framework()->safeAcquireCurrentContext();
+    auto &pending = input.entityBuildDataBatch_->datas;
+    std::vector<EntityBatch::WaterExclusion> exclusions;
+    mcvr::water::extractControls(pending, [&](const auto &data) {
+        for (size_t i = 0; i < data.geometryCount; ++i) {
+            std::vector<glm::vec3> positions;
+            positions.reserve(data.vertices[i].size());
+            for (const auto &vertex : data.vertices[i]) positions.push_back(vertex.pos);
+            exclusions.push_back({data.coordinate,
+                                  {data.x, data.y, data.z},
+                                  data.worldToken,
+                                  data.frameToken,
+                                  data.resourceGeneration,
+                                  mcvr::water::clipPlanes(positions, data.indices[i])});
+        }
+        if (data.auditId) setWorldMeshAuditState(data.auditId, WorldMeshAuditState::Built);
+    });
+    if (mcvr::profile::enabled())
+        mcvr::profile::emit(mcvr::profile::frame, 5, "entity.water.control-volumes", exclusions.size(), 0);
+
+    const bool convert =
+        gpuEntityConversionEnabled() || std::ranges::any_of(pending, [](const auto &data) {
+            return std::ranges::any_of(data->rawGeometry, [](const auto &raw) { return bool(raw.computed); });
+        });
+    input.entityBuildDataBatch_->build(convert ? &conversionPipeline_ : nullptr,
+                                       SceneRecordingScope::active() ? nullptr : cpuPreparation_.get());
+    for (const auto &data : pending)
+        if (data->auditId) setWorldMeshAuditState(data->auditId, WorldMeshAuditState::Built);
 
     if (auto conversion = input.entityBuildDataBatch_->gpuConversion) {
         auto buffers = Renderer::instance().buffers(Renderer::instance().framework()->worldInputSlot());
@@ -2692,6 +2690,7 @@ void Entities::build() {
     input.blasBatchBuilder_ = input.entityBuildDataBatch_->blasBatchBuilder;
 
     input.entityBatch_ = EntityBatch::create(input.entityBuildDataBatch_);
+    input.entityBatch_->exclusions = std::move(exclusions);
     if (input.cloudBuildData_) {
         input.cloudBuildData_->build();
         auto buffers = Renderer::instance().buffers(Renderer::instance().framework()->worldInputSlot());

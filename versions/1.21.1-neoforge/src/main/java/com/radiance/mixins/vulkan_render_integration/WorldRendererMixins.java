@@ -9,13 +9,13 @@ import com.radiance.adapter.neoforge.DimensionSpecialEffectsCompatibility;
 import com.radiance.api.audit.RenderAuditBridge;
 import com.radiance.api.render.SourceHooks;
 import com.radiance.api.render.WorldScene;
+import com.radiance.api.render.WorldView;
 import com.radiance.client.proxy.vulkan.BufferProxy;
 import com.radiance.client.proxy.world.ChunkProxy;
 import com.radiance.client.proxy.world.CloudProxy;
 import com.radiance.client.proxy.world.EntityProxy;
 import com.radiance.client.render.UnboundedFrustum;
 import com.radiance.client.vertex.StorageVertexConsumerProvider;
-import com.radiance.mixin_related.extensions.vulkan_render_integration.IGameRendererExt;
 import com.radiance.mixin_related.extensions.vulkan_render_integration.ILightMapManagerExt;
 import com.radiance.mixin_related.extensions.vulkan_render_integration.IOverlayTextureExt;
 import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
@@ -235,8 +235,7 @@ public abstract class WorldRendererMixins {
             SourceHooks.update(this.level, camera, tickDelta);
             com.radiance.client.render.SectionRasterStorage.drain();
 
-            Matrix4f viewMatrix =
-                    new Matrix4f(((IGameRendererExt) gameRenderer).radiance$getRotationMatrix());
+            Matrix4f viewMatrix = WorldView.cameraRotation(gameRenderer);
             Matrix4f effectedViewMatrix = new Matrix4f(effectedRotationMatrix);
             com.radiance.api.render.SourceIntegration.Frame sourceFrame =
                     com.radiance.api.render.SourceHooks.begin(

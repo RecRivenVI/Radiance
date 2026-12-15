@@ -4,10 +4,60 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import com.radiance.api.render.RasterPass;
 import com.radiance.render.contract.DrawTargetContract;
+import com.radiance.render.contract.StagePermissions;
+import java.nio.ByteBuffer;
 import org.junit.jupiter.api.Test;
 
 class RenderCaptureContractTest {
+
+    @Test
+    void guiPreviewRestoresStageAndCannotAuthorizeWorldWorkAfterFailure() {
+        try (var world =
+                RenderCaptureContract.enter(DrawTargetContract.ScopeKind.WORLD_STAGE, "outer")) {
+            var expected = RenderCaptureContract.currentScope();
+            assertThrows(
+                    IllegalStateException.class,
+                    () -> {
+                        try (var gui = RasterPass.gui("diagram")) {
+                            assertEquals(
+                                    DrawTargetContract.ScopeKind.GUI,
+                                    RenderCaptureContract.currentScope().kind());
+                            throw new IllegalStateException("preview draw");
+                        }
+                    });
+            assertSame(expected, RenderCaptureContract.currentScope());
+        }
+        var permit =
+                StagePermissions.resolve(
+                        StagePermissions.Producer.RESOLVED_WORLD_POST_PROCESS,
+                        StagePermissions.Target.DEFAULT_WORLD);
+        Runnable forbidden =
+                () -> {
+                    throw new AssertionError("Post ran without an active frame");
+                };
+        assertThrows(
+                NullPointerException.class, () -> RasterPass.deferPost(null, 0, "pass", forbidden));
+        org.junit.jupiter.api.Assertions.assertFalse(
+                RasterPass.deferPost(permit, 0, "pass", forbidden));
+    }
+
+    @Test
+    void rgbaReadRequiresAnAddressableWritableRegionBeforeNativeDispatch() {
+        var direct = ByteBuffer.allocateDirect(64);
+        for (var buffer :
+                new ByteBuffer[] {
+                    ByteBuffer.allocate(64),
+                    direct.asReadOnlyBuffer(),
+                    direct.duplicate().position(1),
+                    direct.duplicate().limit(63)
+                })
+            assertThrows(IllegalArgumentException.class, () -> RasterPass.readRgba8(4, 4, buffer));
+        for (int side : new int[] {-1, 0, Integer.MAX_VALUE})
+            assertThrows(
+                    IllegalArgumentException.class, () -> RasterPass.readRgba8(side, side, direct));
+    }
 
     @Test
     void worldRasterEffectDoesNotAuthorizeSurroundingWorldDraws() {

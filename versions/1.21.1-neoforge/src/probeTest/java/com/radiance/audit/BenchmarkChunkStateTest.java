@@ -9,7 +9,7 @@ import org.junit.jupiter.api.Test;
 
 class BenchmarkChunkStateTest {
     static final class State {
-        private static final ArrayDeque<Integer> columnQueue = new ArrayDeque<>();
+        private static final ArrayDeque<Integer> sectionColumnQueue = new ArrayDeque<>();
         private static final ArrayDeque<Integer> rebuildQueue = new ArrayDeque<>();
         private static final AtomicInteger importantBuildsInFlight = new AtomicInteger();
         private static final AtomicInteger normalBuildsInFlight = new AtomicInteger();
@@ -20,9 +20,9 @@ class BenchmarkChunkStateTest {
     @Test
     void boundaryReadsLiveQueuesAndDistinguishesSettledStateWithoutConsumingWork()
             throws Exception {
-        State.columnQueue.clear();
+        State.sectionColumnQueue.clear();
         State.rebuildQueue.clear();
-        State.columnQueue.add(7);
+        State.sectionColumnQueue.add(7);
         State.rebuildQueue.add(9);
         State.normalBuildsInFlight.set(3);
         Properties before = new Properties();
@@ -31,9 +31,9 @@ class BenchmarkChunkStateTest {
         assertEquals("1", before.getProperty("chunk.java.rebuildQueue"));
         assertEquals("3", before.getProperty("chunk.java.normalBuildsInFlight"));
         assertEquals("101400", before.getProperty("chunk.java.slots"));
-        assertEquals(7, State.columnQueue.peek());
+        assertEquals(7, State.sectionColumnQueue.peek());
         assertEquals(9, State.rebuildQueue.peek());
-        State.columnQueue.clear();
+        State.sectionColumnQueue.clear();
         State.rebuildQueue.clear();
         State.normalBuildsInFlight.set(0);
         Properties after = new Properties();

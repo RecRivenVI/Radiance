@@ -1,3 +1,4 @@
+#include "core/vulkan/image_sync.hpp"
 #include <glm/gtc/packing.hpp>
 #include "core/render/display_output.hpp"
 #include "core/diagnostics/frame_profile.hpp"
@@ -84,7 +85,6 @@ FrameworkContext::FrameworkContext(std::shared_ptr<Framework> framework, uint32_
       vma(framework->vma_),
       swapchain(framework->swapchain_),
       commandPool(framework->slotCommandPools_[frameIndex]),
-      commandFinishedFence(framework->commandFinishedFences_[frameIndex]),
       uploadCommandBuffer(framework->uploadCommandBuffers_[frameIndex]),
       overlayCommandBuffer(framework->overlayCommandBuffers_[frameIndex]),
       worldCommandBuffer(framework->worldCommandBuffers_[frameIndex]),
@@ -108,16 +108,6 @@ const std::shared_ptr<vk::CommandBuffer> &FrameworkContext::recordingOverlayComm
     if (!overlayCommandBuffer || !overlayCommandBuffer->isRecording())
         mcvr::failure::invariant("Record overlay commands", "Overlay command buffer is not recording");
     return overlayCommandBuffer;
-}
-
-std::shared_ptr<vk::CommandBuffer> FrameworkContext::uiPtCommandStorage() {
-    mcvr::FrameExecution::checkAccess("auxiliary view commands", this);
-    return uiPtCommands.storage([&] { return vk::CommandBuffer::create(device, commandPool); });
-}
-
-std::shared_ptr<vk::CommandBuffer> FrameworkContext::beginUiPtCommands() {
-    mcvr::FrameExecution::checkAccess("auxiliary view commands", this);
-    return uiPtCommands.begin([&] { return vk::CommandBuffer::create(device, commandPool); });
 }
 
 void FrameworkContext::finishWorldInputs() {
@@ -165,33 +155,16 @@ void FrameworkContext::recordPresentCopy(const std::shared_ptr<vk::DeviceLocalIm
     auto &present = presentCommandBuffer;
     const auto &swapchainImage = f->swapchain_->swapchainImages()[presentImageIndex];
     const auto copyTiming = auditGpu.begin(present->vkCommandBuffer(), "swapchain-copy");
-    present->barriersBufferImage({},
-                                 {
-                                     {
-                                         .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                                         .srcAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-                                         .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-                                         .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT,
-                                         .oldLayout = finalColor->imageLayout(),
-                                         .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                         .srcQueueFamilyIndex = mainQueueIndex,
-                                         .dstQueueFamilyIndex = mainQueueIndex,
-                                         .image = finalColor,
-                                         .subresourceRange = vk::wholeColorSubresourceRange,
-                                     },
-                                     {
-                                         .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                                         .srcAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-                                         .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                                         .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-                                         .oldLayout = swapchainImage->imageLayout(),
-                                         .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                         .srcQueueFamilyIndex = mainQueueIndex,
-                                         .dstQueueFamilyIndex = mainQueueIndex,
-                                         .image = swapchainImage,
-                                         .subresourceRange = vk::wholeColorSubresourceRange,
-                                     },
-                                 });
+    swapchainImage->noteAccess(vk::acquiredSwapchainAccess(swapchainImage->imageLayout()));
+    present->barriersBufferImage(
+        {},
+        {
+            vk::imageBarrierFrom(finalColor, finalColor->imageLayout(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                 VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
+                                 vk::wholeColorSubresourceRange),
+            vk::imageBarrierFrom(swapchainImage, swapchainImage->imageLayout(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                 VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE, vk::wholeColorSubresourceRange),
+        });
 
     finalColor->imageLayout() = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     swapchainImage->imageLayout() = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
@@ -214,30 +187,21 @@ void FrameworkContext::recordPresentCopy(const std::shared_ptr<vk::DeviceLocalIm
     vkCmdBlitImage(present->vkCommandBuffer(), finalColor->vkImage(), finalColor->imageLayout(),
                    swapchainImage->vkImage(), swapchainImage->imageLayout(), 1, &imageBlit, VK_FILTER_LINEAR);
 
-    present->barriersBufferImage({}, {{
-                                          .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                                          .srcAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-                                          .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                                          .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-                                          .oldLayout = finalColor->imageLayout(),
-                                          .newLayout = VK_IMAGE_LAYOUT_GENERAL,
-                                          .srcQueueFamilyIndex = mainQueueIndex,
-                                          .dstQueueFamilyIndex = mainQueueIndex,
-                                          .image = finalColor,
-                                          .subresourceRange = vk::wholeColorSubresourceRange,
-                                      },
-                                      {
-                                          .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                                          .srcAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-                                          .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                                          .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-                                          .oldLayout = swapchainImage->imageLayout(),
-                                          .newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-                                          .srcQueueFamilyIndex = mainQueueIndex,
-                                          .dstQueueFamilyIndex = mainQueueIndex,
-                                          .image = swapchainImage,
-                                          .subresourceRange = vk::wholeColorSubresourceRange,
-                                      }});
+    present->barriersBufferImage(
+        {}, {vk::imageBarrierFrom(finalColor, finalColor->imageLayout(), VK_IMAGE_LAYOUT_GENERAL,
+                                  VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE, vk::wholeColorSubresourceRange),
+             {
+                 .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                 .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                 .dstStageMask = VK_PIPELINE_STAGE_2_NONE,
+                 .dstAccessMask = VK_ACCESS_2_NONE,
+                 .oldLayout = swapchainImage->imageLayout(),
+                 .newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                 .srcQueueFamilyIndex = mainQueueIndex,
+                 .dstQueueFamilyIndex = mainQueueIndex,
+                 .image = swapchainImage,
+                 .subresourceRange = vk::wholeColorSubresourceRange,
+             }});
 
     finalColor->imageLayout() = VK_IMAGE_LAYOUT_GENERAL;
     swapchainImage->imageLayout() = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
@@ -251,7 +215,7 @@ void Framework::init(GLFWwindow *window) {
     window_ = vk::Window::create(instance_, window);
     physicalDevice_ = vk::PhysicalDevice::create(instance_, window_);
     device_ = vk::Device::create(instance_, window_, physicalDevice_);
-    if (device_->nativeLatencyEnabled()) frameTimeline_ = vk::Semaphore::create(device_, true);
+    frameTimeline_ = vk::Semaphore::create(device_, true);
     vma_ = vk::VMA::create(instance_, physicalDevice_, device_);
     swapchain_ = vk::Swapchain::create(physicalDevice_, device_, window_);
     mainCommandPool_ = vk::CommandPool::create(physicalDevice_, device_);
@@ -295,7 +259,6 @@ void Framework::init(GLFWwindow *window) {
         overlayCommandBuffers_.emplace_back(vk::CommandBuffer::create(device_, pool));
         worldCommandBuffers_.emplace_back(vk::CommandBuffer::create(device_, pool));
         fuseCommandBuffers_.emplace_back(vk::CommandBuffer::create(device_, pool));
-        commandFinishedFences_.push_back(vk::Fence::create(device_, true));
     }
     worldAsyncCommandBuffer_ = vk::CommandBuffer::create(device_, asyncCommandPool_);
 
@@ -353,8 +316,6 @@ VkResult Framework::waitForInputLatencyBudget() {
 }
 
 VkResult Framework::waitFrameCompletion(const FrameworkContext &slot) const {
-    if (!frameTimeline_)
-        return vkWaitForFences(device_->vkDevice(), 1, &slot.commandFinishedFence->vkFence(), VK_TRUE, UINT64_MAX);
     const VkSemaphoreWaitInfo wait{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
                                    .semaphoreCount = 1,
                                    .pSemaphores = &frameTimeline_->vkSemaphore(),
@@ -372,7 +333,7 @@ VkResult Framework::dispatchFrame(bool menuFrame) {
     }
     if (context->splitWorldInputs) prepareSharedProducerInputs();
     auto world = Renderer::instance().world(context.get());
-    context->sceneSpaces = std::make_unique<mcvr::scene::Spaces>(world->spaces());
+    context->sceneSpaces = world->spaces().snapshot();
     context->cameraPosition = world->getCameraPos();
     context->renderWorld = world->shouldRender();
     world->entities()->sealFrameInputs();
@@ -486,7 +447,7 @@ void Framework::releaseWorldInputs() {
         slot->worldUniform.reset();
         slot->skyUniform.reset();
         slot->pendingTextureMapping.clear();
-        slot->pendingChunkSemaphores.clear();
+        slot->pendingChunkWaits.clear();
         slot->cameraEffects.clear();
         slot->sceneSpaces.reset();
     }
@@ -540,23 +501,23 @@ VkResult Framework::acquireContext(bool lateImageAcquire, bool overlayOnly) {
 
     const uint32_t slot = nextContextIndex_;
     const auto &context = contexts_[slot];
-    const auto &fence = context->commandFinishedFence;
     if (overlayOnly && mcvr::profile::enabled()) {
         mcvr::profile::emit(mcvr::profile::frame, 5, "overlay-acquire.slot-owner", slot, context->timeline.owner);
         mcvr::profile::emit(mcvr::profile::frame, 5, "overlay-acquire.submitted-serial", context->submittedSerial, 0);
     }
     {
-        mcvr::profile::Scope auditWait(frameTimeline_ ? "frame-timeline-wait" : "frame-fence-wait");
+        mcvr::profile::Scope auditWait("frame-timeline-wait");
         const auto fenceStart = mcvr::fgdiag::start();
         result = waitFrameCompletion(*context);
-        mcvr::diagnostics::device_loss::note("frame-fence-wait", result, slot, imageIndex, (uint64_t)fence->vkFence());
+        mcvr::diagnostics::device_loss::note("frame-timeline-wait", result, slot, imageIndex,
+                                             (uint64_t)frameTimeline_->vkSemaphore());
         mcvr::fgdiag::elapsed(mcvr::fgdiag::MainFence, fenceStart);
     }
     if (result != VK_SUCCESS) {
         mcvr::log::info("RenderFramework")
             << "Frame completion wait failed with error: " << std::dec << result << std::endl;
         producerContext_ = nullptr;
-        return recordFailure(result, frameTimeline_ ? "vkWaitSemaphores(frame)" : "vkWaitForFences(frame)");
+        return recordFailure(result, "vkWaitSemaphores(frame)");
     }
     if (context->frameSubmitted) mcvr::chunkTrace::note("frame-complete", -1, -1, context->chunkTraceSerial);
     result = completeGpuProfile(context);
@@ -574,7 +535,7 @@ VkResult Framework::acquireContext(bool lateImageAcquire, bool overlayOnly) {
     producerContext_->worldUniform.reset();
     producerContext_->skyUniform.reset();
     producerContext_->pendingTextureMapping.clear();
-    producerContext_->pendingChunkSemaphores.clear();
+    producerContext_->pendingChunkWaits.clear();
     producerContext_->cameraEffects.clear();
     producerContext_->streamlineToken = nullptr;
     producerContext_->streamlinePacing = false;
@@ -584,36 +545,24 @@ VkResult Framework::acquireContext(bool lateImageAcquire, bool overlayOnly) {
     producerContext_->worldRendered = false;
     producerContext_->fgGameFrame = false;
     producerContext_->fgHudlessCaptured = false;
+    producerContext_->hasHudlessTarget = false;
     producerContext_->fgGuiRole = mcvr::ui::GuiRole::Foreground;
     producerContext_->fgGui = {};
     producerContext_->fgBackgroundDependentDraws = 0;
     producerContext_->fgAffineBackgroundDraws = 0;
     producerContext_->fgWeightedBlurPasses = 0;
     producerContext_->frameSubmitted = false;
-    producerContext_->uiPtCommands.newFrame();
     ++producerContext_->uiPtRecordingGeneration;
     if (mcvr::chunkTrace::enabled) producerContext_->chunkTraceSerial = ++mcvr::chunkTrace::serial;
-    // One queue signals fences in submission order, so any signaled context fence proves every frame
-    // submitted before it complete, whichever swapchain image those frames used. This context's fence
-    // was just waited; the others are only polled.
-    uint64_t completedSerial = producerContext_->submittedSerial;
-    if (frameTimeline_) {
-        const auto status =
-            vkGetSemaphoreCounterValue(device_->vkDevice(), frameTimeline_->vkSemaphore(), &completedSerial);
-        if (status != VK_SUCCESS) return recordFailure(status, "vkGetSemaphoreCounterValue(frame)");
-    } else {
-        for (const auto &context : contexts_) {
-            if (overlayOnly && context == submittedContext_) continue;
-            if (context->submittedSerial > completedSerial &&
-                vkGetFenceStatus(device_->vkDevice(), context->commandFinishedFence->vkFence()) == VK_SUCCESS)
-                completedSerial = context->submittedSerial;
-        }
-    }
+    uint64_t completedSerial = 0;
+    const auto completionStatus =
+        vkGetSemaphoreCounterValue(device_->vkDevice(), frameTimeline_->vkSemaphore(), &completedSerial);
+    if (completionStatus != VK_SUCCESS) return recordFailure(completionStatus, "vkGetSemaphoreCounterValue(frame)");
     producerContext_->frameSerial = ++frameSerial_;
     frameResourceRetainer_->beginFrame(frameSerial_, completedSerial);
     mcvr::diagnostics::recordFrame(
         "acquire", slot, producerContext_->frameSubmitted,
-        mcvr::diagnostics::handleValue(producerContext_->commandFinishedFence->vkFence()),
+        mcvr::diagnostics::handleValue(frameTimeline_->vkSemaphore()),
         mcvr::diagnostics::handleValue(producerContext_->overlayCommandBuffer->vkCommandBuffer()));
 
     if (producerContext_->imageAcquiredSemaphore != VK_NULL_HANDLE) {
@@ -742,27 +691,32 @@ void Framework::applyWorldUniforms(FrameworkContext &context) {
 }
 
 namespace {
-void collectChunkWaitSemaphores(const std::vector<std::shared_ptr<vk::Semaphore>> &pending,
+void collectChunkWaitSemaphores(const std::vector<vk::TimelineWait> &pending,
                                 std::vector<VkSemaphore> &semaphores,
-                                std::vector<VkPipelineStageFlags> &stages) {
-    if (pending.empty()) return;
-    semaphores.reserve(pending.size());
-    stages.reserve(pending.size());
+                                std::vector<VkPipelineStageFlags> &stages,
+                                std::vector<uint64_t> &values) {
     constexpr VkPipelineStageFlags chunkReadyStage = VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
                                                      VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
                                                      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-    for (const auto &semaphore : pending) {
-        if (!semaphore) continue;
-        semaphores.push_back(semaphore->vkSemaphore());
-        stages.push_back(chunkReadyStage);
+    for (const auto &wait : pending) {
+        if (!wait.semaphore || !wait.value) continue;
+        const auto found = std::find(semaphores.begin(), semaphores.end(), wait.semaphore);
+        if (found != semaphores.end()) {
+            const auto index = size_t(found - semaphores.begin());
+            values[index] = std::max(values[index], wait.value);
+        } else {
+            semaphores.push_back(wait.semaphore);
+            stages.push_back(chunkReadyStage);
+            values.push_back(wait.value);
+        }
         if (mcvr::profile::enabled()) {
-            mcvr::profile::emit(mcvr::profile::frame, 5, "chunk.wait.binary-value", (uint64_t)semaphore->vkSemaphore(),
-                                0);
-            mcvr::profile::emit(mcvr::profile::frame, 5, "chunk.wait.stage", (uint64_t)semaphore->vkSemaphore(),
-                                chunkReadyStage);
+            mcvr::profile::emit(mcvr::profile::frame, 5, "chunk.wait.timeline-value", (uint64_t)wait.semaphore,
+                                wait.value);
+            mcvr::profile::emit(mcvr::profile::frame, 5, "chunk.wait.stage", (uint64_t)wait.semaphore, chunkReadyStage);
         }
     }
 }
+
 } // namespace
 
 VkResult Framework::submitCommand() {
@@ -831,7 +785,6 @@ VkResult Framework::submitCommand() {
     context->auditGpu.end(context->fuseCommandBuffer->vkCommandBuffer(), context->auditFuse);
     context->uploadCommandBuffer->end();
     context->worldCommandBuffer->end();
-    context->uiPtCommands.end();
     context->overlayCommandBuffer->end();
     context->fuseCommandBuffer->end();
     if (!earlyWorld) context->presentCommandBuffer->end();
@@ -843,11 +796,10 @@ VkResult Framework::submitCommand() {
     offscreen[count++] = frame.uploadCommandBuffer->vkCommandBuffer();
     if (frame.preWorldCommandBuffer) offscreen[count++] = frame.preWorldCommandBuffer->vkCommandBuffer();
     offscreen[count++] = frame.worldCommandBuffer->vkCommandBuffer();
-    if (frame.uiPtCommands.active()) offscreen[count++] = frame.uiPtCommands.buffer()->vkCommandBuffer();
     offscreen[count++] = frame.overlayCommandBuffer->vkCommandBuffer();
     offscreen[count++] = frame.fuseCommandBuffer->vkCommandBuffer();
     const VkCommandBuffer presentCopy = frame.presentCommandBuffer->vkCommandBuffer();
-    const VkPipelineStageFlags acquireStage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    const VkPipelineStageFlags acquireStage = vk::swapchainTransferWaitStage;
     VkLatencySubmissionPresentIdNV latencyFrame{VK_STRUCTURE_TYPE_LATENCY_SUBMISSION_PRESENT_ID_NV};
     if (swapchain_->hasNativeLatency()) {
         auto *token = frame.streamlineToken ? frame.streamlineToken : mcvr::StreamlineRuntime::get().frame();
@@ -856,10 +808,15 @@ VkResult Framework::submitCommand() {
     const auto *latency = device_->nativeLatencyEnabled() ? &latencyFrame : nullptr;
     std::vector<VkSemaphore> chunkWaitSemaphores;
     std::vector<VkPipelineStageFlags> chunkWaitStages;
-    collectChunkWaitSemaphores(frame.pendingChunkSemaphores, chunkWaitSemaphores, chunkWaitStages);
+    std::vector<uint64_t> chunkWaitValues;
+    collectChunkWaitSemaphores(frame.pendingChunkWaits, chunkWaitSemaphores, chunkWaitStages, chunkWaitValues);
+    const VkTimelineSemaphoreSubmitInfo chunkCompletion{.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+                                                        .pNext = latency,
+                                                        .waitSemaphoreValueCount = uint32_t(chunkWaitValues.size()),
+                                                        .pWaitSemaphoreValues = chunkWaitValues.data()};
     VkSubmitInfo batches[] = {
         {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-         .pNext = latency,
+         .pNext = &chunkCompletion,
          .waitSemaphoreCount = static_cast<uint32_t>(chunkWaitSemaphores.size()),
          .pWaitSemaphores = chunkWaitSemaphores.empty() ? nullptr : chunkWaitSemaphores.data(),
          .pWaitDstStageMask = chunkWaitStages.empty() ? nullptr : chunkWaitStages.data(),
@@ -878,9 +835,9 @@ VkResult Framework::submitCommand() {
         context->noteTimeline(FrameworkContext::Timeline::Submit);
         {
             mcvr::profile::Scope submit("submit.offscreen-before-acquire");
-            const auto sent = vkQueueSubmit(device_->mainVkQueue(), 1, batches, VK_NULL_HANDLE);
+            const auto sent = device_->submit(device_->mainVkQueue(), 1, batches, VK_NULL_HANDLE);
             if (sent != VK_SUCCESS) return recordFailure(sent, "vkQueueSubmit(offscreen before acquire)");
-            frame.pendingChunkSemaphores.clear();
+            frame.pendingChunkWaits.clear();
         }
         const auto recorded = recordPresent();
         if (recorded != VK_SUCCESS) return recorded;
@@ -898,14 +855,14 @@ VkResult Framework::submitCommand() {
     VkSemaphore signals[2]{};
     uint64_t signalValues[2]{};
     std::vector<uint64_t> timelineWaitValues;
-    if (frameTimeline_) {
+    {
         auto &last = submitBatches[submitBatchCount - 1];
         const uint32_t count = last.signalSemaphoreCount;
         if (count) signals[0] = last.pSignalSemaphores[0];
         signals[count] = frameTimeline_->vkSemaphore();
         signalValues[count] = context->frameSerial;
-        timelineWaitValues.assign(last.waitSemaphoreCount, 0);
-        completion.pNext = last.pNext;
+        timelineWaitValues = &last == &batches[0] ? chunkWaitValues : std::vector<uint64_t>(last.waitSemaphoreCount, 0);
+        completion.pNext = latency;
         completion.waitSemaphoreValueCount = last.waitSemaphoreCount;
         completion.pWaitSemaphoreValues = timelineWaitValues.empty() ? nullptr : timelineWaitValues.data();
         completion.signalSemaphoreValueCount = count + 1;
@@ -915,20 +872,17 @@ VkResult Framework::submitCommand() {
         last.pSignalSemaphores = signals;
     }
 
-    const VkFence completionFence = frameTimeline_ ? VK_NULL_HANDLE : context->commandFinishedFence->vkFence();
+    constexpr VkFence completionFence = VK_NULL_HANDLE;
     mcvr::failure::throwIfFatal();
     VkResult result = VK_SUCCESS;
-    if (completionFence != VK_NULL_HANDLE) {
-        result = vkResetFences(device_->vkDevice(), 1, &completionFence);
-        if (result != VK_SUCCESS) return recordFailure(result, "vkResetFences(frame)");
-    }
+
     {
         mcvr::profile::Scope auditWait("queue-submit");
         const auto submitStart = mcvr::fgdiag::start();
         // An out-of-date surface still submits uploads and the offscreen frame. Presentation
         // rebuilds the swapchain on the producer before the next frame can reference it.
         if (!earlyWorld) context->noteTimeline(FrameworkContext::Timeline::Submit);
-        result = vkQueueSubmit(device_->mainVkQueue(), submitBatchCount, submitBatches, completionFence);
+        result = device_->submit(device_->mainVkQueue(), submitBatchCount, submitBatches, completionFence);
         context->noteTimeline(FrameworkContext::Timeline::Submitted);
         if (mcvr::diagnostics::device_loss::enabled()) {
             for (uint32_t i = 0; i < count; ++i)
@@ -943,7 +897,7 @@ VkResult Framework::submitCommand() {
         mcvr::fgdiag::elapsed(mcvr::fgdiag::MainSubmit, submitStart);
     }
     if (result != VK_SUCCESS) { return recordFailure(result, "vkQueueSubmit(frame)"); }
-    frame.pendingChunkSemaphores.clear();
+    frame.pendingChunkWaits.clear();
     submitStages.next("submit.commit");
     context->frameSubmitted = true;
     context->submittedSerial = context->frameSerial;
@@ -956,6 +910,9 @@ VkResult Framework::submitCommand() {
     }
     mcvr::chunkTrace::note("frame-submit", -1, -1, context->chunkTraceSerial);
     context->timestampQuerySubmitted = context->frameTimestampQueryPool != VK_NULL_HANDLE;
+    // A single-queue device records bounded builds/compaction after the frame, not ahead of its world work.
+    if (auto world = Renderer::instance().world(context.get()))
+        if (const auto scheduler = world->chunks()->chunkBuildScheduler()) scheduler->finishFrame(context->frameSerial);
     mcvr::diagnostics::recordFrame("submit", context->frameIndex, context->frameSubmitted,
                                    mcvr::diagnostics::handleValue(completionFence),
                                    mcvr::diagnostics::handleValue(context->overlayCommandBuffer->vkCommandBuffer()));
@@ -986,11 +943,8 @@ VkResult Framework::flushForReadback() {
         mcvr::failure::runCheckedStage([&] { pipelineContext->worldPipelineContext->render(); });
         context->worldRendered = true;
     }
-    if (pipeline_->uiModule()->uiPtCollecting)
-        throw std::runtime_error("Readback during incomplete UI PT scene collection is not supported");
     std::vector recordings{context->uploadCommandBuffer, context->worldCommandBuffer,
                            context->recordingOverlayCommands()};
-    if (context->uiPtCommands.active()) recordings.insert(recordings.begin() + 2, context->uiPtCommands.buffer());
     // The prefix was already ended at the world boundary. A readback may submit it
     // once, then subsequent work continues in the suffix buffer.
     const auto prefix = context->preWorldCommandBuffer;
@@ -1003,9 +957,14 @@ VkResult Framework::flushForReadback() {
     if (prefix) commands.insert(commands.begin() + 1, prefix->vkCommandBuffer());
     std::vector<VkSemaphore> chunkWaitSemaphores;
     std::vector<VkPipelineStageFlags> chunkWaitStages;
-    collectChunkWaitSemaphores(context->pendingChunkSemaphores, chunkWaitSemaphores, chunkWaitStages);
+    std::vector<uint64_t> chunkWaitValues;
+    collectChunkWaitSemaphores(context->pendingChunkWaits, chunkWaitSemaphores, chunkWaitStages, chunkWaitValues);
     auto fence = vk::Fence::create(device_);
+    const VkTimelineSemaphoreSubmitInfo chunkCompletion{.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+                                                        .waitSemaphoreValueCount = uint32_t(chunkWaitValues.size()),
+                                                        .pWaitSemaphoreValues = chunkWaitValues.data()};
     VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    submit.pNext = &chunkCompletion;
     submit.waitSemaphoreCount = static_cast<uint32_t>(chunkWaitSemaphores.size());
     submit.pWaitSemaphores = chunkWaitSemaphores.empty() ? nullptr : chunkWaitSemaphores.data();
     submit.pWaitDstStageMask = chunkWaitStages.empty() ? nullptr : chunkWaitStages.data();
@@ -1014,14 +973,14 @@ VkResult Framework::flushForReadback() {
     // These commands touch compositor/FBO images, not the acquired swapchain image.
     // Leave the acquire and present semaphores for the final frame submission.
     mcvr::failure::throwIfFatal();
-    auto result = vkQueueSubmit(device_->mainVkQueue(), 1, &submit, fence->vkFence());
+    auto result = device_->submit(device_->mainVkQueue(), 1, &submit, fence->vkFence());
     if (mcvr::diagnostics::device_loss::enabled())
         for (uint32_t i = 0; i < commands.size(); ++i)
             mcvr::diagnostics::device_loss::note("readback-queue-submit", result, context->frameIndex, i,
                                                  (uint64_t)commands[i], (uint64_t)fence->vkFence(), 0,
                                                  (uint64_t)device_->mainVkQueue());
     if (result != VK_SUCCESS) return recordFailure(result, "vkQueueSubmit(readback flush)");
-    context->pendingChunkSemaphores.clear();
+    context->pendingChunkWaits.clear();
     if (auto world = Renderer::instance().world(); world && context->worldRendered) {
         world->entities()->commitCachedCloudBuild();
         world->entities()->commitRigidModels();
@@ -1082,21 +1041,18 @@ static uint64_t vmaAllocationCount(const std::shared_ptr<vk::VMA> &vma) {
     return total;
 }
 
-void Framework::blurFrameGenerationHudless(FrameworkContext &frame,
-                                           const vk::Data::OverlayPostUBO &parameters,
-                                           const std::shared_ptr<vk::DeviceLocalImage> &color) {
-    if (frameGeneration_ && frame.fgHudlessCaptured) frameGeneration_->blurHudless(*this, frame, parameters, color);
-}
-
-std::shared_ptr<vk::DeviceLocalImage> Framework::frameGenerationHudless(FrameworkContext &frame) const {
-    return frameGeneration_ && frame.fgHudlessCaptured ? frameGeneration_->hudless(frame.frameIndex) : nullptr;
+bool Framework::needsHudlessTarget() const {
+    return Renderer::options.dlssFrameGeneration &&
+           physicalDevice_->capabilities().supportedFeatures2.features.independentBlend;
 }
 
 void Framework::captureFrameGenerationHudless(FrameworkContext &frame,
-                                              const std::shared_ptr<vk::DeviceLocalImage> &color) {
-    if (!Renderer::options.dlssFrameGeneration) return;
+                                              const std::shared_ptr<vk::DeviceLocalImage> &color,
+                                              const std::shared_ptr<vk::DeviceLocalImage> &target) {
+    if (!Renderer::options.dlssFrameGeneration || !target) return;
     if (!frameGeneration_) frameGeneration_ = std::make_unique<DlssFrameGeneration>();
-    frameGeneration_->captureHudless(*this, frame, color);
+    frameGeneration_->captureHudless(*this, frame, color, target);
+    frame.hasHudlessTarget = frame.fgHudlessCaptured;
 }
 
 VkResult Framework::present(bool trackPcl) {
@@ -1130,7 +1086,10 @@ VkResult Framework::presentToQueue(bool trackPcl) {
         mcvr::profile::Scope auditWait("queue-present");
         const auto presentStart = mcvr::fgdiag::start();
         if (trackPcl) mcvr::StreamlineRuntime::get().marker(sl::PCLMarker::ePresentStart);
-        result = vkQueuePresentKHR(device_->mainVkQueue(), &presentInfo);
+        {
+            std::lock_guard queue(device_->mainQueueMutex());
+            result = vkQueuePresentKHR(device_->mainVkQueue(), &presentInfo);
+        }
         mcvr::diagnostics::device_loss::note("frame-queue-present", result, context->frameIndex,
                                              context->presentImageIndex, (uint64_t)swapchain_->vkSwapchain(),
                                              (uint64_t)ready->vkSemaphore(), 0, (uint64_t)device_->mainVkQueue());
@@ -1321,6 +1280,11 @@ VkResult Framework::recreate(bool forcePresentation, bool checkSurface) {
             return VK_SUCCESS;
         }
 
+        // No publication/pipeline/queue lock is held while the worker finishes its active step.
+        // Keep it paused through SDK destruction and all presentation/world reconstruction.
+        const auto sections = Renderer::instance().sectionInput();
+        const auto scheduler = sections ? sections->chunkBuildScheduler() : nullptr;
+        auto chunkPause = scheduler ? scheduler->pauseWorker() : mcvr::ChunkBuildWorker::Pause{};
         // Flush SL's asynchronous present worker before destroying tagged inputs.
         const VkResult idleResult = mcvr::StreamlineRuntime::get().ready() ? waitDeviceIdle() : waitRenderQueueIdle();
         if (idleResult != VK_SUCCESS) {
@@ -1425,6 +1389,8 @@ VkResult Framework::warmupCurrentPipeline(const std::function<void(const char *,
 
     if (pipeline_->worldPipeline()) return recreate(false, false);
 
+    const auto scheduler = world->chunks()->chunkBuildScheduler();
+    auto chunkPause = scheduler ? scheduler->pauseWorker() : mcvr::ChunkBuildWorker::Pause{};
     std::lock_guard lock(recreateMtx_);
     preparingInitialWorld_ = true;
     struct PreparationEnd {
@@ -1473,7 +1439,7 @@ VkResult Framework::warmupCurrentPipeline(const std::function<void(const char *,
 VkResult Framework::waitDeviceIdle() {
     if (device_ == nullptr) { return VK_SUCCESS; }
     if (device_->isDeviceLost()) { return VK_ERROR_DEVICE_LOST; }
-    std::lock_guard backend(device_->secondaryQueueMutex());
+    std::scoped_lock backend(device_->mainQueueMutex(), device_->secondaryQueueMutex());
     const VkResult result = vkDeviceWaitIdle(device_->vkDevice());
     if (result != VK_SUCCESS) { return recordFailure(result, "vkDeviceWaitIdle"); }
     return VK_SUCCESS;
@@ -1482,6 +1448,7 @@ VkResult Framework::waitDeviceIdle() {
 VkResult Framework::waitRenderQueueIdle() {
     if (device_ == nullptr) { return VK_SUCCESS; }
     if (device_->isDeviceLost()) { return VK_ERROR_DEVICE_LOST; }
+    std::lock_guard queue(device_->mainQueueMutex());
     const VkResult result = vkQueueWaitIdle(device_->mainVkQueue());
     if (result != VK_SUCCESS) { return recordFailure(result, "vkQueueWaitIdle(main)"); }
     return VK_SUCCESS;
@@ -1490,6 +1457,7 @@ VkResult Framework::waitRenderQueueIdle() {
 VkResult Framework::waitBackendQueueIdle() {
     if (device_ == nullptr) { return VK_SUCCESS; }
     if (device_->isDeviceLost()) { return VK_ERROR_DEVICE_LOST; }
+    if (device_->secondaryQueue() == device_->mainVkQueue()) return waitRenderQueueIdle();
     std::lock_guard backend(device_->secondaryQueueMutex());
     const VkResult result = vkQueueWaitIdle(device_->secondaryQueue());
     if (result != VK_SUCCESS) { return recordFailure(result, "vkQueueWaitIdle(secondary)"); }
@@ -1508,7 +1476,7 @@ void Framework::close() {
         if (frameResourceRetainer_) frameResourceRetainer_->clearAfterGpuIdle(frameSerial_);
     }
     for (const auto &slot : contexts_) {
-        if (slot) slot->pendingChunkSemaphores.clear();
+        if (slot) slot->pendingChunkWaits.clear();
     }
     frameGeneration_.reset();
     displayOutput_.reset();
@@ -1783,7 +1751,7 @@ VkResult Framework::takeScreenshot(bool withUI, int width, int height, int chann
     vkSubmitInfo.signalSemaphoreCount = 0;
     std::shared_ptr<vk::Fence> oneTimeFence = vk::Fence::create(device_);
 
-    result = vkQueueSubmit(device_->mainVkQueue(), 1, &vkSubmitInfo, oneTimeFence->vkFence());
+    result = device_->submit(device_->mainVkQueue(), 1, &vkSubmitInfo, oneTimeFence->vkFence());
     mcvr::diagnostics::device_loss::note("screenshot-queue-submit", result, 1, 0,
                                          (uint64_t)oneTimeBuffer->vkCommandBuffer(), (uint64_t)oneTimeFence->vkFence(),
                                          0, (uint64_t)device_->mainVkQueue());
@@ -1856,9 +1824,6 @@ std::shared_ptr<vk::CommandBuffer> Framework::worldAsyncCommandBuffer() {
     return worldAsyncCommandBuffer_;
 }
 
-std::vector<std::shared_ptr<vk::Fence>> &Framework::commandFinishedFences() {
-    return commandFinishedFences_;
-}
 
 uint32_t Framework::recordingContextCount() {
     if (auto scope = SceneRecordingScope::active()) return static_cast<uint32_t>(scope->contexts.size());

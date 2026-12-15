@@ -1,7 +1,5 @@
 #pragma once
 
-#include "pose_interpolation.hpp"
-
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
 #include <cmath>
@@ -16,13 +14,6 @@ namespace mcvr::scene {
 struct SpacePose {
     glm::dmat4 matrix{1.0};
     glm::mat3 normal{1.0f};
-    struct Lighting {
-        bool configured = false;
-        int scene = 0;
-        float sky = 1;
-        glm::dmat4 matrix{1};
-        bool operator==(const Lighting &) const = default;
-    } lighting;
     struct SectionColour {
         glm::vec4 plane{0}, target{0};
         bool operator==(const SectionColour &) const = default;
@@ -31,7 +22,7 @@ struct SpacePose {
 
 // Render-thread-owned spatial identities. Geometry and appearance do not live in this table.
 // Composition is cached once per mutation, rather than separately for every member.
-class Spaces {
+class SpacesState {
   public:
     struct WaterVolume {
         uint64_t space;
@@ -41,16 +32,15 @@ class Spaces {
     };
 
   private:
+    friend class Spaces;
+    bool frozen_ = false;
     struct Node {
         uint64_t parent;
         SpacePose local;
-        SpacePose::Lighting lighting;
         SpacePose::SectionColour sectionColour;
         mutable SpacePose composed;
         uint64_t localRevision = 0;
         mutable uint64_t composedAt = 0, parentAt = 0, composedRevision = 0;
-        std::optional<PoseMotion> motion;
-        double sampleTime = 0;
     };
     std::unordered_map<uint64_t, Node> nodes_;
     std::unordered_map<uint64_t, SpacePose> retired_;
@@ -61,19 +51,13 @@ class Spaces {
 
     const SpacePose &resolve(uint64_t id, size_t depth) const {
         if (!id) return root_;
+        if (frozen_) return nodes_.at(id).composed;
         if (depth > nodes_.size()) throw std::logic_error("Cyclic scene space hierarchy");
         auto &node = nodes_.at(id);
         const auto &parent = resolve(node.parent, depth + 1);
         const auto parentVersion = node.parent ? nodes_.at(node.parent).composedRevision : 0;
         if (node.composedAt != node.localRevision || node.parentAt != parentVersion) {
             node.composed = {parent.matrix * node.local.matrix, parent.normal * node.local.normal};
-            if (node.lighting.configured) {
-                node.composed.lighting = node.lighting;
-                if (node.lighting.scene == 0) node.composed.lighting.matrix = node.composed.matrix;
-            } else if (parent.lighting.configured) {
-                node.composed.lighting = parent.lighting;
-                node.composed.lighting.matrix *= node.local.matrix;
-            }
             node.composed.sectionColour = node.sectionColour.target.w != 0 ? node.sectionColour : parent.sectionColour;
             node.composedAt = node.localRevision;
             node.parentAt = parentVersion;
@@ -100,55 +84,16 @@ class Spaces {
         if (pose.matrix[0][3] != 0 || pose.matrix[1][3] != 0 || pose.matrix[2][3] != 0 || pose.matrix[3][3] != 1)
             throw std::invalid_argument("Scene space must be affine");
         auto found = nodes_.find(id);
-        if (found != nodes_.end() && !found->second.motion && found->second.parent == parent &&
-            found->second.local.matrix == pose.matrix && found->second.local.normal == pose.normal)
+        if (found != nodes_.end() && found->second.parent == parent && found->second.local.matrix == pose.matrix &&
+            found->second.local.normal == pose.normal)
             return;
         if (found == nodes_.end())
             nodes_.emplace(id, Node{parent, pose, {}});
         else {
             found->second.parent = parent;
             found->second.local = pose;
-            found->second.motion.reset();
         }
         nodes_.at(id).localRevision = ++revision_;
-    }
-
-    void motion(uint64_t id, uint64_t parent, const PoseMotion &motion, double time) {
-        motion.validate();
-        const auto matrix = motion.at(time);
-        put(id, parent, {matrix, glm::mat3(glm::transpose(glm::inverse(glm::dmat3(matrix))))});
-        auto &node = nodes_.at(id);
-        node.motion = motion;
-        node.sampleTime = time;
-    }
-
-    void sample(uint64_t id, double time) {
-        auto &node = nodes_.at(id);
-        if (!node.motion) throw std::invalid_argument("Scene space has no source motion");
-        if (time == node.sampleTime) return;
-        const auto matrix = node.motion->at(time);
-        const auto normal = glm::mat3(glm::transpose(glm::inverse(glm::dmat3(matrix))));
-        for (int c = 0; c < 3; ++c)
-            for (int r = 0; r < 3; ++r)
-                if (!std::isfinite(normal[c][r])) throw std::invalid_argument("Invalid sampled source normal");
-        node.sampleTime = time;
-        if (matrix == node.local.matrix) return;
-        node.local.matrix = matrix;
-        node.local.normal = normal;
-        node.localRevision = ++revision_;
-    }
-
-    void lighting(uint64_t id, const SpacePose::Lighting &lighting) {
-        if (!id || !contains(id) || lighting.scene < -1 || !std::isfinite(lighting.sky) || lighting.sky < 0 ||
-            lighting.sky > 1)
-            throw std::invalid_argument("Invalid scene space lighting");
-        for (int c = 0; c < 4; ++c)
-            for (int r = 0; r < 4; ++r)
-                if (!std::isfinite(lighting.matrix[c][r])) throw std::invalid_argument("Non-finite lighting space");
-        auto &node = nodes_.at(id);
-        if (node.lighting == lighting) return;
-        node.lighting = lighting;
-        node.localRevision = ++revision_;
     }
 
     const SpacePose &at(uint64_t id) const {
@@ -221,6 +166,88 @@ class Spaces {
     }
     uint64_t revision() const {
         return revision_;
+    }
+};
+
+// Only the render-thread facade mutates. Published states have fully resolved caches
+// and are shared read-only; the next actual mutation detaches once for the whole batch.
+class Spaces {
+    std::shared_ptr<SpacesState> state_ = std::make_shared<SpacesState>();
+    SpacesState &write() {
+        if (state_.use_count() != 1) state_ = std::make_shared<SpacesState>(*state_);
+        state_->frozen_ = false;
+        return *state_;
+    }
+
+  public:
+    using WaterVolume = SpacesState::WaterVolume;
+    std::shared_ptr<const SpacesState> snapshot() {
+        if (!state_->frozen_) {
+            for (const auto &[id, node] : state_->nodes_) state_->resolve(id, 0);
+            state_->frozen_ = true;
+        }
+        return state_;
+    }
+    const SpacesState &state() const {
+        return *state_;
+    }
+    bool contains(uint64_t id) const {
+        return state_->contains(id);
+    }
+    const SpacePose &at(uint64_t id) const {
+        return state_->at(id);
+    }
+    uint64_t version(uint64_t id) const {
+        return state_->version(id);
+    }
+    uint64_t revision() const {
+        return state_->revision();
+    }
+    size_t size() const {
+        return state_->size();
+    }
+    void forEachWaterVolume(const auto &submit) const {
+        state_->forEachWaterVolume(submit);
+    }
+    void put(uint64_t id, uint64_t parent, const SpacePose &pose) {
+        const auto found = state_->nodes_.find(id);
+        if (found != state_->nodes_.end() && found->second.parent == parent &&
+            found->second.local.matrix == pose.matrix && found->second.local.normal == pose.normal)
+            return;
+        write().put(id, parent, pose);
+    }
+    void sectionColour(uint64_t id, const SpacePose::SectionColour &colour) {
+        const auto found = state_->nodes_.find(id);
+        if (found != state_->nodes_.end() && found->second.sectionColour == colour) return;
+        write().sectionColour(id, colour);
+    }
+    void putWaterVolume(uint64_t id, WaterVolume volume) {
+        const auto found = state_->waterVolumes_.find(id);
+        if (found != state_->waterVolumes_.end()) {
+            const auto &old = *found->second;
+            if (old.space == volume.space && old.origin == volume.origin && old.dimensions == volume.dimensions &&
+                old.occupancy == volume.occupancy)
+                return;
+        }
+        write().putWaterVolume(id, std::move(volume));
+    }
+    void removeWaterVolume(uint64_t id) {
+        if (state_->waterVolumes_.contains(id)) write().removeWaterVolume(id);
+    }
+    void remove(uint64_t id) {
+        // Preserve invalid parent-removal checks even when the requested identity is absent.
+        if (!state_->nodes_.contains(id)) {
+            for (const auto &[child, node] : state_->nodes_)
+                if (node.parent == id) throw std::logic_error("Scene space still owns child spaces");
+            return;
+        }
+        write().remove(id);
+    }
+    void beginFrame() {
+        if (!state_->retired_.empty()) write().beginFrame();
+    }
+    void clear() {
+        write().clear();
     }
 };
 } // namespace mcvr::scene

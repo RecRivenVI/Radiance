@@ -16,10 +16,11 @@ StageIOContract PriorityStage::ioContract() {
     return {
         .name = "priority_stage",
         .reads = {"trans_lut", "sky_cube", "volumetric_cloud_*", "priority_geometry", "priority_background",
-                  "out:first_hit_clear", "out:fog_image"},
-        .writes = {"priority_background", "priority_geometry", "out:radiance", "out:first_hit_clear", "out:fog_image",
-                   "out:diffuse_albedo_metallic", "out:specular_albedo", "out:normal_roughness", "out:motion_vector",
-                   "out:linear_depth", "out:specular_hit_depth", "out:first_hit_depth", "material_state"},
+                  "out:first_hit_clear", "out:priority_composite"},
+        .writes = {"priority_background", "priority_geometry", "out:radiance", "out:first_hit_clear",
+                   "out:priority_composite", "out:diffuse_albedo_metallic", "out:specular_albedo",
+                   "out:normal_roughness", "out:motion_vector", "out:linear_depth", "out:specular_hit_depth",
+                   "out:first_hit_depth", "material_state"},
         .gpuSpanLabel = "pt-pass/priority_background, pt-pass/priority_geometry, pt-pass/priority_composite",
     };
 }
@@ -78,6 +79,7 @@ void PriorityStage::buildPipelines(const std::shared_ptr<Framework> &framework,
     const auto layoutTable = resources.descriptorTable(0);
     const auto missSpecs = PrimaryHitStage::defaultMissShaders(options.packRoot);
     const uint32_t frameCount = resources.frameCount();
+    compositionDirty_.assign(frameCount, false);
 
     {
         const auto bgHits =
@@ -114,18 +116,53 @@ void PriorityStage::record(const StageFrameContext &frame, const WorldResources 
         const auto *value = std::getenv("RADIANCE_RECORD_EMPTY_PRIORITY");
         return value && std::string_view(value) == "1";
     }();
+    const auto composition = resources.imageFor(WorldResourceId::OutPriorityComposite, frame.frameIndex);
+    const bool compositionActive =
+        composition && composition->width() == frame.renderWidth && composition->height() == frame.renderHeight;
     if (!scene->mayContainPriorityInstances && !recordEmpty) {
+        if (compositionActive &&
+            (compositionDirty_.at(frame.frameIndex) || composition->imageLayout() == VK_IMAGE_LAYOUT_UNDEFINED)) {
+            auto cmd = frame.commandBuffer;
+            resources.transition(frame, {}, {WorldResourceId::OutPriorityComposite}, std::nullopt,
+                                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+            cmd->barriersBufferImage({}, {{.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                                           .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+                                           .dstStageMask = VK_PIPELINE_STAGE_2_CLEAR_BIT,
+                                           .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                                           .oldLayout = composition->imageLayout(),
+                                           .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                                           .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                           .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                           .image = composition,
+                                           .subresourceRange = vk::wholeColorSubresourceRange}});
+            VkClearColorValue identity{{0, 0, 0, 1}};
+            vkCmdClearColorImage(cmd->vkCommandBuffer(), composition->vkImage(), VK_IMAGE_LAYOUT_GENERAL, &identity, 1,
+                                 &vk::wholeColorSubresourceRange);
+            composition->imageLayout() = VK_IMAGE_LAYOUT_GENERAL;
+            // The next consumer transition must include this actual transfer writer.
+            cmd->barriersBufferImage({}, {{.srcStageMask = VK_PIPELINE_STAGE_2_CLEAR_BIT,
+                                           .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                                           .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                                           .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+                                           .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+                                           .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                                           .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                           .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                           .image = composition,
+                                           .subresourceRange = vk::wholeColorSubresourceRange}});
+            compositionDirty_.at(frame.frameIndex) = false;
+        }
         if (frame.gpuProfiling) mcvr::profile::emit(mcvr::profile::frame, 5, "pt.priority.empty", 1, 0);
         return;
     }
+    compositionDirty_.at(frame.frameIndex) = compositionActive;
     const uint32_t f = frame.frameIndex;
     auto cmd = frame.commandBuffer;
 
     auto recordRtPass = [&](RtPassPipelineInstance &pass, const char *passName, WorldResourceId targetImage) {
         GpuStageScope gpuScope(frame, passName);
         mcvr::profile::Scope profile("pt.pass-raytrace");
-        scene->setupHitGroupSbt(pass.hitGroupNameToIndex, pass.fallbackHitGroupIndex, pass.shadowHitGroupIndex,
-                                pass.hitGroupLayouts.at(f), cmd, nullptr, pass.sbts.at(f), passName);
+        scene->observeStaticHitSbt();
         resources.transition(
             frame,
             {WorldResourceId::TransLut, WorldResourceId::SkyCube, WorldResourceId::CloudBasicNoise,
@@ -156,17 +193,15 @@ void PriorityStage::record(const StageFrameContext &frame, const WorldResources 
         mcvr::profile::Scope profile("pt.pass-compute");
         resources.transition(
             frame, {WorldResourceId::PriorityGeometry, WorldResourceId::PriorityBackground},
-            {WorldResourceId::OutRadiance, WorldResourceId::OutFirstHitClear, WorldResourceId::OutFogImage});
+            {WorldResourceId::OutRadiance, WorldResourceId::OutFirstHitClear, WorldResourceId::OutPriorityComposite},
+            std::nullopt, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
         cmd->bindDescriptorTable(frame.descriptorTable, VK_PIPELINE_BIND_POINT_COMPUTE)
             ->bindComputePipeline(compositePipeline_);
         vkCmdDispatch(cmd->vkCommandBuffer(), (frame.renderWidth + 7u) / 8u, (frame.renderHeight + 7u) / 8u, 1);
     }
 }
 
-void PriorityStage::releaseWorldScene() {
-    for (auto &layout : backgroundPass_.hitGroupLayouts) { layout.reset(); }
-    for (auto &layout : geometryPass_.hitGroupLayouts) { layout.reset(); }
-}
+void PriorityStage::releaseWorldScene() {}
 
 std::vector<std::shared_ptr<vk::SBT>> PriorityStage::allSbts() const {
     std::vector<std::shared_ptr<vk::SBT>> out;

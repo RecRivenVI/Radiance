@@ -15,6 +15,7 @@ public final class TranslucencySettingsScreen extends Screen {
     private static final String OPTICAL_GUIDES =
             "render_pipeline.module.ray_tracing.attribute.optical_guides";
     private final Screen parent;
+    private final Pipeline.Editor editor = Pipeline.edit();
     private final AttributeConfig attribute;
     private final String original;
     private String selected;
@@ -27,15 +28,16 @@ public final class TranslucencySettingsScreen extends Screen {
     public TranslucencySettingsScreen(Screen parent) {
         super(Component.translatable("options.video.translucency"));
         this.parent = parent;
+        var attributes = editor.packAttributes();
         attribute =
-                Pipeline.getRayTracingShaderPackAttributes().stream()
+                attributes.stream()
                         .filter(value -> ATTRIBUTE.equals(value.name))
                         .findFirst()
                         .orElse(null);
         original = attribute == null ? null : attribute.value;
         selected = original == null ? ATTRIBUTE + ".stochastic" : original;
         opticalAttribute =
-                Pipeline.getRayTracingShaderPackAttributes().stream()
+                attributes.stream()
                         .filter(value -> OPTICAL_GUIDES.equals(value.name))
                         .findFirst()
                         .orElse(null);
@@ -99,7 +101,7 @@ public final class TranslucencySettingsScreen extends Screen {
                                             if (opticalAttribute != null)
                                                 opticalAttribute.value = selectedGuides;
                                             failed = false;
-                                            rebuild = CompletableFuture.runAsync(Pipeline::build);
+                                            rebuild = CompletableFuture.runAsync(editor::apply);
                                             init();
                                         })
                                 .bounds(x, y + 55, 145, 20)
@@ -131,6 +133,7 @@ public final class TranslucencySettingsScreen extends Screen {
             rebuild.join();
             minecraft.setScreen(parent);
         } catch (RuntimeException failure) {
+            if (Pipeline.isDeviceLostFailure(failure)) throw failure;
             if (attribute != null) attribute.value = original;
             if (opticalAttribute != null) opticalAttribute.value = originalGuides;
             rebuild = null;

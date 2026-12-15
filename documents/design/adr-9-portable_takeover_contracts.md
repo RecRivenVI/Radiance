@@ -2,7 +2,7 @@
 
 ## 状态
 
-已接受
+已被 adr-16 取代
 
 使用者于 2026-10-19 批准更新后的阶段 3 执行书。本决定补充 [adr-8](adr-8-rendering_semantic_takeover.md)，不改变已接受的绘制和 PT 语义。
 

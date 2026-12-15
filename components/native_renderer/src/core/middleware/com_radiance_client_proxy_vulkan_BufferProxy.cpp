@@ -29,21 +29,23 @@ void withBufferInputs(uint32_t id, const char *name, Operation operation) {
 extern "C" JNIEXPORT jint JNICALL
 Java_com_radiance_client_proxy_vulkan_BufferProxy_allocatePersistentBuffer(JNIEnv *env, jclass) {
     jint id = -1;
-    jni::invokeVoid(env, "Allocate persistent raster buffer", [&] {
-        auto buffers = Renderer::instance().buffers();
-        if (!buffers) throw std::runtime_error("Vulkan buffer manager is not initialized");
-        id = static_cast<jint>(buffers->allocatePersistentBuffer());
-    });
+    jni::invokeVoid(
+        env, "Allocate persistent raster buffer",
+        [&] { id = static_cast<jint>(Renderer::instance().allocatePersistentBufferName()); },
+        jni::BoundaryPolicy::frameHandoff);
     return id;
 }
 
 extern "C" JNIEXPORT void JNICALL Java_com_radiance_client_proxy_vulkan_BufferProxy_releasePersistentBuffer(JNIEnv *env,
                                                                                                             jclass,
                                                                                                             jint id) {
-    jni::invokeVoid(env, "Release persistent raster buffer", [&] {
-        if (id < 0) return;
-        if (auto buffers = Renderer::instance().buffers()) buffers->releasePersistentBuffer(id);
-    });
+    jni::invokeVoid(
+        env, "Release persistent raster buffer",
+        [&] {
+            if (id < 0) return;
+            Renderer::instance().releasePersistentBufferName(static_cast<uint32_t>(id));
+        },
+        jni::BoundaryPolicy::frameHandoff);
 }
 
 JNIEXPORT jint JNICALL Java_com_radiance_client_proxy_vulkan_BufferProxy_allocateBuffer(JNIEnv *env, jclass) {
@@ -118,14 +120,6 @@ JNIEXPORT void JNICALL Java_com_radiance_client_proxy_vulkan_BufferProxy_queuePe
     });
 }
 
-JNIEXPORT void JNICALL Java_com_radiance_client_proxy_vulkan_BufferProxy_performQueuedUpload(JNIEnv *env, jclass) {
-    jni::invokeVoid(env, "Upload Vulkan buffers", [&] {
-        auto buffers = Renderer::instance().buffers();
-        if (buffers == nullptr) throw std::runtime_error("Vulkan buffer manager is not initialized");
-        buffers->performQueuedUpload();
-    });
-}
-
 JNIEXPORT void JNICALL Java_com_radiance_client_proxy_vulkan_BufferProxy_updateOverlayPostUniform(JNIEnv *env,
                                                                                                   jclass,
                                                                                                   jlong ptr) {
@@ -192,7 +186,8 @@ JNIEXPORT void JNICALL Java_com_radiance_client_proxy_vulkan_BufferProxy_updateW
         env, "BufferProxy.updateWorldUniform",
         [&] {
             auto &renderer = Renderer::instance();
-            auto &ubo = *reinterpret_cast<vk::Data::WorldUBO *>(ptr);
+            vk::Data::WorldUBO ubo{};
+            std::memcpy(&ubo, reinterpret_cast<const void *>(ptr), mcvr::abi::WORLD_UNIFORM_WIRE_BYTES);
             if (auto *slot = renderer.framework()->producerWorldInput()) {
                 slot->worldUniform = ubo;
                 Buffers::prepareWorldCoordinates(*slot->worldUniform, *renderer.inputWorld());

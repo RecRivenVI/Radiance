@@ -42,7 +42,7 @@ void tracePrimary(vec3 eyePos,
         observeSharc(2u);
         mainRay.stateBits = uiPrimaryTraceState(mainRay.stateBits, uint(step));
         mainRay.stateBits |= rayPrimaryEmissionCaptureBit;
-        traceImagingRay( queryTraversalFlags(rayQueryPurpose(mainRay), rayFlags), mask, 1, 1, missId, mainRay.origin, 0.0, mainRay.direction, (isHand != 0 && step == 0 ? len : imagingTraceLimit(mainRay, len)), 0);
+        traceImagingRay( queryTraversalFlags(rayQueryPurpose(mainRay), rayFlags), mask, 1, 0, missId, mainRay.origin, 0.0, mainRay.direction, (isHand != 0 && step == 0 ? len : imagingTraceLimit(mainRay, len)), 0);
         mainRay.stateBits &= ~(rayUiPrimaryBit | rayPrimaryEmissionCaptureBit);
         rayState = mainRay;
 
@@ -157,7 +157,7 @@ void traceSharcUpdate(
         for (int continuation = 0; ; ++continuation) {
             if (b == 0 && rayDirectImage(mainRay)) mainRay.pad0 = firstDielectricSample;
             tracedOrigin=mainRay.origin; tracedDirection=mainRay.direction;
-            traceImagingRay( queryTraversalFlags(rayQueryPurpose(mainRay), rayFlags), mask, 1, 1, VPT_WORLD_NO_VOLUMETRIC_MISS_INDEX,
+            traceImagingRay( queryTraversalFlags(rayQueryPurpose(mainRay), rayFlags), mask, 1, 0, VPT_WORLD_NO_VOLUMETRIC_MISS_INDEX,
                     mainRay.origin, 0.0, mainRay.direction, len, 0);
             observeUpdatePathSegment(b,max(mainRay.throughput.r,max(mainRay.throughput.g,mainRay.throughput.b)));
             if (!rayShouldContinue(mainRay)) break;
@@ -281,8 +281,6 @@ void main() {
     bool hasWork = false;
     SecondaryWorkEntry next;
 #endif
-    vec3 composeFogAdditive = vec3(0.0);
-    float composeFogTransmittance = -1.0;
 #    if SHARC_QUERY && USE_SHARC
     int sharcDebugBounceCount = 0;
     bool sharcDebugCacheHit = false;
@@ -301,8 +299,7 @@ void main() {
     bool handCandidate;
     {
         rayQueryEXT handQuery;
-        rayQueryInitializeEXT(handQuery, topLevelAS, queryTraversalFlags(queryDirect, rayFlags), queryReceiveOnly,
-            origin, 0.0, direction, 10.0);
+        rayQueryInitializeEXT(handQuery, topLevelAS, queryTraversalFlags(queryDirect, rayFlags), queryReceiveOnly,sceneTracePosition(origin, worldUBO), 0.0, direction, 10.0);
         handCandidate = rayQueryProceedEXT(handQuery);
         if (handCandidate) rayQueryTerminateEXT(handQuery);
         else handCandidate = rayQueryGetIntersectionTypeEXT(handQuery, true) != gl_RayQueryCommittedIntersectionNoneEXT;
@@ -542,12 +539,16 @@ void main() {
                         vec4(firstHitIncomingDirection, mainRay.coneSpread), vec4(0, 0, 0, mainRay.boundaryEta),
                         mainRay.currentMedium, mainRay.boundaryMedium, vec4(0), uvec4(0, 0, 0, mainRay.stateBits));
                 }
-                next = encodeDeterministicWork(index | (isHand != 0 ? secondaryHandBit : 0u), mainRay);
+                next = encodePairedWork(index | (isHand != 0 ? secondaryHandBit : 0u), mainRay, firstHitMat.roughness);
             }
         } else if (sampleIndirect && !rayShouldStop(mainRay)) {
             MainRay nextRay = mainRay;
             hasWork = rayAdvanceQuery(nextRay, mediumHistory);
             if (hasWork) {
+                // An opaque scatter carries its MIS origin instead of a medium.
+                // A nested entry also needs the ancestor, before the first commit.
+                if (needsIncidentMedium(rayMediumDepth(nextRay), nextRay.previousBsdfPdf > 0.0))
+                    surfaceSeeds.entries[surfaceSeedIndex(pixel)].currentMedium = mainRay.currentMedium;
                 uint pixelAndFlags = uint(pixel.x + pixel.y * int(gl_LaunchSizeEXT.x)) |
                     (isHand != 0 ? secondaryHandBit : 0u) |
                     (isFirstHitDiffuse ? secondaryDiffuseBit : 0u) |
@@ -555,6 +556,14 @@ void main() {
                     (blendCoverage ? secondaryCoverageBit : 0u);
                 next = encodeSecondaryWork(pixelAndFlags, nextRay, mediumHistory,
                     isFirstHitNoisy && !isFirstHitDiffuse && !isFirstHitRefraction, sparseDiffuse, coverageAlpha);
+#if VPT_RECONSTRUCTION_GUIDES && VPT_SPARSE_GUIDE_WRITER
+                // Only a published optical seed can supply the complementary ray.
+                // Split consumers reconstruct their two signals independently.
+                if (VPT_TRANSPARENT_SPLIT_MODE == VPT_TRANSPARENT_SPLIT_MODE_BALANCED &&
+                    isFirstHitRefraction && !blendCoverage && !exportOutput(16u) &&
+                    balancedSmoothInterface(firstHitMat.roughness, firstHitMat.f0.r, mainRay.boundaryEta))
+                    next.metadata.z |= secondaryReflectionDistanceBit;
+#endif
             }
         }
         if (isFirstHitDiffuse)
@@ -576,7 +585,7 @@ void main() {
                     // original camera ownership, seed and auxiliary surface state.
                     MainRay splitSourceRay = mainRay;
                     MainRay transparentReflectionRay;
-                    if (sampleOptics && initTransparent(splitSourceRay, firstHitMat, firstHitIncomingDirection, firstHitNormal,
+                    if (sampleOptics && initTransparent(splitSourceRay, firstHitMat.roughness, firstHitIncomingDirection, firstHitNormal,
                                         firstHitWorldPos, 0x9E3779B9u, true, transparentReflectionRay)) {
                         traceTransparent(transparentReflectionRay, mediumHistory, startBounce, isHand,
 #    if SHARC_QUERY && USE_SHARC
@@ -588,7 +597,7 @@ void main() {
                     }
 
                     MainRay transparentRefractionRay;
-                    if (sampleOptics && initTransparent(splitSourceRay, firstHitMat, firstHitIncomingDirection, firstHitNormal,
+                    if (sampleOptics && initTransparent(splitSourceRay, firstHitMat.roughness, firstHitIncomingDirection, firstHitNormal,
                                         firstHitWorldPos, 0x3C6EF372u, false, transparentRefractionRay)) {
                         MediumHistory refractionHistory = forkMediumHistory(splitSourceRay, coverageHistory, 0u);
                         bool hasTransparentRefractionSecondHit = false;
@@ -836,7 +845,6 @@ void main() {
 #endif
 #endif
 #endif
-    imageStore(fogImage, ivec2(pixel), vec4(composeFogAdditive, composeFogTransmittance));
     imageStore(specularHitDepthImage, ivec2(pixel), vec4(specHitDepth, vec3(1.0)));
 #    if SHARC_QUERY && USE_SHARC
     SharcParameters sharcParameters = makeSharcParameters();

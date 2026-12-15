@@ -3,7 +3,7 @@ package com.radiance.mixins.vulkan_render_integration;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
-import com.radiance.client.render.RasterPreviewScope;
+import com.radiance.api.render.RasterPreviewScope;
 import java.util.Arrays;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.level.BlockAndTintGetter;

@@ -1,4 +1,6 @@
 #include "core/render/modules/world/shader_pack/shader_pack.hpp"
+#include "core/world_pipeline/world_options.hpp"
+#include <nlohmann/json.hpp>
 
 #include <cassert>
 #include <filesystem>
@@ -87,21 +89,18 @@ int main() {
 
     const fs::path defaultDir(MCVR_DEFAULT_PACK_DIR);
     {
-        const auto loaded = ShaderPackLoader::loadStrict(defaultDir, "en_us");
-        if (!loaded.success) {
-            std::cerr << "Default pack loadStrict failed: " << loaded.error << std::endl;
-            return 1;
-        }
-        std::string err;
-        if (!ShaderPackLoader::validateAlgorithmContract(loaded.shaderPack, err)) {
-            std::cerr << "Default pack failed contract: " << err << std::endl;
-            return 1;
-        }
-        assert(loaded.shaderPack.algorithmContract.capabilities.compactGeometry);
-        assert(loaded.shaderPack.algorithmContract.capabilities.distantLodMaterials);
-        assert(loaded.shaderPack.algorithmContract.capabilities.nearFieldMaskGeneration);
-        assert(loaded.shaderPack.algorithmContract.capabilities.opticalGuides);
-        assert(loaded.shaderPack.algorithmContract.capabilities.sharc);
+        std::ifstream input(defaultDir / "configs.json");
+        const auto schema = nlohmann::json::parse(input);
+        assert(!schema.contains("passes") && !schema.contains("execution") && !schema.contains("execution_post"));
+        const auto options = mcvr::world::BuiltInWorldOptions::fromPackPath(defaultDir, {}, "en_us");
+        assert(!options.attributeSpecs.empty() && options.attributeSpecs.size() == schema.at("attributes").size());
+        const auto &capabilities = schema.at("radiance").at("capabilities");
+        for (const auto *capability :
+             {"compact_geometry", "distant_lod_materials", "near_field_mask_generation", "optical_guides", "sharc"})
+            assert(capabilities.at(capability).get<bool>());
+        // Built-in metadata is not an executable external graph. Keep external parsing strict.
+        const auto external = ShaderPackLoader::loadStrict(defaultDir, "en_us");
+        assert(!external.success && external.error.find("root.passes") != std::string::npos);
     }
 
     const fs::path tmpRoot = fs::temp_directory_path() / "mcvr_algorithm_pack_contract_test";

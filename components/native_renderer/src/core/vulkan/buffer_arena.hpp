@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/vulkan/buffer.hpp"
+#include "core/vulkan/buffer_slice.hpp"
 
 #include <algorithm>
 #include <mutex>
@@ -16,10 +17,7 @@ namespace vk {
 template <class Storage>
 class BufferArena {
   public:
-    struct Slice {
-        std::shared_ptr<Storage> buffer;
-        VkDeviceSize offset = 0;
-    };
+    using Slice = BufferSlice<Storage>;
 
     BufferArena(std::shared_ptr<VMA> vma,
                 std::shared_ptr<Device> device,
@@ -36,7 +34,8 @@ class BufferArena {
           nextPageBytes_(initialPageBytes) {}
 
     Slice allocate(VkDeviceSize bytes) {
-        if (bytes == 0 || bytes > maximumPageBytes_ / 2) return {createStorage(std::max(bytes, alignment_)), 0};
+        if (bytes == 0 || bytes > maximumPageBytes_ / 2)
+            return {createStorage(std::max(bytes, alignment_)), 0, std::max(bytes, alignment_)};
 
         std::lock_guard lock(mutex_);
         std::erase_if(pages_, [](const auto &page) { return page.expired(); });
@@ -94,7 +93,8 @@ class BufferArena {
         const auto status = vmaVirtualAllocate(page->ranges, &info, &lease->allocation, &offset);
         if (status == VK_ERROR_OUT_OF_DEVICE_MEMORY) return {};
         if (status != VK_SUCCESS) throw std::runtime_error("Cannot allocate a geometry arena slice");
-        return {std::shared_ptr<Storage>(std::move(lease), page->storage.get()), offset};
+        const auto identity = lease.get();
+        return {std::shared_ptr<Storage>(std::move(lease), page->storage.get()), offset, bytes, identity};
     }
 
     std::shared_ptr<Storage> createStorage(VkDeviceSize bytes) const {

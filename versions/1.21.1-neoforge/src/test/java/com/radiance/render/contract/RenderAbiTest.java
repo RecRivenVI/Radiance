@@ -48,10 +48,10 @@ class RenderAbiTest {
         assertEquals(100, PBRVertexFormats.PBR_COMPACT_V1.getVertexSize());
         assertEquals(RenderAbi.PBR_CANONICAL_BYTES, PBRVertexFormats.PBR_TRIANGLE.getVertexSize());
         assertEquals(RenderAbi.PBR_COMPACT_BYTES, PBRVertexFormats.PBR_COMPACT_V1.getVertexSize());
-        assertEquals(RenderAbi.LINE_STYLE_BYTES, LineContract.STYLE_BYTES);
-        assertEquals(RenderAbi.LINE_VERTEX_BYTES, LineContract.VERTEX_BYTES);
-        assertEquals(RenderAbi.LINE_MAGIC, LineContract.MAGIC);
-        assertEquals(RenderAbi.LINE_VERSION, LineContract.VERSION);
+        assertEquals(64, LineContract.STYLE_BYTES);
+        assertEquals(72, LineContract.VERTEX_BYTES);
+        assertEquals(0x31434e4c, RenderAbi.LINE_MAGIC);
+        assertEquals(1, RenderAbi.LINE_VERSION);
         assertEquals(1, RenderAbi.QUERY_WORLD);
         assertEquals(2, RenderAbi.QUERY_SELF);
         assertEquals(4, RenderAbi.QUERY_PRIORITY);

@@ -38,7 +38,8 @@ class LineContractTest {
                 ByteBuffer.allocate(LineContract.STYLE_BYTES).order(ByteOrder.LITTLE_ENDIAN);
         LineContract.writeStyle(
                 bytes, 0, new LineContract.SourceKey(3, "fixture/owner"), style, basis);
-        assertEquals(LineContract.MAGIC, bytes.getInt(0));
+        assertEquals(RenderAbi.LINE_MAGIC, bytes.getInt(0));
+        assertEquals(RenderAbi.LINE_VERSION, bytes.getInt(4));
         assertEquals(1, bytes.getInt(4));
         assertEquals(3, bytes.getInt(8));
         assertEquals(1 | (10 << 8), bytes.getInt(12));

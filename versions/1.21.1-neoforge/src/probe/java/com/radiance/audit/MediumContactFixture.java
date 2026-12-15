@@ -9,10 +9,11 @@ import com.radiance.api.render.RenderResources;
 import com.radiance.api.render.RenderSpace;
 import com.radiance.client.constant.Constants;
 import com.radiance.client.proxy.vulkan.TextureProxy;
-import com.radiance.client.texture.TextureTasks;
 import com.radiance.client.vertex.PBRMaterialContext;
 import com.radiance.client.vertex.PBRVertexConsumer;
 import com.radiance.render.contract.DrawStateSnapshot;
+import com.radiance.render.contract.RenderAbi;
+import com.radiance.render.contract.TextureHandle;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.RenderType;
 import net.minecraft.client.renderer.texture.DynamicTexture;
@@ -23,12 +24,19 @@ import org.joml.Matrix3f;
 import org.joml.Matrix4d;
 import org.joml.Matrix4f;
 
-/** Small persistent moving dielectric inputs, used only by the medium fixture. */
+/** Persistent optical controls with a known material mode and texture alpha. */
 final class MediumContactFixture {
+    private enum Shape {
+        SINGLE,
+        JOINED,
+        COVERAGE,
+        BACKING
+    }
+
     private static boolean registered;
     private static String scene = "";
     private static long selected;
-    private static Model single, joined;
+    private static Model single, joined, coverage, backing;
 
     private MediumContactFixture() {}
 
@@ -53,13 +61,30 @@ final class MediumContactFixture {
             joined.close();
             joined = null;
         }
+        if (coverage != null) {
+            coverage.close();
+            coverage = null;
+        }
+        if (backing != null) {
+            backing.close();
+            backing = null;
+        }
     }
 
     private static void render(RenderLevelStageEvent event) {
-        if (event.getStage() != RenderLevelStageEvent.Stage.AFTER_ENTITIES
-                || !scene.startsWith("dynamic-")) return;
-        if (single == null) single = new Model(false);
-        if (joined == null) joined = new Model(true);
+        if (event.getStage() != RenderLevelStageEvent.Stage.AFTER_ENTITIES) return;
+        if (scene.startsWith("coverage")) {
+            if (coverage == null) coverage = new Model(Shape.COVERAGE);
+            coverage.submit(20.5, 96.62, 8.5);
+            if (scene.equals("coverage-stack")) {
+                if (backing == null) backing = new Model(Shape.BACKING);
+                backing.submit(20.5, 96.62, 10.5);
+            }
+            return;
+        }
+        if (!scene.startsWith("dynamic-")) return;
+        if (single == null) single = new Model(Shape.SINGLE);
+        if (joined == null) joined = new Model(Shape.JOINED);
         Model model = scene.equals("dynamic-internal-contact") ? joined : single;
         double x = 28;
         if (scene.equals("dynamic-approach"))
@@ -73,29 +98,44 @@ final class MediumContactFixture {
     private static final class Model implements AutoCloseable {
         final ByteBufferBuilder allocation = new ByteBufferBuilder(8192);
         final ResourceLocation name;
-        final TextureTasks.Owner texture;
+        final TextureHandle texture;
         final MeshData mesh;
         final RenderSpace space = new RenderSpace();
         final long identity = RenderResources.geometryIdentity();
         final int type = Constants.GeometryTypes.WORLD_TRANSPARENT.getValue();
 
-        Model(boolean joined) {
+        Model(Shape shape) {
             name = ResourceLocation.fromNamespaceAndPath("radiance", "probe/contact_" + identity);
             var image = new NativeImage(1, 1, false);
             image.setPixelRGBA(0, 0, 0x80ffffff);
             var dynamic = new DynamicTexture(image);
             Minecraft.getInstance().getTextureManager().register(name, dynamic);
             texture = java.util.Objects.requireNonNull(TextureProxy.TASKS.owner(dynamic.getId()));
-            try (var transmission = PBRMaterialContext.pushEntityTransmission(true)) {
+            boolean dielectric = shape == Shape.SINGLE || shape == Shape.JOINED;
+            try (var transmission = PBRMaterialContext.pushEntityTransmission(dielectric)) {
                 var out = new PBRVertexConsumer(allocation, RenderType.entityTranslucent(name));
-                cube(out, 0, 0xffff8080);
-                if (joined) cube(out, 1, 0xff8080ff);
+                if (dielectric) {
+                    cube(out, 0, 0xffff8080);
+                    if (shape == Shape.JOINED) cube(out, 1, 0xff8080ff);
+                } else {
+                    // One uniform layer, no rear face. The books and pillars stay visible through
+                    // it.
+                    for (int i = 0; i < 4; i++) {
+                        int u = i >= 2 ? 1 : 0;
+                        int v = i == 1 || i == 2 ? 1 : 0;
+                        out.addVertex(u * 3 - 1.5f, v * 2 - 1, 0)
+                                .setColor(shape == Shape.COVERAGE ? 0xff80baff : 0xffff9940)
+                                .setUv(u, v)
+                                .setOverlay(655360)
+                                .setLight(0)
+                                .setNormal(0, 0, -1);
+                    }
+                }
                 mesh = out.end();
                 if ((mesh.vertexBuffer().order(java.nio.ByteOrder.nativeOrder()).getInt(124)
-                                & com.radiance.render.contract.RenderAbi.PACKED_ALPHA_MASK)
-                        != com.radiance.render.contract.RenderAbi.ALPHA_TRANSMISSION)
-                    throw new AssertionError(
-                            "Moving dielectric fixture lost optical source identity");
+                                & RenderAbi.PACKED_ALPHA_MASK)
+                        != (dielectric ? RenderAbi.ALPHA_TRANSMISSION : RenderAbi.ALPHA_COVERAGE))
+                    throw new AssertionError("Unexpected optical source identity for " + shape);
             }
         }
 

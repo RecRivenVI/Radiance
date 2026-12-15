@@ -1,5 +1,6 @@
 package com.radiance.client.texture;
 
+import com.radiance.render.contract.TextureHandle;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.Map;
@@ -11,13 +12,12 @@ import java.util.function.Consumer;
  * guards native allocation/release/use, so checking a ticket cannot race its use.
  */
 public final class TextureTasks {
-    public record Owner(int id, long generation) {}
-
     private static final class State {
-        final Owner owner;
+        final TextureHandle owner;
         long imageVersion;
+        AtlasMaterials atlas;
 
-        State(Owner owner) {
+        State(TextureHandle owner) {
             this.owner = owner;
         }
     }
@@ -31,25 +31,25 @@ public final class TextureTasks {
         this.monitor = monitor;
     }
 
-    public Owner register(int id) {
+    public TextureHandle register(int id) {
         synchronized (monitor) {
             if (id <= 0 || owners.containsKey(id))
                 throw new IllegalStateException("Texture already owned: " + id);
-            Owner owner = new Owner(id, Math.incrementExact(generation));
+            TextureHandle owner = new TextureHandle(id, Math.incrementExact(generation));
             generation = owner.generation();
             owners.put(id, new State(owner));
             return owner;
         }
     }
 
-    public Owner owner(int id) {
+    public TextureHandle owner(int id) {
         synchronized (monitor) {
             State state = owners.get(id);
             return state == null ? null : state.owner;
         }
     }
 
-    public boolean use(Owner owner, Runnable action) {
+    public boolean use(TextureHandle owner, Runnable action) {
         synchronized (monitor) {
             if (!current(owner)) return false;
             action.run();
@@ -58,15 +58,15 @@ public final class TextureTasks {
     }
 
     /** Runs {@code action} only if every owner is current, under one monitor acquisition. */
-    public boolean useAll(Iterable<Owner> owners, Runnable action) {
+    public boolean useAll(Iterable<TextureHandle> owners, Runnable action) {
         synchronized (monitor) {
-            for (Owner owner : owners) if (!current(owner)) return false;
+            for (TextureHandle owner : owners) if (!current(owner)) return false;
             action.run();
             return true;
         }
     }
 
-    public boolean release(Owner owner, Runnable release) {
+    public boolean release(TextureHandle owner, Runnable release) {
         synchronized (monitor) {
             if (!current(owner)) return false;
             owners.remove(owner.id());
@@ -85,19 +85,36 @@ public final class TextureTasks {
         }
     }
 
+    void setAtlas(int id, AtlasMaterials atlas) {
+        synchronized (monitor) {
+            State state = owners.get(id);
+            if (state != null) state.atlas = atlas;
+        }
+    }
+
+    AtlasMaterials atlas(int id) {
+        synchronized (monitor) {
+            State state = owners.get(id);
+            return state == null ? null : state.atlas;
+        }
+    }
+
     public void replaceImage(int id) {
         synchronized (monitor) {
             State state = owners.get(id);
             if (state == null) throw new IllegalStateException("Texture not owned: " + id);
             state.imageVersion = Math.incrementExact(state.imageVersion);
+            state.atlas = null;
             cancelMatching(state.owner, true);
         }
     }
 
     public void invalidateUploads() {
         synchronized (monitor) {
-            for (State state : owners.values())
+            for (State state : owners.values()) {
                 state.imageVersion = Math.incrementExact(state.imageVersion);
+                state.atlas = null;
+            }
             cancel(task -> task.imageSensitive);
         }
     }
@@ -109,12 +126,12 @@ public final class TextureTasks {
         }
     }
 
-    private boolean current(Owner owner) {
+    private boolean current(TextureHandle owner) {
         State state = owner == null ? null : owners.get(owner.id());
         return state != null && state.owner.equals(owner);
     }
 
-    private void cancelMatching(Owner owner, boolean imagesOnly) {
+    private void cancelMatching(TextureHandle owner, boolean imagesOnly) {
         cancel(task -> task.owner.equals(owner) && (!imagesOnly || task.imageSensitive));
     }
 
@@ -140,7 +157,7 @@ public final class TextureTasks {
      * queue rejects or abandons a task, or invalidation precedes queue execution.
      */
     public Task submit(
-            Owner owner,
+            TextureHandle owner,
             boolean imageSensitive,
             Consumer<Runnable> executor,
             Runnable action,
@@ -173,14 +190,14 @@ public final class TextureTasks {
     }
 
     public final class Task implements Runnable, AutoCloseable {
-        private final Owner owner;
+        private final TextureHandle owner;
         private final long imageVersion;
         private final boolean imageSensitive;
         private Runnable action;
         private Runnable cleanup;
 
         private Task(
-                Owner owner,
+                TextureHandle owner,
                 long imageVersion,
                 boolean imageSensitive,
                 Runnable action,

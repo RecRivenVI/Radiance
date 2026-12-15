@@ -10,28 +10,37 @@ import org.junit.jupiter.api.Test;
 class PortableContractTest {
     @Test
     void allPublicContractsHaveOnlyValuesAndTypedHandles() throws Exception {
-        var directory =
+        var root =
                 java.nio.file.Path.of(
-                                TakeoverSubmission.class
-                                        .getProtectionDomain()
-                                        .getCodeSource()
-                                        .getLocation()
-                                        .toURI())
-                        .resolve("com/radiance/render/contract");
+                        TakeoverSubmission.class
+                                .getProtectionDomain()
+                                .getCodeSource()
+                                .getLocation()
+                                .toURI());
+        var names = new HashSet<String>();
         var seen = new HashSet<Class<?>>();
-        try (var files = java.nio.file.Files.list(directory)) {
-            for (var file : files.filter(p -> p.toString().endsWith(".class")).toList()) {
-                String name = file.getFileName().toString().replaceFirst("\\.class$", "");
-                checkBytecode(java.nio.file.Files.readAllBytes(file));
-                check(
-                        Class.forName(
-                                "com.radiance.render.contract." + name,
-                                false,
-                                TakeoverSubmission.class.getClassLoader()),
-                        seen);
+        try (var archive =
+                java.nio.file.Files.isDirectory(root)
+                        ? null
+                        : java.nio.file.FileSystems.newFileSystem(root)) {
+            var classes = archive == null ? root : archive.getPath("/");
+            var directory = classes.resolve("com/radiance/render/contract");
+            try (var files = java.nio.file.Files.walk(directory)) {
+                for (var file : files.filter(p -> p.toString().endsWith(".class")).toList()) {
+                    String path = classes.relativize(file).toString().replace('\\', '/');
+                    String name =
+                            path.substring(0, path.length() - ".class".length()).replace('/', '.');
+                    assertTrue(names.add(name), name);
+                    checkBytecode(java.nio.file.Files.readAllBytes(file));
+                    check(
+                            Class.forName(name, false, TakeoverSubmission.class.getClassLoader()),
+                            seen);
+                }
             }
         }
-        assertTrue(seen.contains(TakeoverSubmission.Program.class));
+        for (Class<?> type :
+                List.of(TakeoverSubmission.class, RenderAbi.class, DrawTargetContract.class))
+            assertTrue(names.contains(type.getName()), type.getName());
         assertThrows(AssertionError.class, () -> check(UnsafeGameObject.class, new HashSet<>()));
     }
 

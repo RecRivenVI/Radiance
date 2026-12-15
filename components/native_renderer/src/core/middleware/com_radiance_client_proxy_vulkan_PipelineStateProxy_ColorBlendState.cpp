@@ -25,22 +25,6 @@ JNIEXPORT void JNICALL Java_com_radiance_client_proxy_vulkan_PipelineStateProxy_
 }
 
 JNIEXPORT void JNICALL
-Java_com_radiance_client_proxy_vulkan_PipelineStateProxy_00024ColorBlendState_setColorBlendConstants(
-    JNIEnv *env, jclass, jfloat const1, jfloat const2, jfloat const3, jfloat const4) {
-    jni::invokeVoid(
-        env, "JNI com.radiance.client.proxy.vulkan.PipelineStateProxy$ColorBlendState.setColorBlendConstants",
-        [&] {
-            auto framework = Renderer::instance().framework();
-            if (framework == nullptr) return;
-            auto context = framework->acquireOverlayContext();
-            auto pipelineContext = framework->pipeline()->acquirePipelineContext(context);
-            mcvr::state_audit::context();
-            pipelineContext->uiModuleContext->setOverlayColorBlendConstants(const1, const2, const3, const4);
-        },
-        jni::BoundaryPolicy::producerOverlay);
-}
-
-JNIEXPORT void JNICALL
 Java_com_radiance_client_proxy_vulkan_PipelineStateProxy_00024ColorBlendState_setColorLogicOpEnable(JNIEnv *env,
                                                                                                     jclass,
                                                                                                     jboolean enable) {

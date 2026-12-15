@@ -53,7 +53,10 @@ class CapturedLineVertexConsumerTest {
                     .setNormal(pose.last(), 0, 1, 0);
             pose.setIdentity();
             try (var mesh = ((CapturedLineVertexConsumer) out).build()) {
-                assertEquals(4, mesh.drawState().vertexCount());
+                assertEquals(2, mesh.drawState().vertexCount());
+                assertEquals(
+                        2 * CapturedLineVertexConsumer.STRIDE, mesh.vertexBuffer().remaining());
+                assertEquals(VertexFormat.Mode.DEBUG_LINES, mesh.drawState().mode());
                 assertEquals(14, Constants.VertexFormats.getValue(mesh.drawState().format()));
                 assertEquals(72, mesh.drawState().format().getVertexSize());
                 ByteBuffer data = mesh.vertexBuffer().order(ByteOrder.nativeOrder());
@@ -73,7 +76,7 @@ class CapturedLineVertexConsumerTest {
                     expected.m21(),
                     expected.m22()
                 };
-                for (int vertex = 0; vertex < 4; ++vertex) {
+                for (int vertex = 0; vertex < 2; ++vertex) {
                     for (int i = 0; i < 9; ++i)
                         assertEquals(frame[i], data.getFloat(vertex * 72 + 20 + i * 4));
                 }
@@ -81,7 +84,11 @@ class CapturedLineVertexConsumerTest {
                 data.get(vertices);
                 ByteBuffer fixture =
                         ByteBuffer.allocate(16 + vertices.length).order(ByteOrder.LITTLE_ENDIAN);
-                fixture.putInt(0x31454E4C).putInt(14).putInt(72).putInt(4).put(vertices);
+                fixture.putInt(0x31454E4C)
+                        .putInt(14)
+                        .putInt(72)
+                        .putInt(mesh.drawState().vertexCount())
+                        .put(vertices);
                 Path file = Path.of("build/test-fixtures/captured-lines-java.bin");
                 Files.createDirectories(file.getParent());
                 Files.write(file, fixture.array());
@@ -131,7 +138,7 @@ class CapturedLineVertexConsumerTest {
     }
 
     @Test
-    void allFourSourceModesRetainTheirOwnDuplicationAndOwnership() {
+    void allFourSourceModesPreserveTopologyAndEncodeEachLogicalVertexOnce() {
         for (var mode :
                 List.of(
                         VertexFormat.Mode.LINES,
@@ -145,11 +152,19 @@ class CapturedLineVertexConsumerTest {
                 out.addVertex(0, 0, 0).setColor(1, 2, 3, 4);
                 out.addVertex(1, 0, 0).setColor(5, 6, 7, 8);
                 try (var mesh = out.build()) {
-                    assertEquals(
-                            mode == VertexFormat.Mode.LINES || mode == VertexFormat.Mode.LINE_STRIP
-                                    ? 4
-                                    : 2,
-                            mesh.drawState().vertexCount());
+                    assertEquals(2, mesh.drawState().vertexCount());
+                    assertEquals(2, mesh.drawState().indexCount());
+                    var expected =
+                            mode == VertexFormat.Mode.LINES || mode == VertexFormat.Mode.DEBUG_LINES
+                                    ? VertexFormat.Mode.DEBUG_LINES
+                                    : VertexFormat.Mode.DEBUG_LINE_STRIP;
+                    assertEquals(expected, mesh.drawState().mode());
+                    var raw = mesh.vertexBuffer().order(ByteOrder.nativeOrder());
+                    assertEquals(144, raw.remaining());
+                    assertEquals(0.0f, raw.getFloat(0));
+                    assertEquals(1.0f, raw.getFloat(72));
+                    assertEquals(4, raw.get(15));
+                    assertEquals(8, raw.get(72 + 15));
                 }
                 assertThrows(IllegalStateException.class, out::build);
             }
@@ -169,7 +184,47 @@ class CapturedLineVertexConsumerTest {
     }
 
     @Test
-    void tangentAndExplicitReferenceRemainDistinctIncludingMinecraftDuplicates() {
+    void sharedListCombinesOffsetsWithLocalPoseWithoutMovingTheSectionFrame() {
+        try (var allocator = new ByteBufferBuilder(1)) {
+            var output =
+                    new CapturedLineVertexConsumer(
+                            allocator,
+                            VertexFormat.Mode.LINES,
+                            DefaultVertexFormat.POSITION_COLOR_NORMAL);
+            var pose = new Matrix4f().rotateZ(.75f).scale(-1, 1, 1);
+            double anchor = 29999990;
+            assertEquals(0, output.beginSource((anchor + .0625) - anchor, 2, -3));
+            emit(output, pose, 0, 0, 0);
+            emit(output, pose, 0, 1, 0);
+            assertEquals(2, output.beginSource((anchor - .1875) - anchor, 3, 4));
+            emit(output, pose, 0, 0, 0);
+            emit(output, pose, 0, 1, 0);
+            try (var mesh = output.build()) {
+                assertEquals(4, mesh.drawState().vertexCount());
+                var data = mesh.vertexBuffer().order(ByteOrder.nativeOrder());
+                int stride = CapturedLineVertexConsumer.STRIDE;
+                assertEquals(.0625f, data.getFloat(0));
+                assertEquals(.0625f + pose.m10(), data.getFloat(stride));
+                assertEquals(-.1875f, data.getFloat(2 * stride));
+                assertEquals(3f, data.getFloat(2 * stride + 4));
+                assertEquals(4f, data.getFloat(2 * stride + 8));
+                for (int i = 0; i < 4; i++)
+                    assertEquals(pose.m00(), data.getFloat(i * stride + 20));
+            }
+            assertThrows(IllegalStateException.class, () -> output.beginSource(0, 0, 0));
+        }
+        try (var allocator = new ByteBufferBuilder(1)) {
+            var strip =
+                    new CapturedLineVertexConsumer(
+                            allocator,
+                            VertexFormat.Mode.LINE_STRIP,
+                            DefaultVertexFormat.POSITION_COLOR);
+            assertThrows(IllegalStateException.class, () -> strip.beginSource(0, 0, 0));
+        }
+    }
+
+    @Test
+    void tangentAndExplicitReferenceRemainDistinctAtBothLogicalEndpoints() {
         try (var allocation = new ByteBufferBuilder(1)) {
             var out =
                     new CapturedLineVertexConsumer(
@@ -186,13 +241,13 @@ class CapturedLineVertexConsumerTest {
             pose.setIdentity();
             try (var mesh = out.build()) {
                 var data = mesh.vertexBuffer().order(ByteOrder.LITTLE_ENDIAN);
-                for (int vertex = 0; vertex < 4; vertex++) {
+                for (int vertex = 0; vertex < 2; vertex++) {
                     int at = vertex * CapturedLineVertexConsumer.STRIDE;
                     assertEquals(127, Byte.toUnsignedInt(data.get(at + 17)));
                     assertEquals(reference.x, data.getFloat(at + 56));
                     assertEquals(reference.z, data.getFloat(at + 64));
                     assertEquals(1, data.getInt(at + 68));
-                    assertEquals(vertex < 2 ? 102 : 153, Byte.toUnsignedInt(data.get(at + 15)));
+                    assertEquals(vertex == 0 ? 102 : 153, Byte.toUnsignedInt(data.get(at + 15)));
                 }
             }
         }

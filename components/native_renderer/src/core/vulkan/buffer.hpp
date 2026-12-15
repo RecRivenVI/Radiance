@@ -1,5 +1,7 @@
 #pragma once
 #include <functional>
+#include <span>
+#include "core/vulkan/staging_payload_lifetime.hpp"
 
 #include "core/all_extern.hpp"
 
@@ -7,7 +9,7 @@ namespace vk {
 class VMA;
 class Device;
 class CommandBuffer;
-class TemporaryStagingBuffer;
+class StagingLease;
 
 class Buffer {
   public:
@@ -91,12 +93,19 @@ class DeviceLocalBuffer : public Buffer, public SharedObject<DeviceLocalBuffer> 
     void writeToStagingBuffer(size_t size, const std::function<void(void *, size_t)> &write);
     void flushStagingBuffer();
     void releaseStaging();
+    void holdBuildStaging() noexcept {
+        stagingLifetime_.holdForBuild();
+    }
+    bool hasBuildStaging() const noexcept {
+        return stagingLifetime_.buildPending() && bool(stagingLease_);
+    }
 
     void downloadFromBuffer(VkCommandBuffer cmdBuffer);
     void downloadFromBuffer(VkCommandBuffer cmdBuffer, size_t size, size_t srcOffset, size_t dstOffset);
 
     void uploadToBuffer(VkCommandBuffer cmdBuffer);
     void uploadToBuffer(VkCommandBuffer cmdBuffer, size_t size, size_t srcOffset, size_t dstOffset);
+    uint64_t uploadToBuffer(VkCommandBuffer cmdBuffer, std::span<const VkBufferCopy> copies);
 
     void uploadToBuffer(std::shared_ptr<CommandBuffer> cmdBuffer);
     void uploadToBuffer(std::shared_ptr<CommandBuffer> cmdBuffer, size_t size, size_t srcOffset, size_t dstOffset);
@@ -104,9 +113,6 @@ class DeviceLocalBuffer : public Buffer, public SharedObject<DeviceLocalBuffer> 
     size_t size() override;
     VkBufferUsageFlags usageFlags() const noexcept {
         return bufferUsage_;
-    }
-    bool hasPersistentStaging() const noexcept {
-        return persistStaging_;
     }
     VkBuffer &vkStagingBuffer();
     VkBuffer &vkBuffer() override;
@@ -118,8 +124,11 @@ class DeviceLocalBuffer : public Buffer, public SharedObject<DeviceLocalBuffer> 
     std::shared_ptr<Device> device_;
 
     bool persistStaging_;
-    void prepareStagingBuffer();
-    std::shared_ptr<TemporaryStagingBuffer> transientStagingRetainer_ = nullptr;
+    void prepareStagingBuffer(size_t requiredBytes, bool readback = false);
+    std::shared_ptr<StagingLease> stagingLease_;
+    bool stagingRecorded_ = false;
+    StagingPayloadLifetime stagingLifetime_;
+    size_t stagedBytes_ = 0;
     size_t size_;
     const char *allocTraceTag_ = nullptr;
     void *mappedPtr_ = nullptr;
@@ -128,23 +137,9 @@ class DeviceLocalBuffer : public Buffer, public SharedObject<DeviceLocalBuffer> 
     VmaMemoryUsage vmaUsage_;
     VkDeviceAddress bufferAddress_ = 0;
     VkBuffer stagingBuffer_ = VK_NULL_HANDLE;
-    VmaAllocation stagingAllocation_ = VK_NULL_HANDLE;
-    VmaAllocationInfo stagingAllocationInfo_{};
     VkBuffer buffer_ = VK_NULL_HANDLE;
     VmaAllocation allocation_ = VK_NULL_HANDLE;
     VmaAllocationInfo allocationInfo_{};
 };
 
-class TemporaryStagingBuffer : public SharedObject<TemporaryStagingBuffer> {
-  public:
-    TemporaryStagingBuffer(std::shared_ptr<VMA> vma, VkBuffer buffer, VmaAllocation allocation, size_t size);
-    ~TemporaryStagingBuffer();
-
-  private:
-    std::shared_ptr<VMA> vma_;
-    VkBuffer buffer_ = VK_NULL_HANDLE;
-    VmaAllocation allocation_ = VK_NULL_HANDLE;
-    size_t size_ = 0;
-    const char *allocTraceTag_ = nullptr;
-};
 }; // namespace vk

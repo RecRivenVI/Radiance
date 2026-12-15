@@ -1,0 +1,49 @@
+#version 460
+
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(set = 0, binding = 0, std430) buffer Control { uint control[]; };
+layout(set = 0, binding = 1, std430) buffer History { uint previousActive; };
+layout(set = 0, binding = 2, std430) buffer Constants { uint constants[]; };
+layout(set = 0, binding = 3, rgba16f) uniform readonly image2D transmissionGuide;
+layout(push_constant) uniform Params {
+    uint mode;
+    uint width;
+    uint height;
+    uint count;
+    uvec4 resetWords;
+} p;
+shared uint activePixels;
+
+void main() {
+    uint lane = gl_LocalInvocationIndex;
+    if (p.mode == 0u) {
+        if (lane == 0u) activePixels = 0u;
+        barrier();
+        ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+        if (pixel.x < int(p.width) && pixel.y < int(p.height)) {
+            vec3 normal = imageLoad(transmissionGuide, pixel).xyz;
+            if (dot(normal, normal) > 0.5) atomicAdd(activePixels, 1u);
+        }
+        barrier();
+        if (lane == 0u && activePixels != 0u) atomicAdd(control[0], activePixels);
+        return;
+    }
+    if (lane != 0u) return;
+    if (p.mode == 1u) {
+        bool hasTransmission = control[0] != 0u;
+        control[4] = hasTransmission ? (p.width + 15u) / 16u : 0u;
+        control[5] = (p.height + 15u) / 16u;
+        control[6] = 1u;
+        control[7] = hasTransmission && previousActive == 0u ? 1u : 0u;
+        control[8] = control[9] = 1u;
+        previousActive = uint(hasTransmission);
+    } else if (p.mode == 2u) {
+        if (control[0] == 0u)
+            for (uint i = 0u; i < p.count; ++i) control[16u + 3u * i] = 0u;
+    } else {
+        constants[p.resetWords.x] = 0u;
+        constants[p.resetWords.y] = 0u;
+        constants[p.resetWords.z] = 0u;
+        constants[p.resetWords.w] = 1u;
+    }
+}

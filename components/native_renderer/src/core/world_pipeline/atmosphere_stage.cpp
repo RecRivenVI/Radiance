@@ -103,7 +103,7 @@ StageIOContract AtmosphereStage::skyContract() {
 StageIOContract AtmosphereStage::cloudContract() {
     return {
         .name = "atmosphere_volumetric_cloud",
-        .reads = {"out:motion_vector", "out:first_hit_clear", "out:fog_image", "post_star_cloud_transmittance",
+        .reads = {"out:motion_vector", "out:first_hit_clear", "post_star_cloud_transmittance",
                   "volumetric_cloud_history"},
         .writes = {"volumetric_cloud_temporal", "volumetric_cloud_history", "out:radiance", "out:first_hit_clear",
                    "post_star_cloud_transmittance"},
@@ -244,7 +244,8 @@ void AtmosphereStage::recordClouds(StageFrameContext &frame,
         resources.transition(frame,
                              {WorldResourceId::OutMotionVector, WorldResourceId::OutFirstHitClear,
                               WorldResourceId::PostStarCloudTransmittance, WorldResourceId::VolumetricCloudHistory},
-                             {WorldResourceId::VolumetricCloudTemporal, WorldResourceId::VolumetricCloudHistory});
+                             {WorldResourceId::VolumetricCloudTemporal, WorldResourceId::VolumetricCloudHistory},
+                             std::nullopt, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
         cmd->bindDescriptorTable(frame.descriptorTable, VK_PIPELINE_BIND_POINT_COMPUTE)
             ->bindComputePipeline(cloudTemporalPipeline_);
         vkCmdDispatch(cmd->vkCommandBuffer(), gx, gy, 1);
@@ -253,9 +254,10 @@ void AtmosphereStage::recordClouds(StageFrameContext &frame,
     {
         GpuStageScope gpuScope(frame, "volumetric_cloud_apply");
         mcvr::profile::Scope profile("pt.pass-compute");
-        resources.transition(frame, {WorldResourceId::OutFogImage, WorldResourceId::VolumetricCloudTemporal},
+        resources.transition(frame, {WorldResourceId::VolumetricCloudTemporal},
                              {WorldResourceId::OutRadiance, WorldResourceId::OutFirstHitClear,
-                              WorldResourceId::PostStarCloudTransmittance});
+                              WorldResourceId::PostStarCloudTransmittance},
+                             std::nullopt, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
         cmd->bindDescriptorTable(frame.descriptorTable, VK_PIPELINE_BIND_POINT_COMPUTE)
             ->bindComputePipeline(cloudApplyPipeline_);
         vkCmdDispatch(cmd->vkCommandBuffer(), gx, gy, 1);

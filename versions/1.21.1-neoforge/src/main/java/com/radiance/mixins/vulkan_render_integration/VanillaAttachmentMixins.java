@@ -71,7 +71,14 @@ public final class VanillaAttachmentMixins {
                     && !entity.isInvisible()
                     && !Minecraft.getInstance().showOnlyReducedInfo())
                 radiance$hitbox(
-                        pose, output.getBuffer(RenderType.lines()), entity, partial, 1, 1, 1);
+                        pose,
+                        com.radiance.client.proxy.world.EntityProxy.captureDebugLineConsumer(
+                                output, RenderType.lines()),
+                        entity,
+                        partial,
+                        1,
+                        1,
+                        1);
         }
     }
 }

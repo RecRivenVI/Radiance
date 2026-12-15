@@ -4,6 +4,7 @@ import com.radiance.api.render.RenderPlatform;
 import com.radiance.client.RadianceClient;
 import com.radiance.client.pipeline.Pipeline;
 import com.radiance.client.pipeline.Presets;
+import com.radiance.client.pipeline.ShaderPackRepository;
 import com.radiance.client.pipeline.config.AttributeConfig;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -138,21 +139,23 @@ final class AlgorithmPackContractProbe {
             Pipeline.ShaderPackChoice badShader = findPack(packs, BAD_SHADER_PACK);
 
             assertTrue(
-                    !Pipeline.isShaderPackSelectable(badContract),
+                    !ShaderPackRepository.isShaderPackSelectable(badContract),
                     "Malformed contract pack must not be selectable");
             assertTrue(
                     "shader_pack_screen.invalid_contract"
                             .equals(
-                                    Pipeline.getShaderPackUnavailabilityReasonTranslationKey(
-                                            badContract)),
+                                    ShaderPackRepository
+                                            .getShaderPackUnavailabilityReasonTranslationKey(
+                                                    badContract)),
                     "Unexpected unavailability key for bad contract pack");
-            String detail = Pipeline.getShaderPackUnavailabilityReasonDetail(badContract);
+            String detail =
+                    ShaderPackRepository.getShaderPackUnavailabilityReasonDetail(badContract);
             assertTrue(detail != null && !detail.isBlank(), "Expected contract rejection detail");
 
             assertTrue(
-                    Pipeline.setShaderPack(validExt, true),
+                    Pipeline.setShaderPack(validExt),
                     "Failed to activate valid v1 external pack: "
-                            + Pipeline.getLastShaderPackValidationError());
+                            + ShaderPackRepository.getLastShaderPackValidationError());
             assertTrue(
                     Pipeline.isShaderPackActive(validExt),
                     "Valid v1 external pack not active after selection");
@@ -181,16 +184,16 @@ final class AlgorithmPackContractProbe {
             EntityTakeoverProbe.screenshot(mc, "case-b-valid-ext.png");
 
             assertTrue(
-                    !Pipeline.setShaderPack(badContract, true),
+                    !Pipeline.setShaderPack(badContract),
                     "Bad contract pack must be rejected by setShaderPack");
             assertTrue(
                     Pipeline.isShaderPackActive(validExt),
                     "Active pack changed after bad contract rejection");
 
             assertTrue(
-                    !Pipeline.setShaderPack(badShader, true),
+                    !Pipeline.setShaderPack(badShader),
                     "Bad shader pack must fail native preflight");
-            String err = Pipeline.getLastShaderPackValidationError();
+            String err = ShaderPackRepository.getLastShaderPackValidationError();
             assertTrue(err != null && !err.isBlank(), "Expected native preflight shader error");
             assertTrue(
                     Pipeline.isShaderPackActive(validExt),
@@ -269,7 +272,7 @@ final class AlgorithmPackContractProbe {
             EntityTakeoverProbe.screenshot(mc, "case-b-default-reloaded.png");
 
             assertTrue(
-                    Pipeline.setShaderPack(validExt, true),
+                    Pipeline.setShaderPack(validExt),
                     "Failed to re-select valid external pack for restart check");
             assertTrue(
                     Pipeline.isShaderPackActive(validExt),
@@ -294,7 +297,7 @@ final class AlgorithmPackContractProbe {
     private static void beginDefaultReload(List<Pipeline.ShaderPackChoice> packs, long now) {
         Pipeline.ShaderPackChoice defaultPack = findPack(packs, DEFAULT_PACK_SUFFIX);
         assertTrue(
-                Pipeline.setShaderPack(defaultPack, true),
+                Pipeline.setShaderPack(defaultPack),
                 "Failed to switch back to built-in Default pack");
         assertTrue(
                 Pipeline.isShaderPackActive(defaultPack),
@@ -319,7 +322,7 @@ final class AlgorithmPackContractProbe {
             result.put("caseB_persistedAcrossRestart", true);
 
             assertTrue(
-                    Pipeline.setShaderPack(defaultPack, true),
+                    Pipeline.setShaderPack(defaultPack),
                     "Failed to restore built-in Default pack after restart check");
             step = 1;
             frames = 0;

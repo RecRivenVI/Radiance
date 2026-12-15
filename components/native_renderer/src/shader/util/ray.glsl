@@ -6,8 +6,6 @@
 
 #if defined(VPT_MATERIAL_STATE_BINDING)
 layout(set = 5, binding = VPT_MATERIAL_STATE_BINDING, rgba16f) uniform image2DArray rayMaterialStateImage;
-#elif defined(ADV_MATERIAL_STATE_BINDING)
-layout(set = 5, binding = ADV_MATERIAL_STATE_BINDING, rgba16f) uniform image2DArray rayMaterialStateImage;
 #else
 layout(set = 5, binding = 7, rgba16f) uniform image2DArray rayMaterialStateImage;
 #endif
@@ -28,11 +26,9 @@ const uint rayContinueBit = 1u << 10u;
 const uint rayNoisyBit = 1u << 11u;
 const uint rayLobeShift = 12u;
 const uint rayLobeMask = 0x3u << rayLobeShift;
-const uint raySkipFogBit = 1u << 14u;
+const uint rayFirstGlassReflectionBit = 1u << 14u;
 const uint rayPrimaryEmissionCaptureBit = 1u << 15u;
-const uint rayCaptureSurfaceBit = 1u << 16u;
-const uint raySurfaceCacheWrittenBit = 1u << 17u;
-const uint raySurfaceCacheTargetSecondaryBit = 1u << 18u;
+const uint rayInternalChainBit = 1u << 16u;
 const uint rayIndirectVolumetricCloudBit = 1u << 19u;
 const uint rayReconstructionQueryBit = 1u << 7u;
 bool rayReconstructionQuery(MainRay ray) { return (ray.stateBits & rayReconstructionQueryBit) != 0u; }
@@ -111,6 +107,8 @@ bool rayAdvanceQuery(inout MainRay ray, inout MediumHistory history) {
     uint lobe = rayLobeType(ray);
     if (lobe == 2u) {
         if (!rayCommitMedium(ray, history)) return false;
+    } else if ((ray.stateBits & rayInternalChainBit) != 0u) {
+        ray.stateBits &= ~rayInternalChainBit;
     } else {
         if (rayReflectionCount(ray) >= uint(RADIANCE_REFLECTION_LIMIT)) return false;
         ray.mediumState += 1u << reflectionShift;
@@ -135,6 +133,16 @@ void raySetBounce(inout MainRay ray, uint bounce) {
 
 uint rayBounce(MainRay ray) {
     return (ray.stateBits & rayStepLowMask) | ((ray.mediumState >> pathStepHighShift) << rayStepLowBits);
+}
+
+// A camera inside a thick dielectric can see several mandatory bounces
+// before the first possible exit. Group consecutive TIRs with the first
+// charged reflection, without bypassing Beer attenuation or roulette.
+bool cameraInternalStep(MainRay ray, bool totalReflection, uint limit) {
+    // Leave larger user budgets alone. The overall path-event cap still applies.
+    uint step = rayBounce(ray);
+    return totalReflection && step > 0u && step <= 8u && step + limit <= 12u &&
+        rayMediumDepth(ray) == 1u && rayRefractionCount(ray) == 0u && rayReflectionCount(ray) == 1u;
 }
 
 void raySetStop(inout MainRay ray, bool enabled) {
@@ -167,40 +175,6 @@ bool rayIsNoisy(MainRay ray) {
     return (ray.stateBits & rayNoisyBit) != 0u;
 }
 
-void raySetSkipFog(inout MainRay ray, bool enabled) {
-    ray.stateBits = enabled ? (ray.stateBits | raySkipFogBit) : (ray.stateBits & ~raySkipFogBit);
-}
-
-bool raySkipFog(MainRay ray) {
-    return (ray.stateBits & raySkipFogBit) != 0u;
-}
-
-void raySetCaptureSurface(inout MainRay ray, bool enabled) {
-    ray.stateBits = enabled ? (ray.stateBits | rayCaptureSurfaceBit) : (ray.stateBits & ~rayCaptureSurfaceBit);
-}
-
-bool rayCaptureSurface(MainRay ray) {
-    return (ray.stateBits & rayCaptureSurfaceBit) != 0u;
-}
-
-void raySetSurfaceCacheWritten(inout MainRay ray, bool enabled) {
-    ray.stateBits = enabled ? (ray.stateBits | raySurfaceCacheWrittenBit) :
-                              (ray.stateBits & ~raySurfaceCacheWrittenBit);
-}
-
-bool raySurfaceCacheWritten(MainRay ray) {
-    return (ray.stateBits & raySurfaceCacheWrittenBit) != 0u;
-}
-
-void raySetSurfaceCacheTargetSecondary(inout MainRay ray, bool enabled) {
-    ray.stateBits = enabled ? (ray.stateBits | raySurfaceCacheTargetSecondaryBit) :
-                              (ray.stateBits & ~raySurfaceCacheTargetSecondaryBit);
-}
-
-bool raySurfaceCacheTargetSecondary(MainRay ray) {
-    return (ray.stateBits & raySurfaceCacheTargetSecondaryBit) != 0u;
-}
-
 void raySetIndirectVolumetricCloud(inout MainRay ray, bool enabled) {
     ray.stateBits = enabled ? (ray.stateBits | rayIndirectVolumetricCloudBit) :
                               (ray.stateBits & ~rayIndirectVolumetricCloudBit);
@@ -218,8 +192,23 @@ uint rayLobeType(MainRay ray) {
     return (ray.stateBits & rayLobeMask) >> rayLobeShift;
 }
 
+// The hit overwrites the lobe and PDF. On NV SER, a local predicate kept
+// across reordering can disagree with the originating work entry.
+void rayTagFirstGlassReflection(inout MainRay ray) {
+    if (rayLobeType(ray) == 1u && ray.previousBsdfPdf <= 0.0)
+        ray.stateBits |= rayFirstGlassReflectionBit;
+}
+
+bool rayFirstGlassReflection(MainRay ray, int bounce) {
+    return bounce == 1 && (ray.stateBits & rayFirstGlassReflectionBit) != 0u;
+}
+
 void rayClearMaterial(inout MainRay ray) {
-#if !VPT_SECONDARY_ONLY
+#if VPT_SPARSE_GUIDE_READER
+    ray.lastScatterOrigin = vec3(0);
+    ray.previousBsdfPdf = ray.scatterRoughness = 0.0;
+    ray.pad0 = 0u;
+#elif !VPT_SECONDARY_ONLY
     imageStore(rayMaterialStateImage, rayMaterialStateCoord(0), vec4(0.0));
     imageStore(rayMaterialStateImage, rayMaterialStateCoord(1), vec4(0.0));
     imageStore(rayMaterialStateImage, rayMaterialStateCoord(2), vec4(0.0));
@@ -236,7 +225,15 @@ void rayStoreMaterial(inout MainRay ray,
                        float emission) {
     ray.stateBits &= ~rayCacheTransparentBit;
     if (transmission > 1e-6) ray.stateBits |= rayCacheTransparentBit;
-#if !VPT_SECONDARY_ONLY
+#if VPT_SPARSE_GUIDE_READER
+    // This pipeline never samples a BSDF. Return the three RGBA16F texels
+    // in its unused scatter fields so each guide step avoids a storage-image round trip.
+    ray.lastScatterOrigin = uintBitsToFloat(uvec3(packHalf2x16(albedoValue.xy),
+        packHalf2x16(albedoValue.zw), packHalf2x16(f0.xy)));
+    ray.previousBsdfPdf = uintBitsToFloat(packHalf2x16(vec2(f0.z, roughness)));
+    ray.scatterRoughness = uintBitsToFloat(packHalf2x16(vec2(metallic, transmission)));
+    ray.pad0 = packHalf2x16(vec2(ior, emission));
+#elif !VPT_SECONDARY_ONLY
     if (rayBounce(ray) != 0u && !rayReconstructionQuery(ray)) return;
     imageStore(rayMaterialStateImage, rayMaterialStateCoord(0), albedoValue);
     imageStore(rayMaterialStateImage, rayMaterialStateCoord(1), vec4(f0, roughness));
@@ -244,15 +241,11 @@ void rayStoreMaterial(inout MainRay ray,
 #endif
 }
 
-void rayStoreAux(inout MainRay ray, vec2 aux) {
-    ray.pad0 = packHalf2x16(aux);
-}
-
 // Reuse only the material scratch alpha. Shading keeps the accepted surface opaque;
 // the ray generator reads coverage separately before tracing another branch.
 void rayStoreCoverage(inout MainRay ray, float coverage, bool coverageSurface) {
     ray.stateBits &= ~rayCoverageHitBit;
-#if !VPT_SECONDARY_ONLY
+#if !VPT_SECONDARY_ONLY && !VPT_SPARSE_GUIDE_READER
     if (!rayCoverageCapture(ray) || !coverageSurface) return;
     memoryBarrierImage();
     vec4 albedo = imageLoad(rayMaterialStateImage, rayMaterialStateCoord(0));
@@ -268,26 +261,21 @@ float rayLoadCoverage(MainRay ray) {
     return clamp(imageLoad(rayMaterialStateImage, rayMaterialStateCoord(0)).a, 0.0, 1.0);
 }
 
-vec2 rayLoadAux(MainRay ray) {
-    return unpackHalf2x16(ray.pad0);
-}
-
 MaterialInfo rayLoadMaterial(MainRay ray) {
-    MaterialInfo mat;
+#if VPT_SPARSE_GUIDE_READER
+    uvec3 packed = floatBitsToUint(ray.lastScatterOrigin);
+    vec4 albedoValue = vec4(unpackHalf2x16(packed.x), unpackHalf2x16(packed.y));
+    vec4 f0Roughness = vec4(unpackHalf2x16(packed.z), unpackHalf2x16(floatBitsToUint(ray.previousBsdfPdf)));
+    vec4 materialValues = vec4(unpackHalf2x16(floatBitsToUint(ray.scatterRoughness)), unpackHalf2x16(ray.pad0));
+#else
     memoryBarrierImage();
     vec4 albedoValue = imageLoad(rayMaterialStateImage, rayMaterialStateCoord(0));
     vec4 f0Roughness = imageLoad(rayMaterialStateImage, rayMaterialStateCoord(1));
     vec4 materialValues = imageLoad(rayMaterialStateImage, rayMaterialStateCoord(2));
-
-    mat.albedoValue = albedoValue;
-    if ((ray.stateBits & rayCoverageHitBit) != 0u) mat.albedoValue.a = 1.0;
-    mat.f0 = f0Roughness.rgb;
-    mat.roughness = f0Roughness.a;
-    mat.metallic = materialValues.x;
-    mat.transmission = materialValues.y;
-    mat.ior = materialValues.z;
-    mat.emission = materialValues.w;
-    return mat;
+    if ((ray.stateBits & rayCoverageHitBit) != 0u) albedoValue.a = 1.0;
+#endif
+    return MaterialInfo(albedoValue, f0Roughness.rgb, f0Roughness.a,
+        materialValues.x, materialValues.y, materialValues.z, materialValues.w);
 }
 
 #endif

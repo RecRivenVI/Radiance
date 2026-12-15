@@ -4,6 +4,10 @@
 
 namespace vk {
 class Device;
+struct TimelineWait {
+    VkSemaphore semaphore = VK_NULL_HANDLE;
+    uint64_t value = 0;
+};
 
 class Semaphore : public SharedObject<Semaphore> {
   public:

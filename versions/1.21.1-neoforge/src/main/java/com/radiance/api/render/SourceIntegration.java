@@ -4,7 +4,7 @@ import com.mojang.blaze3d.vertex.ByteBufferBuilder;
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.blaze3d.vertex.VertexConsumer;
 import com.mojang.blaze3d.vertex.VertexFormat;
-import com.radiance.client.texture.TextureTasks;
+import com.radiance.render.contract.TextureHandle;
 import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
 import java.util.SortedSet;
 import net.minecraft.client.Camera;
@@ -116,10 +116,6 @@ public interface SourceIntegration {
             return null;
         }
 
-        default void sleepingPose(
-                net.minecraft.world.entity.LivingEntity entity,
-                com.mojang.blaze3d.vertex.PoseStack pose) {}
-
         default Quaternionf nameOrientation(Entity entity, float partialTick, Quaternionf camera) {
             return camera;
         }
@@ -153,12 +149,8 @@ public interface SourceIntegration {
                 BlockEntityRenderDispatcher dispatcher,
                 Long2ObjectMap<SortedSet<BlockDestructionProgress>> breakingProgressions,
                 float partialTick) {
-            for (var source : RenderPlatform.sources()) {
-                if (source == this && source instanceof World world) {
-                    world.blockEntities(level, camera, dispatcher, partialTick);
-                    return;
-                }
-            }
+            if (this instanceof World world)
+                world.blockEntities(level, camera, dispatcher, partialTick);
         }
 
         default BlockTransform blockTransform(ClientLevel level, BlockPos pos, float partialTick) {
@@ -180,22 +172,12 @@ public interface SourceIntegration {
             Quaternionf orientation,
             boolean rotatesModel,
             com.radiance.render.contract.LineContract.SourceKey lineSource,
-            RenderSpace.Placement placement) {
-        public EntityTransform(
-                Vector3d position,
-                Quaternionf orientation,
-                boolean rotatesModel,
-                com.radiance.render.contract.LineContract.SourceKey lineSource) {
-            this(position, orientation, rotatesModel, lineSource, null);
-        }
-    }
+            RenderSpace.Placement placement) {}
 
     interface Outline extends AutoCloseable {
         Camera camera();
 
         Quaternionf orientation();
-
-        Vec3 localCameraPosition();
 
         Vector3d worldPosition();
 
@@ -293,11 +275,11 @@ public interface SourceIntegration {
     }
 
     interface Textures extends SourceIntegration {
-        default void atlas(TextureTasks.Owner owner, int width, int height) {}
+        default void atlas(TextureHandle owner, int width, int height) {}
 
         /** The address is a borrowed CPU upload span owned by TextureTasks, never a GPU address. */
         default void upload(
-                TextureTasks.Owner owner,
+                TextureHandle owner,
                 int level,
                 long address,
                 int sourceWidth,

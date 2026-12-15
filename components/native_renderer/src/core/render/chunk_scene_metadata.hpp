@@ -32,8 +32,9 @@ struct ChunkBlasPartition {
 struct ChunkSceneKey {
     int64_t version = -1;
     uint32_t count = 0;
-    std::array<const void *, 14> resources{};
-    uint32_t partitionCount = 0;
+    // Publication invalidates the cache before replacing any partition list.
+    // The immutable snapshot owns every partition; the key has no fixed BLAS cap.
+    std::array<const void *, 11> resources{};
     bool operator==(const ChunkSceneKey &) const = default;
 };
 
@@ -65,7 +66,7 @@ struct ChunkSceneMetadata {
     std::shared_ptr<void> owner;
     std::shared_ptr<const medium::Mesh> mediumMesh;
     uint64_t retainedBytes = 0;
-    std::array<std::pair<const void *, uint64_t>, 8> memoryFootprint{};
+    std::vector<std::pair<const void *, uint64_t>> memoryFootprint;
     faces::ModelRules faces;
     std::vector<Partition> partitions;
     std::vector<hitgroups::Id> groups;

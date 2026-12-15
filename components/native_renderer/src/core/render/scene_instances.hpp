@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <algorithm>
 #include <optional>
 #include <string>
 #include <span>
@@ -11,12 +12,16 @@
 namespace mcvr::scene {
 // Source lifetime and view selection are independent. Owners survive an empty visible selection.
 template <class Record>
-class InstanceStore {
+class PersistentInstanceEngine {
     std::unordered_map<uint64_t, Record> records_;
+    uint64_t orderRevision_ = 1;
+    mutable uint64_t acceptedOrderRevision_ = 0, orderRebuilds_ = 0;
+    mutable std::vector<const Record *> ordered_;
 
   public:
-    void put(uint64_t id, Record record) {
+    void put(uint64_t id, Record record, bool orderChanged = true) {
         if (!id) throw std::invalid_argument("Zero scene instance identity");
+        if (orderChanged || !records_.contains(id)) ++orderRevision_;
         records_.insert_or_assign(id, std::move(record));
     }
     const Record &at(uint64_t id) const {
@@ -34,10 +39,34 @@ class InstanceStore {
     std::optional<Record> remove(uint64_t id) {
         auto node = records_.extract(id);
         if (node.empty()) return std::nullopt;
+        ++orderRevision_;
         return std::move(node.mapped());
     }
     void clear() {
+        if (!records_.empty()) ++orderRevision_;
         records_.clear();
+        ordered_.clear();
+    }
+    uint64_t orderRevision() const {
+        return orderRevision_;
+    }
+    const auto &records() const {
+        return records_;
+    }
+    template <class Compare>
+    const std::vector<const Record *> &ordered(Compare compare) const {
+        if (acceptedOrderRevision_ != orderRevision_) {
+            ordered_.clear();
+            ordered_.reserve(records_.size());
+            for (const auto &[id, record] : records_) ordered_.push_back(&record);
+            std::sort(ordered_.begin(), ordered_.end(), [&](const auto *a, const auto *b) { return compare(*a, *b); });
+            acceptedOrderRevision_ = orderRevision_;
+            ++orderRebuilds_;
+        }
+        return ordered_;
+    }
+    uint64_t orderRebuilds() const {
+        return orderRebuilds_;
     }
     size_t size() const {
         return records_.size();
@@ -122,7 +151,7 @@ class RetainedSelections {
         resolvedRows_ = 0;
     }
     template <class Visit>
-    void eachGroup(const InstanceStore<Record> &store, Visit &&visit) {
+    void eachGroup(const PersistentInstanceEngine<Record> &store, Visit &&visit) {
         resolvedRows_ = 0;
         for (auto &[key, group] : groups_) {
             if (group.dirty) {
@@ -139,7 +168,7 @@ class RetainedSelections {
     }
     // Visits each member that still has an accepted version. Returns the visited count.
     template <class Visit>
-    size_t each(const InstanceStore<Record> &store, Visit &&visit) {
+    size_t each(const PersistentInstanceEngine<Record> &store, Visit &&visit) {
         size_t visited = 0;
         eachGroup(store, [&](auto records, auto &) {
             for (const auto *record : records) visit(*record);

@@ -5,8 +5,10 @@
 
 #include <memory>
 #include <mutex>
+#include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace vk {
 class Instance;
@@ -28,6 +30,17 @@ class Device : public SharedObject<Device> {
     std::mutex &secondaryQueueMutex() {
         return secondaryQueueMutex_;
     }
+    std::mutex &mainQueueMutex() {
+        return mainQueueMutex_;
+    }
+    // Every owned submission signals this queue's monotonic completion clock.
+    // Acquire/present remain binary semaphores at the swapchain boundary.
+    VkSemaphore submissionTimeline(VkQueue queue) const;
+    VkResult completedSubmission(VkQueue queue, uint64_t &value);
+    VkResult waitSubmission(VkQueue queue, uint64_t value, uint64_t timeout = UINT64_MAX);
+    VkResult
+    submit(VkQueue queue, uint32_t count, const VkSubmitInfo *submits, VkFence fence, uint64_t *serial = nullptr);
+    void collectUploadRetentions(VkQueue queue);
 
     VkResult createGraphicsPipelines(uint32_t count,
                                      const VkGraphicsPipelineCreateInfo *createInfos,
@@ -57,6 +70,14 @@ class Device : public SharedObject<Device> {
     bool hasExtendedDynamicState2LogicOp() const;
     bool hasTessellation() const {
         return tessellation_;
+    }
+    VkPipelineStageFlags2 imageShaderStages() const {
+        return VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+               (rayTracing_ ? VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR : 0) |
+               (tessellation_ ? VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |
+                                    VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT :
+                                0);
     }
     bool hasMemoryBudget() const {
         return memoryBudget_;
@@ -100,10 +121,25 @@ class Device : public SharedObject<Device> {
     VkQueue mainQueue_ = VK_NULL_HANDLE;
     VkQueue secondaryQueue_ = VK_NULL_HANDLE;
     std::mutex secondaryQueueMutex_;
+    std::mutex mainQueueMutex_;
+    struct UploadRetention {
+        uint64_t serial;
+        std::shared_ptr<void> owner;
+    };
+    struct QueueCompletion {
+        VkSemaphore timeline = VK_NULL_HANDLE;
+        uint64_t serial = 0;
+        std::vector<UploadRetention> uploads;
+    };
+    QueueCompletion mainCompletion_, secondaryCompletion_;
+    QueueCompletion &completion(VkQueue queue);
+    const QueueCompletion &completion(VkQueue queue) const;
+    void collectUploadRetentions(QueueCompletion &queue);
     std::unique_ptr<PipelineCache> pipelineCache_;
 
     bool extendedDynamicState2LogicOp_ = false;
     bool tessellation_ = false;
+    bool rayTracing_ = false;
     bool memoryBudget_ = false;
     bool pipelineExecutableStats_ = false;
     uint32_t rayReorderMode_ = 0;

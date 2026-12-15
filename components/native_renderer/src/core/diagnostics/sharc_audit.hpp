@@ -100,6 +100,10 @@ struct SharcAudit {
             histogram(RADIANCE_AUDIT_CACHE_FOOTPRINT_BOUNCES, "transport.cache.footprint-rejects");
             result[RADIANCE_AUDIT_FIRST_CACHE_DISABLED] = "transport.secondary.first-cache-disabled";
             result[RADIANCE_AUDIT_FIRST_CACHE_ENABLED] = "transport.secondary.first-cache-enabled";
+            result[RADIANCE_AUDIT_FIRST_RETURNS] = "transport.secondary.first-returns";
+            result[RADIANCE_AUDIT_FIRST_GLASS_REFLECTIONS] = "transport.secondary.first-glass-reflections";
+            result[RADIANCE_AUDIT_FIRST_GLASS_MISMATCHES] = "transport.secondary.first-glass-mismatches";
+            result[RADIANCE_AUDIT_FIRST_PIXEL_MISMATCHES] = "transport.secondary.first-pixel-mismatches";
             return result;
         }();
         return names;
@@ -138,7 +142,8 @@ struct SharcAudit {
               .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
               .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT,
               .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT}});
-        vkCmdSetEvent(commands->vkCommandBuffer(), completed, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+        vkCmdSetEvent(commands->vkCommandBuffer(), completed,
+                      VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
         sealed = true;
     }
     ~SharcAudit() noexcept {

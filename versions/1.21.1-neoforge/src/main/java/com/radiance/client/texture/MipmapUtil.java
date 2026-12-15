@@ -18,58 +18,7 @@ public class MipmapUtil {
 
     private MipmapUtil() {}
 
-    // straight forward, need speed up
-    public static NativeImage getSpecificMipmapLevelImage(NativeImage original, int targetLevel) {
-        if (targetLevel == 0) {
-            NativeImage ret =
-                    new NativeImage(
-                            original.format(), original.getWidth(), original.getHeight(), false);
-            ret.copyFrom(original);
-            return ret;
-        }
-
-        NativeImage currentSource = original;
-        boolean bl = hasAlpha(original);
-
-        boolean close = false;
-
-        for (int i = 1; i <= targetLevel; i++) {
-            int newWidth = currentSource.getWidth() >> 1;
-            int newHeight = currentSource.getHeight() >> 1;
-
-            if (newWidth == 0 || newHeight == 0) {
-                break;
-            }
-
-            NativeImage nextLevel =
-                    new NativeImage(currentSource.format(), newWidth, newHeight, false);
-
-            for (int x = 0; x < newWidth; x++) {
-                for (int y = 0; y < newHeight; y++) {
-                    nextLevel.setPixelRGBA(
-                            x,
-                            y,
-                            blend(
-                                    currentSource.getPixelRGBA(x * 2, y * 2),
-                                    currentSource.getPixelRGBA(x * 2 + 1, y * 2),
-                                    currentSource.getPixelRGBA(x * 2, y * 2 + 1),
-                                    currentSource.getPixelRGBA(x * 2 + 1, y * 2 + 1),
-                                    bl));
-                }
-            }
-
-            if (close) {
-                currentSource.close();
-            }
-
-            currentSource = nextLevel;
-            close = true;
-        }
-
-        return currentSource;
-    }
-
-    public static NativeImage[] buildMipmapChain(
+    static NativeImage[] buildMipmapChain(
             NativeImage original, AuxiliaryTextures texture, NativeImage base) {
         int maxLevel = 0;
         int width = original.getWidth();
@@ -87,57 +36,62 @@ public class MipmapUtil {
         int[] pixels = new int[4];
         int[] weights = {1, 1, 1, 1};
 
-        for (int level = 1; level <= maxLevel; level++) {
-            NativeImage previous = levels[level - 1];
-            NativeImage next =
-                    new NativeImage(
-                            previous.format(),
-                            previous.getWidth() >> 1,
-                            previous.getHeight() >> 1,
-                            false);
-            int[] nextCoverage =
-                    coverage == null ? null : new int[next.getWidth() * next.getHeight()];
+        try {
+            for (int level = 1; level <= maxLevel; level++) {
+                NativeImage previous = levels[level - 1];
+                NativeImage next =
+                        new NativeImage(
+                                previous.format(),
+                                previous.getWidth() >> 1,
+                                previous.getHeight() >> 1,
+                                false);
+                levels[level] = next;
+                int[] nextCoverage =
+                        coverage == null ? null : new int[next.getWidth() * next.getHeight()];
 
-            for (int x = 0; x < next.getWidth(); x++) {
                 for (int y = 0; y < next.getHeight(); y++) {
-                    int a = previous.getPixelRGBA(x * 2, y * 2);
-                    int b = previous.getPixelRGBA(x * 2 + 1, y * 2);
-                    int c = previous.getPixelRGBA(x * 2, y * 2 + 1);
-                    int d = previous.getPixelRGBA(x * 2 + 1, y * 2 + 1);
-                    int pixel;
-                    if (coverage != null) {
-                        pixels[0] = a;
-                        pixels[1] = b;
-                        pixels[2] = c;
-                        pixels[3] = d;
-                        int start = y * 2 * previous.getWidth() + x * 2;
-                        weights[0] = coverage[start];
-                        weights[1] = coverage[start + 1];
-                        weights[2] = coverage[start + previous.getWidth()];
-                        weights[3] = coverage[start + previous.getWidth() + 1];
-                        int total = weights[0] + weights[1] + weights[2] + weights[3];
-                        nextCoverage[y * next.getWidth() + x] = total;
-                        pixel =
-                                total == 0
-                                        ? a
-                                        : blendCoveredMaterial(pixels, weights, total, texture);
-                    } else {
-                        pixel =
-                                switch (texture) {
-                                    case NORMAL -> blendNormalMap(a, b, c, d);
-                                    case SPECULAR -> blendSpecularMap(a, b, c, d);
-                                    case FLAG -> blend(a, b, c, d, hasAlpha);
-                                };
+                    for (int x = 0; x < next.getWidth(); x++) {
+                        int a = previous.getPixelRGBA(x * 2, y * 2);
+                        int b = previous.getPixelRGBA(x * 2 + 1, y * 2);
+                        int c = previous.getPixelRGBA(x * 2, y * 2 + 1);
+                        int d = previous.getPixelRGBA(x * 2 + 1, y * 2 + 1);
+                        int pixel;
+                        if (coverage != null) {
+                            pixels[0] = a;
+                            pixels[1] = b;
+                            pixels[2] = c;
+                            pixels[3] = d;
+                            int start = y * 2 * previous.getWidth() + x * 2;
+                            weights[0] = coverage[start];
+                            weights[1] = coverage[start + 1];
+                            weights[2] = coverage[start + previous.getWidth()];
+                            weights[3] = coverage[start + previous.getWidth() + 1];
+                            int total = weights[0] + weights[1] + weights[2] + weights[3];
+                            nextCoverage[y * next.getWidth() + x] = total;
+                            pixel =
+                                    total == 0
+                                            ? a
+                                            : blendCoveredMaterial(pixels, weights, total, texture);
+                        } else {
+                            pixel =
+                                    switch (texture) {
+                                        case NORMAL -> blendNormalMap(a, b, c, d);
+                                        case SPECULAR -> blendSpecularMap(a, b, c, d);
+                                        case FLAG -> blend(a, b, c, d, hasAlpha);
+                                    };
+                        }
+                        next.setPixelRGBA(x, y, pixel);
                     }
-                    next.setPixelRGBA(x, y, pixel);
                 }
+
+                coverage = nextCoverage;
             }
 
-            levels[level] = next;
-            coverage = nextCoverage;
+            return levels;
+        } catch (RuntimeException | Error failure) {
+            for (int i = 1; i < levels.length && levels[i] != null; i++) levels[i].close();
+            throw failure;
         }
-
-        return levels;
     }
 
     static void filterMetalRoughness(NativeImage[] specular, NativeImage normal, NativeImage base) {
@@ -387,50 +341,7 @@ public class MipmapUtil {
                 / 4;
     }
 
-    public static NativeImage[] getMipmapLevelsImages(NativeImage[] originals, int mipmap) {
-        if (mipmap + 1 <= originals.length) {
-            return originals;
-        } else {
-            NativeImage[] nativeImages = new NativeImage[mipmap + 1];
-            nativeImages[0] = originals[0];
-            boolean bl = hasAlpha(nativeImages[0]);
-
-            for (int i = 1; i <= mipmap; i++) {
-                if (i < originals.length) {
-                    nativeImages[i] = originals[i];
-                } else {
-                    NativeImage nativeImage = nativeImages[i - 1];
-                    NativeImage nativeImage2 =
-                            new NativeImage(
-                                    nativeImage.getWidth() >> 1,
-                                    nativeImage.getHeight() >> 1,
-                                    false);
-                    int j = nativeImage2.getWidth();
-                    int k = nativeImage2.getHeight();
-
-                    for (int l = 0; l < j; l++) {
-                        for (int m = 0; m < k; m++) {
-                            nativeImage2.setPixelRGBA(
-                                    l,
-                                    m,
-                                    blend(
-                                            nativeImage.getPixelRGBA(l * 2, m * 2),
-                                            nativeImage.getPixelRGBA(l * 2 + 1, m * 2),
-                                            nativeImage.getPixelRGBA(l * 2, m * 2 + 1),
-                                            nativeImage.getPixelRGBA(l * 2 + 1, m * 2 + 1),
-                                            bl));
-                        }
-                    }
-
-                    nativeImages[i] = nativeImage2;
-                }
-            }
-
-            return nativeImages;
-        }
-    }
-
-    public static boolean hasAlpha(NativeImage image) {
+    private static boolean hasAlpha(NativeImage image) {
         for (int i = 0; i < image.getWidth(); i++) {
             for (int j = 0; j < image.getHeight(); j++) {
                 if (ARGB.alpha(image.getPixelRGBA(i, j)) == 0) {
@@ -442,7 +353,7 @@ public class MipmapUtil {
         return false;
     }
 
-    public static int blend(int one, int two, int three, int four, boolean checkAlpha) {
+    private static int blend(int one, int two, int three, int four, boolean checkAlpha) {
         float a1 = getColorFraction(one >> 24),
                 r1 = getColorFraction(one >> 16),
                 g1 = getColorFraction(one >> 8),
@@ -489,7 +400,7 @@ public class MipmapUtil {
         return ARGB.color(resA, resR, resG, resB);
     }
 
-    public static int getColorComponent(int one, int two, int three, int four, int bits) {
+    private static int getColorComponent(int one, int two, int three, int four, int bits) {
         float f = getColorFraction(one >> bits);
         float g = getColorFraction(two >> bits);
         float h = getColorFraction(three >> bits);
@@ -498,7 +409,7 @@ public class MipmapUtil {
         return (int) (j * 255.0);
     }
 
-    public static float getColorFraction(int value) {
+    private static float getColorFraction(int value) {
         return COLOR_FRACTIONS[value & 0xFF];
     }
 }

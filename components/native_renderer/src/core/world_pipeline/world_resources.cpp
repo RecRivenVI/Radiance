@@ -1,3 +1,5 @@
+#include "core/vulkan/image_sync.hpp"
+#include "core/vulkan/image_sync.hpp"
 #include "core/world_pipeline/world_resources.hpp"
 
 #include "core/diagnostics/audit_sink.hpp"
@@ -238,13 +240,12 @@ RtPassPipelineInstance buildRtPassPipeline(const std::shared_ptr<Framework> &fra
 
     const uint32_t missCount = static_cast<uint32_t>(config.missShaders.size());
     const uint32_t hitCount = static_cast<uint32_t>(config.hitGroups.size());
-    const auto layout = mcvr::hitgroups::ResolvedLayout::shared(
-        result.hitGroupNameToIndex, result.fallbackHitGroupIndex, result.shadowHitGroupIndex);
-    result.hitGroupLayouts.assign(config.frameCount, layout);
-    // Each slot owns its region and accepted layout snapshot; the immutable
-    // physical versions and packed blocks belong to the shared pipeline cache.
+    mcvr::hitgroups::Palette palette;
+    for (const auto &name : config.hitPalette) palette.add(name);
+    const auto paired =
+        palette.records(result.hitGroupNameToIndex, result.fallbackHitGroupIndex, result.shadowHitGroupIndex);
     const auto sbt = vk::SBT::create(framework->physicalDevice(), device, framework->vma(), result.pipeline, missCount,
-                                     hitCount, config.frameCount);
+                                     hitCount, config.frameCount, paired);
     for (uint32_t f = 0; f < config.frameCount; ++f) result.sbts.push_back(f == 0 ? sbt : sbt->recordingView());
     return result;
 }
@@ -300,7 +301,7 @@ bool WorldResources::setOrCreateOutputImages(std::vector<std::shared_ptr<vk::Dev
     // out.
     constexpr uint32_t lobeColours = 0xfu << 8;
     constexpr uint32_t opticalGuides = 0x3fu << 15;
-    uint32_t optional = lobeColours;
+    uint32_t optional = lobeColours | (1u << 13);
     if (options.volumetricCloudTemporalActive()) { optional &= ~(1u << 11); }
 
     uint32_t width = 0;
@@ -901,18 +902,7 @@ void WorldResources::bindFrameInputs(StageFrameContext &frame,
     auto *ubo = static_cast<vk::Data::WorldUBO *>(worldUniform->mappedPtr());
     ubo->chunkStorageSectionPos.w = 0;
 
-    static const bool sparseReadback = [] {
-        const auto *value = std::getenv("RADIANCE_NRD_SPARSE_OPTICS_READBACK");
-        return value != nullptr && std::string_view(value) == "1";
-    }();
-    const bool captureOutputs = mcvr::audit::enabled(MCVR_AUDIT_CAPTURE);
     ubo->cameraEffectTextureIDs.w = 0;
-    if (!SceneRecordingScope::active() && (!captureOutputs || sparseReadback) && options.sharcDebugMode == 0) {
-        if (const auto nrd = sparseOpticalConsumer_.lock()) {
-            const uint32_t view = pipeline->viewForSlot(frameIndex);
-            ubo->cameraEffectTextureIDs.w = nrd->specularSamplePhase(view, glm::dvec3(ubo->cameraPos));
-        }
-    }
     worldUniform->flush();
 
     table->useExternalSet(0, snapshot->textures, 0);
@@ -983,19 +973,10 @@ void WorldResources::bindFrameInputs(StageFrameContext &frame,
         for (uint32_t i = 0; i < kGuideImageCount; ++i) {
             if ((outputWriteMask_ & (1u << (15u + i))) == 0) { continue; }
             auto &image = outputs_[15u + i][frameIndex];
-            cmd->barriersBufferImage({},
-                                     {{
-                                         .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                                         .srcAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-                                         .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-                                         .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                                         .oldLayout = image->imageLayout(),
-                                         .newLayout = VK_IMAGE_LAYOUT_GENERAL,
-                                         .srcQueueFamilyIndex = queueIndex,
-                                         .dstQueueFamilyIndex = queueIndex,
-                                         .image = image,
-                                         .subresourceRange = vk::wholeColorSubresourceRange,
-                                     }});
+            cmd->barriersBufferImage(
+                {}, {vk::imageBarrierFrom(image, image->imageLayout(), VK_IMAGE_LAYOUT_GENERAL,
+                                          VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                                          vk::wholeColorSubresourceRange)});
             image->imageLayout() = VK_IMAGE_LAYOUT_GENERAL;
             VkClearColorValue zero{};
             vkCmdClearColorImage(cmd->vkCommandBuffer(), image->vkImage(), VK_IMAGE_LAYOUT_GENERAL, &zero, 1,
@@ -1024,7 +1005,9 @@ void WorldResources::bindFrameInputs(StageFrameContext &frame,
     };
     std::vector<uint32_t> words(3);
     std::memcpy(words.data(), floatValues.data(), sizeof(floatValues));
-    vk::recordInlineUpdate(cmd->vkCommandBuffer(), executionBuffers_[frameIndex]->vkBuffer(), words);
+    vk::recordInlineUpdate(cmd->vkCommandBuffer(), executionBuffers_[frameIndex]->vkBuffer(), words,
+                           VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                           VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
     cmd->barriersBufferImage(
         {{
             .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
@@ -1085,101 +1068,60 @@ void WorldResources::resetGuideWork(const StageFrameContext &frame) const {
 }
 
 void WorldResources::transition(const StageFrameContext &frame,
-                                const std::vector<WorldResourceId> &reads,
-                                const std::vector<WorldResourceId> &writes,
-                                std::optional<WorldResourceId> fullscreenTarget) const {
-    const uint32_t frameIndex = frame.frameIndex;
-    const uint32_t queueIndex = frame.mainQueueIndex;
-
-    std::unordered_map<WorldResourceId, VkImageLayout> desiredImageLayouts;
-    bool readGuideBuffer = false;
-    bool writeGuideBuffer = false;
-
-    auto isImportedOrSampledOnly = [](WorldResourceId id) {
+                                std::span<const WorldResourceId> reads,
+                                std::span<const WorldResourceId> writes,
+                                std::optional<WorldResourceId> fullscreenTarget,
+                                VkPipelineStageFlags2 consumer) const {
+    constexpr size_t count = size_t(WorldResourceId::GuideInputBuffer) + 1;
+    std::array<std::optional<VkImageLayout>, count> layouts{};
+    std::array<VkAccessFlags2, count> accesses{};
+    auto sampledOnly = [](WorldResourceId id) {
         return id == WorldResourceId::SkyCube || id == WorldResourceId::CloudBasicNoise ||
                id == WorldResourceId::CloudDetailNoise || id == WorldResourceId::CloudWeather ||
                id == WorldResourceId::CloudCurl || id == WorldResourceId::CloudCoverageNoise;
     };
-
+    if (fullscreenTarget) consumer = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
     for (const auto id : reads) {
-        if (id == WorldResourceId::GuideInputBuffer) {
-            readGuideBuffer = true;
-            continue;
-        }
-        desiredImageLayouts[id] =
-            isImportedOrSampledOnly(id) ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+        const auto index = size_t(id);
+        layouts.at(index) = sampledOnly(id) ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+        accesses[index] |= sampledOnly(id) ? VK_ACCESS_2_SHADER_SAMPLED_READ_BIT : VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
     }
     for (const auto id : writes) {
+        layouts.at(size_t(id)) = VK_IMAGE_LAYOUT_GENERAL;
+        accesses[size_t(id)] |= VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+    }
+    if (fullscreenTarget) layouts.at(size_t(*fullscreenTarget)) = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    std::array<vk::CommandBuffer::ImageMemoryBarrier, count> images{};
+    std::array<vk::CommandBuffer::BufferMemoryBarrier, 1> buffers{};
+    size_t imageCount = 0, bufferCount = 0;
+    for (size_t index = 0; index < count; ++index) {
+        if (!layouts[index]) continue;
+        const auto id = WorldResourceId(index);
         if (id == WorldResourceId::GuideInputBuffer) {
-            writeGuideBuffer = true;
+            if (guideInputBuffer_)
+                buffers[bufferCount++] = {.srcStageMask = VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR |
+                                                          VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                                          .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+                                                           VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                                          .dstStageMask = consumer,
+                                          .dstAccessMask = accesses[index],
+                                          .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                          .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                          .buffer = guideInputBuffer_};
             continue;
         }
-        desiredImageLayouts[id] = VK_IMAGE_LAYOUT_GENERAL;
+        auto image = imageFor(id, frame.frameIndex);
+        if (!image || isPlaceholderImage(frame.frameIndex, image)) continue;
+        const auto color = *layouts[index] == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        images[imageCount++] = vk::imageBarrier(
+            image, *layouts[index], color ? VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT : consumer,
+            color ? VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT : accesses[index],
+            image->fullSubresourceRange());
+        image->imageLayout() = *layouts[index];
     }
-    if (fullscreenTarget.has_value()) {
-        desiredImageLayouts[*fullscreenTarget] = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    }
-
-    std::vector<vk::CommandBuffer::ImageMemoryBarrier> imageBarriers;
-    std::vector<vk::CommandBuffer::BufferMemoryBarrier> bufferBarriers;
-
-    for (const auto &[id, newLayout] : desiredImageLayouts) {
-        auto image = imageFor(id, frameIndex);
-        if (image == nullptr || isPlaceholderImage(frameIndex, image)) { continue; }
-
-        VkPipelineStageFlags2 dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
-                                             VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR |
-                                             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-        VkAccessFlags2 dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
-        if (newLayout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
-            dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
-            dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
-        } else if (newLayout == VK_IMAGE_LAYOUT_GENERAL) {
-            dstStageMask |= VK_PIPELINE_STAGE_2_TRANSFER_BIT;
-            dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
-        }
-
-        imageBarriers.push_back({
-            .srcStageMask = image->imageLayout() == VK_IMAGE_LAYOUT_UNDEFINED ?
-                                VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT :
-                                VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT |
-                                    VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR |
-                                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
-                                    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-            .srcAccessMask = image->imageLayout() == VK_IMAGE_LAYOUT_UNDEFINED ?
-                                 0 :
-                                 VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-            .dstStageMask = dstStageMask,
-            .dstAccessMask = dstAccessMask,
-            .oldLayout = image->imageLayout(),
-            .newLayout = newLayout,
-            .srcQueueFamilyIndex = queueIndex,
-            .dstQueueFamilyIndex = queueIndex,
-            .image = image,
-            .subresourceRange = image->fullSubresourceRange(),
-        });
-        image->imageLayout() = newLayout;
-    }
-
-    if ((readGuideBuffer || writeGuideBuffer) && guideInputBuffer_ != nullptr) {
-        bufferBarriers.push_back({
-            .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
-                            VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
-                            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-            .srcAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-            .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR |
-                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-            .dstAccessMask = writeGuideBuffer ? (VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT) :
-                                                VK_ACCESS_2_SHADER_READ_BIT,
-            .srcQueueFamilyIndex = queueIndex,
-            .dstQueueFamilyIndex = queueIndex,
-            .buffer = guideInputBuffer_,
-        });
-    }
-
-    if (!bufferBarriers.empty() || !imageBarriers.empty()) {
-        frame.commandBuffer->barriersBufferImage(bufferBarriers, imageBarriers);
-    }
+    if (bufferCount || imageCount)
+        frame.commandBuffer->barriersBufferImageSpan(std::span(buffers).first(bufferCount),
+                                                     std::span(images).first(imageCount));
 }
 
 std::string

@@ -1,7 +1,7 @@
 package com.radiance.api.render;
 
 import com.radiance.client.proxy.vulkan.TextureProxy;
-import com.radiance.client.texture.TextureTasks;
+import com.radiance.render.contract.TextureHandle;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.List;
@@ -9,14 +9,14 @@ import org.lwjgl.system.MemoryUtil;
 
 /** Bounded texture-layer/plane programs. All image dependencies retain source generations. */
 public final class LayeredWorldMaterial implements AutoCloseable {
-    public static final int BYTES = 112;
+    private static final int BYTES = 112;
     private final RenderResources.Texture identity =
             RenderResources.rgba8(
                     1, 1, 1, RenderResources.Sampling.NEAREST, RenderResources.Sampling.NEAREST);
     private final ByteBuffer data = MemoryUtil.memCalloc(BYTES).order(ByteOrder.nativeOrder());
     private byte[] accepted;
-    private List<TextureTasks.Owner> dependencies = List.of();
-    private List<TextureTasks.Owner> acceptedDependencies = List.of();
+    private List<TextureHandle> dependencies = List.of();
+    private List<TextureHandle> acceptedDependencies = List.of();
     private boolean closed;
 
     public LayeredWorldMaterial() {
@@ -25,20 +25,20 @@ public final class LayeredWorldMaterial implements AutoCloseable {
         uv(1, 1, 0, 0, 0, 0);
     }
 
-    public TextureTasks.Owner owner() {
+    public TextureHandle owner() {
         requireLive();
         return identity.owner();
     }
 
     public LayeredWorldMaterial images(
-            TextureTasks.Owner base,
-            TextureTasks.Owner detail,
-            TextureTasks.Owner depth,
-            TextureTasks.Owner strength,
-            TextureTasks.Owner palette) {
+            TextureHandle base,
+            TextureHandle detail,
+            TextureHandle depth,
+            TextureHandle strength,
+            TextureHandle palette) {
         requireLive();
-        TextureTasks.Owner[] inputs = {base, detail, depth, strength, palette};
-        java.util.ArrayList<TextureTasks.Owner> all = new java.util.ArrayList<>();
+        TextureHandle[] inputs = {base, detail, depth, strength, palette};
+        java.util.ArrayList<TextureHandle> all = new java.util.ArrayList<>();
         all.add(identity.owner());
         for (int i = 0; i < inputs.length; i++) {
             data.putInt(i < 4 ? i * 4 : 24, inputs[i] == null ? -1 : inputs[i].id());
@@ -130,8 +130,8 @@ public final class LayeredWorldMaterial implements AutoCloseable {
      * cache union cannot also carry vertex BRDF normals or an overlay.
      */
     public LayeredWorldMaterial colourField(
-            TextureTasks.Owner base,
-            TextureTasks.Owner field,
+            TextureHandle base,
+            TextureHandle field,
             float hue,
             float saturationPower,
             float valuePower,

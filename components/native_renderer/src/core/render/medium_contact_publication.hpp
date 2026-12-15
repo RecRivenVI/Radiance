@@ -2,6 +2,7 @@
 #include "core/render/medium_contact_scene.hpp"
 #include "common/medium_contact_flags.hpp"
 #include <cstring>
+#include <deque>
 #include <cstdlib>
 #include <span>
 #include <string_view>
@@ -32,6 +33,9 @@ class ContactPublication {
     };
     std::vector<Version> versions_;
     std::set<uint32_t> proofOwners_;
+    using ProofSnapshot = std::vector<std::shared_ptr<Buffer>>;
+    std::shared_ptr<const ProofSnapshot> proofSnapshot_ = std::make_shared<const ProofSnapshot>();
+    uint64_t proofBytes_ = 0;
     uint64_t filterCapacity_ = 0;
     bool previousUnbounded_ = false;
 
@@ -124,33 +128,177 @@ class ContactPublication {
     };
     std::unordered_map<const void *, StaticPage> staticPages_;
     uint64_t staticFrame_ = 0;
-    std::string_view mode_ = "0";
-    std::vector<std::shared_ptr<Buffer>> retiredDirectories_;
+    bool verify_ = false;
+    struct DirectoryVersion {
+        std::shared_ptr<Buffer> buffer;
+        uint64_t revision;
+        size_t rows;
+    };
+    struct DirectoryChange {
+        Range range;
+        size_t beforeOffset, beforeCount;
+    };
+    struct DirectoryDelta {
+        uint64_t revision;
+        std::vector<DirectoryChange> changes;
+        std::vector<Filter> before;
+    };
+    std::vector<Filter> directoryContent_;
+    std::vector<DirectoryVersion> retiredDirectories_;
+    std::deque<DirectoryDelta> directoryDeltas_;
+    std::vector<uint64_t> priorLookup_;
+    uint32_t priorLookupEpoch_ = 0;
+    uint64_t directoryRevision_ = 0;
     size_t retiredDirectoryLimit_;
+
+    static void merge(std::vector<Range> &ranges) {
+        if (ranges.empty()) return;
+        std::sort(ranges.begin(), ranges.end(), [](const Range &a, const Range &b) { return a.start < b.start; });
+        size_t count = 1;
+        for (size_t i = 1; i < ranges.size(); ++i)
+            if (ranges[count - 1].end >= ranges[i].start)
+                ranges[count - 1].end = std::max(ranges[count - 1].end, ranges[i].end);
+            else
+                ranges[count++] = ranges[i];
+        ranges.resize(count);
+    }
 
     template <class Keep, class Patch>
     void transport(std::span<const Range> dirty, Keep &keep, Patch &patch) {
-        if (!directoryBuffer || !dirty.empty()) {
+        const auto same = [](const Filter &a, const Filter &b) { return std::memcmp(&a, &b, sizeof(Filter)) == 0; };
+        std::vector<Range> changed;
+        const auto add = [](auto &ranges, size_t row) {
+            if (!ranges.empty() && ranges.back().end == row)
+                ++ranges.back().end;
+            else
+                ranges.push_back(Range{row, row + 1});
+        };
+        for (const auto &range : dirty)
+            for (size_t row = range.start; row < std::min(range.end, directory.size()); ++row) {
+                ++comparedRows;
+                if (row >= directoryContent_.size() || !same(directory[row], directoryContent_[row])) add(changed, row);
+            }
+        if (!directoryBuffer || !changed.empty() || directoryContent_.size() != directory.size()) {
             std::shared_ptr<Buffer> reusable;
+            auto priorRevision = directoryRevision_;
+            auto priorRows = directoryContent_.size();
             const auto bytes = directory.size() * sizeof(Filter);
-            if (directoryBuffer && directoryBuffer.use_count() == 1 && directoryBuffer->size() >= bytes)
+            if (directoryBuffer && directoryBuffer->size() >= bytes &&
+                (directoryBuffer.use_count() == 1 || changed.empty() && directory.size() <= directoryContent_.size())) {
                 reusable = directoryBuffer;
-            if (!reusable)
+            } else {
                 for (auto entry = retiredDirectories_.begin(); entry != retiredDirectories_.end(); ++entry)
-                    if (entry->use_count() == 1 && (*entry)->size() >= bytes) {
-                        reusable = std::move(*entry);
+                    if (entry->buffer.use_count() == 1 && entry->buffer->size() >= bytes) {
+                        reusable = std::move(entry->buffer);
+                        priorRevision = entry->revision;
+                        priorRows = entry->rows;
                         retiredDirectories_.erase(entry);
                         break;
                     }
-            auto next = patch(std::span<const Filter>(directory), dirty, directoryBuffer, reusable);
-            if (!next) throw std::logic_error("Medium directory publication returned no buffer");
-            directoryBuffer.swap(next);
-            if (next && next != directoryBuffer && retiredDirectoryLimit_) {
+            }
+            auto candidates = changed;
+            std::vector<std::pair<size_t, std::span<const Filter>>> priorChanges;
+            const bool replaying = reusable && priorRevision != directoryRevision_;
+            if (replaying) {
+                if (priorLookup_.size() < directory.size()) priorLookup_.resize(directory.size());
+                if (++priorLookupEpoch_ == 0) {
+                    std::fill(priorLookup_.begin(), priorLookup_.end(), 0);
+                    ++priorLookupEpoch_;
+                }
+                size_t ranges = 0;
+                for (const auto &delta : directoryDeltas_)
+                    if (delta.revision > priorRevision) ranges += delta.changes.size();
+                priorChanges.reserve(ranges);
+            }
+            const auto remember = [&](size_t first, std::span<const Filter> before) {
+                const auto index = uint32_t(priorChanges.size());
+                bool remembered = false;
+                // Stamp only dirty rows; the earliest journal slice wins. The
+                // reusable index has no per-frame full clear or per-row nodes.
+                for (size_t i = 0; i < before.size(); ++i) {
+                    auto &entry = priorLookup_[first + i];
+                    if (uint32_t(entry >> 32) == priorLookupEpoch_) continue;
+                    if (!remembered) {
+                        priorChanges.emplace_back(first, before);
+                        ++priorRangeViews;
+                        remembered = true;
+                    }
+                    entry = uint64_t(priorLookupEpoch_) << 32 | index;
+                }
+            };
+            if (replaying)
+                for (const auto &delta : directoryDeltas_) {
+                    if (delta.revision <= priorRevision) continue;
+                    for (const auto &change : delta.changes) {
+                        if (change.range.start < directory.size())
+                            candidates.push_back({change.range.start, std::min(change.range.end, directory.size())});
+                        if (change.range.start < directory.size())
+                            remember(change.range.start,
+                                     std::span(delta.before)
+                                         .subspan(change.beforeOffset,
+                                                  std::min(change.beforeCount, directory.size() - change.range.start)));
+                    }
+                }
+            if (reusable && priorRows < directory.size()) candidates.push_back({priorRows, directory.size()});
+            if (!reusable) candidates = {{0, directory.size()}};
+            merge(candidates);
+            std::vector<Range> copies;
+            for (const auto &range : candidates)
+                for (size_t row = range.start; row < range.end; ++row) {
+                    ++comparedRows;
+                    const auto *prior = row < directoryContent_.size() ? &directoryContent_[row] : nullptr;
+                    if (replaying && uint32_t(priorLookup_[row] >> 32) == priorLookupEpoch_) {
+                        const auto &change = priorChanges[uint32_t(priorLookup_[row])];
+                        prior = &change.second[row - change.first];
+                    }
+                    if (!reusable || row >= priorRows || !prior || !same(directory[row], *prior)) add(copies, row);
+                }
+            auto transfer = patch(std::span<const Filter>(directory), reusable, std::span<const Range>(copies));
+            if (!transfer.buffer) throw std::logic_error("Medium directory publication returned no buffer");
+            uint64_t planned = 0;
+            for (const auto &range : copies) planned += (range.end - range.start) * sizeof(Filter);
+            if (transfer.uploadedBytes != planned)
+                throw std::logic_error("Medium directory copy descriptors disagree with transport");
+            uploadedBytes = transfer.uploadedBytes;
+            copiedBytes = transfer.copiedBytes;
+            transportBytes = uploadedBytes + copiedBytes;
+            directoryRows = uploadedBytes / sizeof(Filter);
+            DirectoryDelta delta{directoryRevision_ + 1, {}, {}};
+            auto changes = changed;
+            if (directory.size() < directoryContent_.size())
+                changes.push_back({directory.size(), directoryContent_.size()});
+            size_t priorRowsToStore = 0;
+            for (const auto &range : changes)
+                if (range.start < directoryContent_.size())
+                    priorRowsToStore += std::min(range.end, directoryContent_.size()) - range.start;
+            delta.before.reserve(priorRowsToStore);
+            delta.changes.reserve(changes.size());
+            for (const auto &range : changes) {
+                const auto end = std::min(range.end, directoryContent_.size());
+                DirectoryChange change{range, delta.before.size(), range.start < end ? end - range.start : 0};
+                if (range.start < end)
+                    delta.before.insert(delta.before.end(), directoryContent_.begin() + range.start,
+                                        directoryContent_.begin() + end);
+                delta.changes.push_back(change);
+            }
+            auto next = std::move(transfer.buffer);
+            if (directoryBuffer && next != directoryBuffer && retiredDirectoryLimit_) {
                 if (retiredDirectories_.size() == retiredDirectoryLimit_)
                     retiredDirectories_.erase(retiredDirectories_.begin());
-                retiredDirectories_.push_back(std::move(next));
+                retiredDirectories_.push_back(
+                    {std::move(directoryBuffer), directoryRevision_, directoryContent_.size()});
             }
-            transportBytes = bytes;
+            directoryBuffer = std::move(next);
+            directoryContent_.resize(directory.size());
+            for (const auto &range : changed)
+                std::copy(directory.begin() + range.start, directory.begin() + range.end,
+                          directoryContent_.begin() + range.start);
+            directoryRevision_ = delta.revision;
+            directoryDeltas_.push_back(std::move(delta));
+            auto oldest = directoryRevision_;
+            for (const auto &entry : retiredDirectories_) oldest = std::min(oldest, entry.revision);
+            while (!directoryDeltas_.empty() && directoryDeltas_.front().revision <= oldest)
+                directoryDeltas_.pop_front();
         }
         keep(directoryBuffer);
         gpuBytes += directoryBuffer->size();
@@ -160,14 +308,20 @@ class ContactPublication {
     explicit ContactPublication(size_t retiredDirectoryLimit = 3) : retiredDirectoryLimit_(retiredDirectoryLimit) {
         retiredDirectories_.reserve(retiredDirectoryLimit);
     }
+    struct DirectoryTransfer {
+        std::shared_ptr<Buffer> buffer;
+        uint64_t uploadedBytes = 0, copiedBytes = 0;
+    };
     Scene scene;
     std::vector<Filter> directory;
     std::shared_ptr<Buffer> directoryBuffer;
     uint64_t cpuBytes = 0, gpuBytes = 0, prepared = 0;
     uint64_t directoryRows = 0, uploadedBytes = 0, copiedBytes = 0;
     uint64_t transportBytes = 0;
-    void begin(std::string_view mode) {
-        mode_ = mode;
+    uint64_t comparedRows = 0;
+    uint64_t priorRangeViews = 0;
+    void begin(bool verify = false) {
+        verify_ = verify;
         ++staticFrame_;
         scene.begin();
     }
@@ -175,7 +329,7 @@ class ContactPublication {
     void staticSources(const std::shared_ptr<Owner> &owner, uint32_t base, Populate populate) {
         auto &page = staticPages_[owner.get()];
         page.seen = staticFrame_;
-        const bool incremental = mode_ != "0";
+        constexpr bool incremental = true;
         if (page.owner.lock() == owner) {
             if (incremental && base == page.base) return;
             if (std::all_of(page.sources.begin(), page.sources.end(), [&](const auto &entry) {
@@ -200,7 +354,7 @@ class ContactPublication {
     template <class Upload, class Keep, class Patch, class Phase>
     void publish(uint32_t count, Upload upload, Keep keep, Patch patch, Phase phase) {
         if (count > 0x08000000u) throw std::length_error("Medium request geometry index overflow");
-        const bool incremental = mode_ != "0";
+        constexpr bool incremental = true;
         std::erase_if(staticPages_, [&](const auto &entry) {
             if (entry.second.seen == staticFrame_) return false;
             for (const auto &source : entry.second.sources) scene.expirePersistent(source.slot, source.generation);
@@ -218,43 +372,8 @@ class ContactPublication {
         cpuBytes = 0;
         gpuBytes = 0;
         prepared = 0;
-        directoryRows = uploadedBytes = copiedBytes = transportBytes = 0;
-        if (incremental) {
-            publishIncremental(count, unbounded, mode_ == "verify", upload, keep, patch, phase);
-            return;
-        }
-        directory.assign(count, Filter{});
-        directoryRows = count;
-        for (uint32_t slot = 0; slot < scene.sources().size(); ++slot) {
-            const auto &pointer = scene.sources()[slot];
-            if (!pointer) {
-                versions_[slot] = {};
-                continue;
-            }
-            const auto &source = *pointer;
-            auto &version = versions_[source.slot];
-            refresh(version, source, upload);
-            version.base = source.geometryBase;
-            write(version, directory, unbounded);
-            for (const auto &buffer : {version.bits, version.neighbors})
-                if (buffer) {
-                    keep(buffer);
-                    gpuBytes += buffer->size();
-                }
-            cpuBytes += version.filters.capacity() * sizeof(Filter);
-        }
-        // Directory content is small; immutable storage is reused exactly when addresses match.
-        phase("pt.medium.directory-transport");
-        const auto bytes = std::as_bytes(std::span(directory));
-        const bool changed =
-            bytes.size() != lastDirectory_.size() || !std::equal(bytes.begin(), bytes.end(), lastDirectory_.begin());
-        if (changed) {
-            uploadedBytes = bytes.size();
-            lastDirectory_.assign(bytes.begin(), bytes.end());
-        }
-        const Range all{0, count};
-        transport(std::span(&all, changed ? 1 : 0), keep, patch);
-        cpuBytes += lastDirectory_.capacity() + directory.capacity() * sizeof(Filter);
+        directoryRows = uploadedBytes = copiedBytes = transportBytes = comparedRows = priorRangeViews = 0;
+        publishIncremental(count, unbounded, verify_, upload, keep, patch, phase);
     }
 
   private:
@@ -282,9 +401,11 @@ class ContactPublication {
             }
         }
         phase("pt.medium.proof-publish");
+        bool proofChanged = false;
         for (const auto slot : changed) {
             const auto &source = scene.sources()[slot];
             auto &version = versions_[slot];
+            const auto previousBits = version.bits, previousNeighbors = version.neighbors;
             filterCapacity_ -= version.filters.capacity();
             if (source) {
                 refresh(version, *source, upload);
@@ -295,10 +416,23 @@ class ContactPublication {
                 version = {};
             }
             filterCapacity_ += version.filters.capacity();
+            proofChanged |= previousBits != version.bits || previousNeighbors != version.neighbors;
             if (version.bits || version.neighbors)
                 proofOwners_.insert(slot);
             else
                 proofOwners_.erase(slot);
+        }
+        if (proofChanged) {
+            auto next = std::make_shared<ProofSnapshot>();
+            next->reserve(proofOwners_.size() * 2);
+            proofBytes_ = 0;
+            for (const auto slot : proofOwners_)
+                for (const auto &buffer : {versions_[slot].bits, versions_[slot].neighbors})
+                    if (buffer) {
+                        next->push_back(buffer);
+                        proofBytes_ += buffer->size();
+                    }
+            proofSnapshot_ = std::move(next);
         }
         if (unbounded != previousUnbounded_) {
             // An unlocated source affects every proven source, including stationary ones.
@@ -325,30 +459,18 @@ class ContactPublication {
                 throw std::logic_error("Incremental medium directory differs from full publication");
         }
         phase("pt.medium.proof-retain");
-        for (const auto slot : proofOwners_)
-            for (const auto &buffer : {versions_[slot].bits, versions_[slot].neighbors})
-                if (buffer) {
-                    keep(buffer);
-                    gpuBytes += buffer->size();
-                }
+        keep(proofSnapshot_);
+        gpuBytes += proofBytes_;
         phase("pt.medium.directory-transport");
-        if (!dirty.empty()) {
-            std::sort(dirty.begin(), dirty.end(), [](const Range &a, const Range &b) { return a.start < b.start; });
-            size_t ranges = 1;
-            for (size_t i = 1; i < dirty.size(); ++i)
-                if (dirty[ranges - 1].end >= dirty[i].start)
-                    dirty[ranges - 1].end = std::max(dirty[ranges - 1].end, dirty[i].end);
-                else
-                    dirty[ranges++] = dirty[i];
-            dirty.resize(ranges);
-            for (const auto range : dirty) directoryRows += range.end - range.start;
-            uploadedBytes = directoryRows * sizeof(Filter);
-            copiedBytes = directory.size() * sizeof(Filter) - uploadedBytes;
-        }
+        merge(dirty);
         transport(std::span<const Range>(dirty), keep, patch);
-        cpuBytes = (filterCapacity_ + directory.capacity() + reference_.capacity()) * sizeof(Filter);
+        cpuBytes = (filterCapacity_ + directory.capacity() + directoryContent_.capacity() + reference_.capacity()) *
+                   sizeof(Filter);
+        cpuBytes += proofSnapshot_->capacity() * sizeof(std::shared_ptr<Buffer>);
+        cpuBytes += priorLookup_.capacity() * sizeof(uint64_t);
+        for (const auto &delta : directoryDeltas_)
+            cpuBytes += delta.before.capacity() * sizeof(Filter) + delta.changes.capacity() * sizeof(DirectoryChange);
     }
-    std::vector<std::byte> lastDirectory_;
     std::vector<Filter> reference_;
 };
 } // namespace mcvr::medium

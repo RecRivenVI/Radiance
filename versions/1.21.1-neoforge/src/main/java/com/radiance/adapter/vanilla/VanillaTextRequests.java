@@ -158,7 +158,7 @@ public final class VanillaTextRequests {
                 || !SourceCompatibility.producer(Font.class)
                 || !SourceCompatibility.producer(
                         net.minecraft.client.gui.font.glyphs.BakedGlyph.class)
-                || com.radiance.client.render.RasterPreviewScope.active()) return false;
+                || com.radiance.api.render.RasterPreviewScope.active()) return false;
         var layout = source.radiance$bindings().definition(new Slot(family, ordinal), Layout::new);
         var parameters = new Parameters(font, color, shadow, mode, background, outline);
         if (!layout.matches(text, parameters)) {

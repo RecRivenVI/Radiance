@@ -1,4 +1,6 @@
+#include "core/vulkan/image_sync.hpp"
 #include "core/diagnostics/scene_replay.hpp"
+#include "core/render/replay_hit_partitions.hpp"
 #include "core/diagnostics/scene_replay_contract.hpp"
 #include "core/diagnostics/scene_snapshot.hpp"
 #include "core/diagnostics/scene_replay_camera.hpp"
@@ -86,8 +88,14 @@ namespace {
     template <class T>
     void decodeInto(const Json &value, T &result) {
         const auto bytes = value.get<std::vector<uint8_t>>();
-        check(bytes.size() == sizeof(T), "Snapshot ABI differs from this replay build");
-        std::memcpy(&result, bytes.data(), sizeof(T));
+        if constexpr (std::is_same_v<T, vk::Data::WorldUBO>) {
+            check(bytes.size() == mcvr::abi::WORLD_UNIFORM_WIRE_BYTES || bytes.size() == sizeof(T),
+                  "Snapshot WorldUBO ABI differs from this replay build");
+            result = {};
+        } else {
+            check(bytes.size() == sizeof(T), "Snapshot ABI differs from this replay build");
+        }
+        std::memcpy(&result, bytes.data(), bytes.size());
     }
     template <class T>
     T unraw(const Json &value) {
@@ -124,18 +132,8 @@ namespace {
                     const std::shared_ptr<vk::DeviceLocalImage> &image,
                     VkImageLayout from,
                     VkImageLayout to) {
-        cmd->barriersBufferImage({}, {{.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                                       .srcAccessMask = from == VK_IMAGE_LAYOUT_UNDEFINED ?
-                                                            0ull :
-                                                            VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-                                       .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                                       .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-                                       .oldLayout = from,
-                                       .newLayout = to,
-                                       .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                                       .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                                       .image = image,
-                                       .subresourceRange = image->fullSubresourceRange()}});
+        cmd->barriersBufferImage({}, {vk::imageBarrierFrom(image, from, to, VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE,
+                                                           image->fullSubresourceRange())});
     }
     // Large readbacks must not borrow the upload-buffer policy: sequential-write
     // mapped allocations may reside in host-visible VRAM on resizable-BAR devices.
@@ -434,7 +432,9 @@ void capture(WorldPrepareContext &context,
         for (auto item : water) m["water_exclusions"].push_back(raw(item));
         cap->sceneOwners = instances.owners;
         const auto b = Renderer::instance().buffers();
-        const auto world = uniform<vk::Data::WorldUBO>(b->worldUniformBuffer());
+        auto world = uniform<vk::Data::WorldUBO>(b->worldUniformBuffer());
+        world.sceneCameraOffset = glm::vec4(0);
+        world.sceneReserved = glm::vec4(0);
         check(world.lodGeometry == 0, "Snapshot v2 has no LoD coverage table; disable Voxy for this capture");
         m["world"] = raw(world);
         std::ifstream identity(cap->root / "capture-identity.json");
@@ -473,9 +473,20 @@ void capture(WorldPrepareContext &context,
         for (size_t instance = 0; instance < instances.instances.size(); ++instance) {
             const auto &item = instances.instances[instance];
             if (item.accelerationStructureReference == 0) continue;
-            const auto &transform = item.transform;
-            const uint32_t custom = item.instanceCustomIndex, mask = item.mask,
-                           sbt = item.instanceShaderBindingTableRecordOffset, flags = item.flags;
+            auto transform = item.transform;
+            const auto staticRange = context.capturedStaticInstances;
+            const bool packedStatic = instance >= staticRange.x && instance < size_t(staticRange.x) + staticRange.y;
+            for (int axis = 0; axis < 3; ++axis) {
+                if (packedStatic) {
+                    int32_t origin;
+                    std::memcpy(&origin, &transform.matrix[axis][3], sizeof(origin));
+                    transform.matrix[axis][3] = float(double(origin) - context.recordingCamera[axis]);
+                } else {
+                    transform.matrix[axis][3] -= float(context.recordingCamera[axis] - context.referenceOrigin[axis]);
+                }
+            }
+            const uint32_t custom = context.capturedCustomIndices.at(instance), mask = item.mask,
+                           sbt = context.capturedGroupOffsets.at(instance), flags = item.flags;
             const auto *blas = instances.instanceModels.at(instance);
             auto [it, fresh] = blasIds.emplace(blas, blasIds.size());
             if (fresh) {
@@ -558,8 +569,11 @@ void capture(WorldPrepareContext &context,
         mcvr::log::info("SceneReplay") << "Readback preflight: system_memory=true reserved_bytes=" << planned
                                        << " buffers=" << sources.size() << " instances=" << instances.instances.size()
                                        << std::endl;
-        cmd->barriersMemory({{VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
-                              VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT}});
+        cmd->barriersMemory(
+            {{VK_PIPELINE_STAGE_2_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                  VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR |
+                  VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+              VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT}});
         for (auto &[address, source] : sources) {
             const auto name = "buffer-" + std::to_string(m["buffers"].size()) + ".bin";
             auto dest = cap->readback(name, source->size(), fw);
@@ -604,7 +618,7 @@ void capture(WorldPrepareContext &context,
               "Capture event creation failed");
         cmd->barriersMemory({{VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
                               VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT}});
-        vkCmdSetEvent(cmd->vkCommandBuffer(), cap->done, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+        vkCmdSetEvent(cmd->vkCommandBuffer(), cap->done, VK_PIPELINE_STAGE_TRANSFER_BIT);
         cap->sealed = true;
         mcvr::log::info("SceneReplay") << "Recorded snapshot readbacks; awaiting actual GPU completion. instances="
                                        << instances.instances.size() << " unique_blas=" << blasIds.size() << std::endl;
@@ -1001,6 +1015,7 @@ namespace {
         auto cmd = replay->setupCommand = vk::CommandBuffer::create(device, pool);
         auto fence = replay->setupFence = vk::Fence::create(device, false);
         cmd->begin(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
+        mcvr::partitionReplayHitGroups(replay->manifest);
         const auto &m = replay->manifest;
         const int mergeRegionEdge = [] {
             const char *value = std::getenv("RADIANCE_REPLAY_MERGE_STATIC_REGION");
@@ -1082,7 +1097,8 @@ namespace {
                 std::vector<VkDeviceSize> sizes(compactBatch.size());
                 check(vkGetQueryPoolResults(device->vkDevice(), compactQuery.handle, 0,
                                             static_cast<uint32_t>(sizes.size()), sizes.size() * sizeof(VkDeviceSize),
-                                            sizes.data(), sizeof(VkDeviceSize), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS,
+                                            sizes.data(), sizeof(VkDeviceSize),
+                                            VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS,
                       "Replay compaction size query failed");
                 bool replaced = false;
                 for (size_t i = 0; i < sizes.size(); ++i) {
@@ -2111,7 +2127,7 @@ namespace {
 
 // Standalone replay calls this seam instead of the Minecraft scene producer.
 // It still uses the ordinary WorldPrepare metadata, SBT and downstream modules.
-bool render(WorldPrepareContext &context) {
+bool render(WorldPrepareContext &context, bool namedTraversal) {
     if (!replay) return false;
     auto fw = Renderer::instance().framework();
     auto device = fw->device();
@@ -2137,7 +2153,8 @@ bool render(WorldPrepareContext &context) {
                 continue;
             }
             replay->hasPriorityInstances |= (i.mask & mcvr::abi::QUERY_PRIORITY) != 0;
-            instances.defineInstance(i.transform, i.custom, i.mask, i.sbt, i.flags, replay->blases.at(i.blas));
+            const auto pair = 2 * mcvr::hitgroups::builtinIndex(replay->hitGroups.at(i.sbt + 1));
+            instances.defineInstance(i.transform, i.custom, i.mask, pair, i.flags, replay->blases.at(i.blas));
         }
         if (radiusText)
             std::printf("Replay dropped %zu of %zu instances\n", droppedInstances, replay->instances.size());
@@ -2157,9 +2174,25 @@ bool render(WorldPrepareContext &context) {
         for (const auto &name : replay->hitGroups) ids->push_back(mcvr::hitgroups::intern(name));
         replay->hitLayout = ids;
     }
-    if (context.hitGroupLayout != replay->hitLayout) {
-        context.hitGroups = *replay->hitLayout;
-        context.hitGroupLayout = replay->hitLayout;
+    context.hitGroups = *replay->hitLayout;
+    context.namedInput.reset();
+    if (namedTraversal) {
+        auto input = std::make_shared<NamedSceneInput>();
+        for (const auto &i : replay->instances) {
+            const auto model = replay->blases.at(i.blas);
+            std::vector<hitgroups::Id> groups;
+            for (size_t g = 0; g < model->sourceGeometries.size(); ++g)
+                groups.push_back(hitgroups::intern(replay->hitGroups.at(i.sbt + 1 + g)));
+            VkAccelerationStructureInstanceKHR value{};
+            value.transform = i.transform;
+            value.instanceCustomIndex = i.custom;
+            value.mask = i.mask;
+            value.flags = i.flags;
+            input->instances.push_back(
+                {value, model, replay->offsets.at(i.custom), replay->previous.at(i.custom), std::move(groups)});
+        }
+        for (const auto &buffer : replay->buffers) input->owners.push_back(buffer);
+        context.namedInput = std::move(input);
     }
     context.uploadBuffer(replay->offsets, replay->indices, replay->positions, replay->materials, replay->indices,
                          replay->positions, replay->previous, replay->appearances, replay->water, nullptr, 0,
@@ -2433,6 +2466,8 @@ namespace {
         world.seed = captured.seed + replay->seedOffset + uint32_t(replay->sampleFrame) * 747796405u;
         world.samplingSeed = captured.samplingSeed + replay->seedOffset;
         world.samplingFrameIndex = captured.samplingFrameIndex + uint32_t(replay->sampleFrame);
+        world.sceneCameraOffset = glm::vec4(0);
+        world.sceneReserved = glm::vec4(0);
         world.chunkGridInfo = captured.chunkGridInfo;
         world.chunkStorageSectionPos = captured.chunkStorageSectionPos;
         auto radical = [](uint32_t n, uint32_t base) {
@@ -2627,9 +2662,14 @@ int run(const std::filesystem::path &snapshot,
                   "Replay window name must contain only letters, digits, underscore or dash");
             const auto pack = std::filesystem::absolute(item.at("shader_pack").get<std::string>());
             check(std::filesystem::is_regular_file(pack), "Requested shader pack does not exist");
-            auto requested = ShaderPackLoader::load(pack, pack, "en_us");
-            if (!requested.success) throw std::runtime_error("Requested replay pack is invalid: " + requested.error);
-            check(!requested.shaderPack.requiresEmission || Renderer::options.collectChunkEmission,
+            // Replay needs emission metadata here; the selected executor validates its own graph.
+            // Built-in packs deliberately have no external execution graph.
+            std::string packError;
+            const auto packRoot = ShaderPackLoader::extractBuiltInPackRoot(pack, packError);
+            if (packRoot.empty()) throw std::runtime_error("Requested replay pack is invalid: " + packError);
+            std::ifstream metadataStream(packRoot / "configs.json");
+            const auto metadata = nlohmann::json::parse(metadataStream);
+            check(!metadata.value("requires_emission", false) || Renderer::options.collectChunkEmission,
                   "Requested replay pack needs an uncaptured emission sampling table");
             const uint32_t warmup = item.value("warmup", 256u), count = item.value("frames", 480u);
             check(count > 0 && count <= 100000 && warmup <= 100000, "Unbounded replay window");

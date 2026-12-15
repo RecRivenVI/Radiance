@@ -86,13 +86,6 @@ find_package(JNI REQUIRED)
 message(STATUS "${JNI_INCLUDE_DIRS}")
 message(STATUS "${JNI_LIBRARIES}")
 
-option(USE_AMD "Enable AMD specific optimizations/features" ON)
-if(USE_AMD)
-    message(STATUS "AMD Support Enabled")
-else()
-    message(STATUS "AMD Support Disabled")
-endif()
-
 set(MCVR_BUILT_IN_SHADER_PACKS default)
 message(STATUS "Built-in shader packs: ${MCVR_BUILT_IN_SHADER_PACKS}")
 

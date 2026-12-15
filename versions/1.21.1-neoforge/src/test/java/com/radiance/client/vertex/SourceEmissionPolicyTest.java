@@ -100,7 +100,7 @@ class SourceEmissionPolicyTest {
                     int original = type | (face << 8),
                             encoded = SourceEmission.encode(original, bits);
                     assertEquals(original, encoded & 0xFFFFFF);
-                    assertEquals(bits, SourceEmission.decode(encoded));
+                    assertEquals(bits, encoded >>> 24);
                 }
     }
 }

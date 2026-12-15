@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/all_extern.hpp"
+#include "core/vulkan/image_access.hpp"
 
 #include <vector>
 
@@ -75,6 +76,18 @@ struct ImageViewDescription {
 
 class Image {
   public:
+    const ImageAccess &lastAccess() const {
+        return lastAccess_;
+    }
+    void noteAccess(ImageAccess access) {
+        lastAccess_ = access;
+    }
+    VkPipelineStageFlags2 shaderStages() const {
+        return shaderStages_;
+    }
+    void shaderStages(VkPipelineStageFlags2 stages) {
+        shaderStages_ = stages;
+    }
     virtual uint32_t width() = 0;
     virtual uint32_t height() = 0;
     virtual uint32_t depth() = 0;
@@ -83,6 +96,12 @@ class Image {
     virtual VkImage &vkImage() = 0;
     virtual VkImageView &vkImageView(int index = 0) = 0;
     virtual ImageViewDescription describeView(int index) const = 0;
+
+  private:
+    ImageAccess lastAccess_;
+    VkPipelineStageFlags2 shaderStages_ = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+                                          VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                                          VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
 };
 
 class SwapchainImage : public Image, public SharedObject<SwapchainImage> {

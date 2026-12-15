@@ -1,3 +1,4 @@
+#include "core/vulkan/image_sync.hpp"
 #include "core/render/render_framework.hpp"
 #include "core/render/framebuffer_readback_contract.hpp"
 #include "core/render/framebuffers.hpp"
@@ -86,19 +87,8 @@ VkResult Framework::readPixels(int x, int y, int width, int height, int format, 
     const VkImageSubresourceRange range{mcvr::framebuffer::formatAspects(source.format), 0, VK_REMAINING_MIP_LEVELS, 0,
                                         1};
     auto transition = [&](VkImageLayout before, VkImageLayout after) {
-        commands->barriersBufferImage({},
-                                      {{
-                                          .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                                          .srcAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-                                          .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                                          .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-                                          .oldLayout = before,
-                                          .newLayout = after,
-                                          .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                                          .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                                          .image = source.image,
-                                          .subresourceRange = range,
-                                      }});
+        commands->barriersBufferImage(
+            {}, {vk::imageBarrierFrom(source.image, before, after, VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE, range)});
     };
     commands->begin();
     transition(initial, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);

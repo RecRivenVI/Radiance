@@ -1,0 +1,473 @@
+{
+  "public_api": {},
+  "core_purity": {
+    "Radiance-Extra/versions/1.21.1-neoforge/src/main/java/com/radiance/extra/compatibility/veil/RadianceVertexArray.java:com.radiance.client.constant.Constants": {
+      "count": 1,
+      "phase": 4,
+      "reason": "Existing ecology/internal-package reference pending Phase 4 migration."
+    },
+    "Radiance-Extra/versions/1.21.1-neoforge/src/main/java/com/radiance/extra/compatibility/veil/RadianceVertexArray.java:com.radiance.client.constant.VulkanConstants.VkBufferUsageFlagBits": {
+      "count": 3,
+      "phase": 4,
+      "reason": "Existing ecology/internal-package reference pending Phase 4 migration."
+    },
+    "Radiance-Extra/versions/1.21.1-neoforge/src/main/java/com/radiance/extra/compatibility/veil/RadianceVertexArray.java:com.radiance.client.proxy.vulkan.BufferProxy": {
+      "count": 1,
+      "phase": 4,
+      "reason": "Existing ecology/internal-package reference pending Phase 4 migration."
+    },
+    "Radiance-Extra/versions/1.21.1-neoforge/src/main/java/com/radiance/extra/compatibility/veil/RadianceVertexArray.java:com.radiance.client.proxy.vulkan.VertexArrayProxy": {
+      "count": 1,
+      "phase": 4,
+      "reason": "Existing ecology/internal-package reference pending Phase 4 migration."
+    },
+    "Radiance-Extra/versions/1.21.1-neoforge/src/main/java/com/radiance/extra/compatibility/veil/RadianceVertexArrayBuilder.java:com.radiance.client.proxy.vulkan.VertexArrayProxy": {
+      "count": 1,
+      "phase": 4,
+      "reason": "Existing ecology/internal-package reference pending Phase 4 migration."
+    },
+    "Radiance-Extra/versions/1.21.1-neoforge/src/main/java/com/radiance/extra/compatibility/veil/RadianceVertexArrayBuilder.java:com.radiance.client.shader.CustomVertexLayout": {
+      "count": 1,
+      "phase": 4,
+      "reason": "Existing ecology/internal-package reference pending Phase 4 migration."
+    },
+    "Radiance-Extra/versions/1.21.1-neoforge/src/main/java/com/radiance/extra/compatibility/veil/SpringRasterLowering.java:com.radiance.mixin_related.extensions.vulkan_render_integration.IExternalShaderProgram": {
+      "count": 1,
+      "phase": 4,
+      "reason": "Existing ecology/internal-package reference pending Phase 4 migration."
+    },
+    "Radiance-Extra/versions/1.21.1-neoforge/src/main/java/com/radiance/extra/compatibility/veil/VeilAdapter.java:com.radiance.mixin_related.extensions.vulkan_render_integration.IExternalShaderProgram": {
+      "count": 1,
+      "phase": 4,
+      "reason": "Existing ecology/internal-package reference pending Phase 4 migration."
+    },
+    "Radiance-Extra/versions/1.21.1-neoforge/src/main/java/com/radiance/extra/compatibility/veil/VeilDynamicBufferAdapter.java:com.radiance.client.constant.VulkanConstants": {
+      "count": 1,
+      "phase": 4,
+      "reason": "Existing ecology/internal-package reference pending Phase 4 migration."
+    },
+    "Radiance-Extra/versions/1.21.1-neoforge/src/main/java/com/radiance/extra/compatibility/veil/VeilDynamicBufferAdapter.java:com.radiance.client.proxy.vulkan.FramebufferProxy": {
+      "count": 1,
+      "phase": 4,
+      "reason": "Existing ecology/internal-package reference pending Phase 4 migration."
+    },
+    "Radiance-Extra/versions/1.21.1-neoforge/src/main/java/com/radiance/extra/compatibility/veil/VeilDynamicBufferAdapter.java:com.radiance.client.proxy.vulkan.TextureProxy": {
+      "count": 1,
+      "phase": 4,
+      "reason": "Existing ecology/internal-package reference pending Phase 4 migration."
+    },
+    "Radiance-Extra/versions/1.21.1-neoforge/src/main/java/com/radiance/extra/compatibility/veil/VeilFramebufferCompatibility.java:com.radiance.client.constant.VulkanConstants": {
+      "count": 1,
+      "phase": 4,
+      "reason": "Existing ecology/internal-package reference pending Phase 4 migration."
+    },
+    "Radiance-Extra/versions/1.21.1-neoforge/src/main/java/com/radiance/extra/compatibility/veil/VeilFramebufferCompatibility.java:com.radiance.client.proxy.vulkan.FramebufferProxy": {
+      "count": 1,
+      "phase": 4,
+      "reason": "Existing ecology/internal-package reference pending Phase 4 migration."
+    },
+    "Radiance-Extra/versions/1.21.1-neoforge/src/main/java/com/radiance/extra/compatibility/veil/VeilFramebufferCompatibility.java:com.radiance.client.proxy.vulkan.PipelineStateProxy": {
+      "count": 1,
+      "phase": 4,
+      "reason": "Existing ecology/internal-package reference pending Phase 4 migration."
+    },
+    "Radiance-Extra/versions/1.21.1-neoforge/src/main/java/com/radiance/extra/compatibility/veil/VeilFramebufferCompatibility.java:com.radiance.client.proxy.vulkan.RendererProxy": {
+      "count": 1,
+      "phase": 4,
+      "reason": "Existing ecology/internal-package reference pending Phase 4 migration."
+    },
+    "Radiance-Extra/versions/1.21.1-neoforge/src/main/java/com/radiance/extra/compatibility/veil/VeilFramebufferCompatibility.java:com.radiance.client.proxy.vulkan.TextureProxy": {
+      "count": 1,
+      "phase": 4,
+      "reason": "Existing ecology/internal-package reference pending Phase 4 migration."
+    },
+    "Radiance-Extra/versions/1.21.1-neoforge/src/main/java/com/radiance/extra/compatibility/veil/VeilFramebufferCompatibility.java:com.radiance.client.render.AttachmentOperations.blit": {
+      "count": 1,
+      "phase": 4,
+      "reason": "Existing ecology/internal-package reference pending Phase 4 migration."
+    },
+    "Radiance-Extra/versions/1.21.1-neoforge/src/main/java/com/radiance/extra/compatibility/veil/VeilFramebufferCompatibility.java:com.radiance.client.render.AttachmentOperations.clear": {
+      "count": 1,
+      "phase": 4,
+      "reason": "Existing ecology/internal-package reference pending Phase 4 migration."
+    },
+    "Radiance-Extra/versions/1.21.1-neoforge/src/main/java/com/radiance/extra/compatibility/veil/VeilFramebufferCompatibility.java:com.radiance.client.texture.TextureTracker": {
+      "count": 1,
+      "phase": 4,
+      "reason": "Existing ecology/internal-package reference pending Phase 4 migration."
+    },
+    "Radiance-Extra/versions/1.21.1-neoforge/src/main/java/com/radiance/extra/compatibility/veil/VeilRuntimeAdapter.java:com.radiance.client.proxy.vulkan.RendererProxy": {
+      "count": 1,
+      "phase": 4,
+      "reason": "Existing ecology/internal-package reference pending Phase 4 migration."
+    },
+    "Radiance-Extra/versions/1.21.1-neoforge/src/main/java/com/radiance/extra/compatibility/veil/VeilSableShaderAdapter.java:com.radiance.mixin_related.extensions.vulkan_render_integration.IShaderProgramExt": {
+      "count": 1,
+      "phase": 4,
+      "reason": "Existing ecology/internal-package reference pending Phase 4 migration."
+    },
+    "Radiance-Extra/versions/1.21.1-neoforge/src/main/java/com/radiance/extra/compatibility/veil/VeilScreenEffectAdapter.java:com.radiance.client.proxy.vulkan.TextureProxy": {
+      "count": 1,
+      "phase": 4,
+      "reason": "Existing ecology/internal-package reference pending Phase 4 migration."
+    },
+    "Radiance-Extra/versions/1.21.1-neoforge/src/main/java/com/radiance/extra/compatibility/veil/VeilScreenEffectAdapter.java:com.radiance.client.render.HdrCameraEffectRenderer": {
+      "count": 1,
+      "phase": 4,
+      "reason": "Existing ecology/internal-package reference pending Phase 4 migration."
+    },
+    "Radiance-Extra/versions/1.21.1-neoforge/src/main/java/com/radiance/extra/compatibility/veil/VeilShaderAdapter.java:com.radiance.client.proxy.vulkan.PipelineStateProxy": {
+      "count": 1,
+      "phase": 4,
+      "reason": "Existing ecology/internal-package reference pending Phase 4 migration."
+    },
+    "Radiance-Extra/versions/1.21.1-neoforge/src/main/java/com/radiance/extra/compatibility/veil/VeilShaderAdapter.java:com.radiance.client.render.AppliedShaderState": {
+      "count": 1,
+      "phase": 4,
+      "reason": "Existing ecology/internal-package reference pending Phase 4 migration."
+    },
+    "Radiance-Extra/versions/1.21.1-neoforge/src/main/java/com/radiance/extra/compatibility/veil/VeilShaderAdapter.java:com.radiance.client.shader.ExternalShaderMetadata": {
+      "count": 1,
+      "phase": 4,
+      "reason": "Existing ecology/internal-package reference pending Phase 4 migration."
+    },
+    "Radiance-Extra/versions/1.21.1-neoforge/src/main/java/com/radiance/extra/compatibility/veil/VeilShaderAdapter.java:com.radiance.client.shader.ShaderDefinition": {
+      "count": 1,
+      "phase": 4,
+      "reason": "Existing ecology/internal-package reference pending Phase 4 migration."
+    },
+    "Radiance-Extra/versions/1.21.1-neoforge/src/main/java/com/radiance/extra/compatibility/veil/VeilShaderBridge.java:com.radiance.client.constant.Constants": {
+      "count": 1,
+      "phase": 4,
+      "reason": "Existing ecology/internal-package reference pending Phase 4 migration."
+    },
+    "Radiance-Extra/versions/1.21.1-neoforge/src/main/java/com/radiance/extra/compatibility/veil/VeilShaderBridge.java:com.radiance.client.proxy.vulkan.BufferProxy": {
+      "count": 1,
+      "phase": 4,
+      "reason": "Existing ecology/internal-package reference pending Phase 4 migration."
+    },
+    "Radiance-Extra/versions/1.21.1-neoforge/src/main/java/com/radiance/extra/compatibility/veil/VeilShaderBridge.java:com.radiance.client.proxy.vulkan.FramebufferProxy": {
+      "count": 1,
+      "phase": 4,
+      "reason": "Existing ecology/internal-package reference pending Phase 4 migration."
+    },
+    "Radiance-Extra/versions/1.21.1-neoforge/src/main/java/com/radiance/extra/compatibility/veil/VeilShaderBridge.java:com.radiance.client.proxy.vulkan.ShaderProxy": {
+      "count": 1,
+      "phase": 4,
+      "reason": "Existing ecology/internal-package reference pending Phase 4 migration."
+    },
+    "Radiance-Extra/versions/1.21.1-neoforge/src/main/java/com/radiance/extra/compatibility/veil/VeilShaderBridge.java:com.radiance.client.proxy.vulkan.TextureProxy": {
+      "count": 1,
+      "phase": 4,
+      "reason": "Existing ecology/internal-package reference pending Phase 4 migration."
+    },
+    "Radiance-Extra/versions/1.21.1-neoforge/src/main/java/com/radiance/extra/compatibility/veil/VeilShaderBridge.java:com.radiance.client.render.RenderCaptureContract.classifyBufferDraw": {
+      "count": 1,
+      "phase": 4,
+      "reason": "Existing ecology/internal-package reference pending Phase 4 migration."
+    },
+    "Radiance-Extra/versions/1.21.1-neoforge/src/main/java/com/radiance/extra/compatibility/veil/VeilShaderBridge.java:com.radiance.client.render.RenderCaptureContract.reportDiscard": {
+      "count": 2,
+      "phase": 4,
+      "reason": "Existing ecology/internal-package reference pending Phase 4 migration."
+    },
+    "Radiance-Extra/versions/1.21.1-neoforge/src/main/java/com/radiance/extra/compatibility/veil/VeilShaderBridge.java:com.radiance.client.shader.CustomVertexLayout": {
+      "count": 1,
+      "phase": 4,
+      "reason": "Existing ecology/internal-package reference pending Phase 4 migration."
+    },
+    "Radiance-Extra/versions/1.21.1-neoforge/src/main/java/com/radiance/extra/compatibility/veil/VeilShaderBridge.java:com.radiance.client.shader.ExternalShaderMetadata": {
+      "count": 1,
+      "phase": 4,
+      "reason": "Existing ecology/internal-package reference pending Phase 4 migration."
+    },
+    "Radiance-Extra/versions/1.21.1-neoforge/src/main/java/com/radiance/extra/compatibility/veil/VeilShaderBridge.java:com.radiance.client.shader.ShaderDefinition": {
+      "count": 1,
+      "phase": 4,
+      "reason": "Existing ecology/internal-package reference pending Phase 4 migration."
+    },
+    "Radiance-Extra/versions/1.21.1-neoforge/src/main/java/com/radiance/extra/compatibility/veil/VeilShaderBridge.java:com.radiance.client.shader.ShaderField": {
+      "count": 1,
+      "phase": 4,
+      "reason": "Existing ecology/internal-package reference pending Phase 4 migration."
+    },
+    "Radiance-Extra/versions/1.21.1-neoforge/src/main/java/com/radiance/extra/compatibility/veil/VeilShaderBridge.java:com.radiance.client.shader.ShaderRegistry": {
+      "count": 1,
+      "phase": 4,
+      "reason": "Existing ecology/internal-package reference pending Phase 4 migration."
+    },
+    "Radiance-Extra/versions/1.21.1-neoforge/src/main/java/com/radiance/extra/compatibility/veil/VeilVanillaShaderReloadBridge.java:com.radiance.client.shader.ShaderRegistry": {
+      "count": 1,
+      "phase": 4,
+      "reason": "Existing ecology/internal-package reference pending Phase 4 migration."
+    },
+    "Radiance-Extra/versions/1.21.1-neoforge/src/main/java/com/radiance/extra/compatibility/veil/VeilVanillaShaderReloadBridge.java:com.radiance.mixin_related.extensions.vulkan_render_integration.IShaderProgramExt": {
+      "count": 1,
+      "phase": 4,
+      "reason": "Existing ecology/internal-package reference pending Phase 4 migration."
+    },
+    "Radiance-Extra/versions/1.21.1-neoforge/src/main/java/com/radiance/extra/compatibility/veil/VeilVertexArrayBridge.java:com.radiance.client.proxy.vulkan.ShaderProxy": {
+      "count": 1,
+      "phase": 4,
+      "reason": "Existing ecology/internal-package reference pending Phase 4 migration."
+    },
+    "Radiance-Extra/versions/1.21.1-neoforge/src/main/java/com/radiance/extra/compatibility/veil/VeilVertexArrayBridge.java:com.radiance.client.proxy.vulkan.VertexArrayProxy": {
+      "count": 1,
+      "phase": 4,
+      "reason": "Existing ecology/internal-package reference pending Phase 4 migration."
+    },
+    "Radiance-Extra/versions/1.21.1-neoforge/src/main/java/com/radiance/extra/compatibility/veil/VeilVertexArrayBridge.java:com.radiance.client.render.RenderCaptureContract": {
+      "count": 1,
+      "phase": 4,
+      "reason": "Existing ecology/internal-package reference pending Phase 4 migration."
+    },
+    "Radiance-Extra/versions/1.21.1-neoforge/src/main/java/com/radiance/extra/compatibility/veil/VeilVertexArrayBridge.java:com.radiance.client.shader.ShaderDefinition": {
+      "count": 1,
+      "phase": 4,
+      "reason": "Existing ecology/internal-package reference pending Phase 4 migration."
+    },
+    "Radiance-Extra/versions/1.21.1-neoforge/src/main/java/com/radiance/extra/compatibility/veil/VeilVertexArrayBridge.java:com.radiance.client.shader.ShaderRegistry": {
+      "count": 1,
+      "phase": 4,
+      "reason": "Existing ecology/internal-package reference pending Phase 4 migration."
+    },
+    "Radiance-Extra/versions/1.21.1-neoforge/src/main/java/com/radiance/extra/mixins/compatibility/veil/VeilShaderProgramWrapperMixins.java:com.radiance.client.shader.ExternalShaderMetadata": {
+      "count": 1,
+      "phase": 4,
+      "reason": "Existing ecology/internal-package reference pending Phase 4 migration."
+    },
+    "Radiance-Extra/versions/1.21.1-neoforge/src/main/java/com/radiance/extra/mixins/compatibility/veil/VeilShaderProgramWrapperMixins.java:com.radiance.client.shader.ShaderDefinition": {
+      "count": 1,
+      "phase": 4,
+      "reason": "Existing ecology/internal-package reference pending Phase 4 migration."
+    },
+    "Radiance-Extra/versions/1.21.1-neoforge/src/main/java/com/radiance/extra/mixins/compatibility/veil/VeilShaderProgramWrapperMixins.java:com.radiance.mixin_related.extensions.vulkan_render_integration.IExternalShaderProgram": {
+      "count": 1,
+      "phase": 4,
+      "reason": "Existing ecology/internal-package reference pending Phase 4 migration."
+    },
+    "components/native_renderer/src/core/diagnostics/computed_surface_audit.hpp:computedSurface": {
+      "count": 1,
+      "phase": 1,
+      "reason": "Existing Native ecology coupling pending Phase 1 extraction."
+    },
+    "components/native_renderer/src/core/diagnostics/ponder_capture.hpp:PonderCapture": {
+      "count": 8,
+      "phase": 1,
+      "reason": "Existing Native ecology coupling pending Phase 1 extraction."
+    },
+    "components/native_renderer/src/core/diagnostics/ponder_capture.hpp:ponder": {
+      "count": 2,
+      "phase": 1,
+      "reason": "Existing Native ecology coupling pending Phase 1 extraction."
+    },
+    "components/native_renderer/src/core/middleware/com_radiance_client_proxy_vulkan_VertexArrayProxy.cpp:Sable": {
+      "count": 6,
+      "phase": 1,
+      "reason": "Existing Native ecology coupling pending Phase 1 extraction."
+    },
+    "components/native_renderer/src/core/render/computed_surface.cpp:computedSurface": {
+      "count": 1,
+      "phase": 1,
+      "reason": "Existing Native ecology coupling pending Phase 1 extraction."
+    },
+    "components/native_renderer/src/core/render/display_output.cpp:PonderCapture": {
+      "count": 1,
+      "phase": 1,
+      "reason": "Existing Native ecology coupling pending Phase 1 extraction."
+    },
+    "components/native_renderer/src/core/render/display_output.cpp:ponder_capture": {
+      "count": 1,
+      "phase": 1,
+      "reason": "Existing Native ecology coupling pending Phase 1 extraction."
+    },
+    "components/native_renderer/src/core/render/instancing_contract.hpp:Flywheel": {
+      "count": 1,
+      "phase": 1,
+      "reason": "Existing Native ecology coupling pending Phase 1 extraction."
+    },
+    "components/native_renderer/src/core/render/modules/ui_module.cpp:Levitite": {
+      "count": 1,
+      "phase": 1,
+      "reason": "Existing Native ecology coupling pending Phase 1 extraction."
+    },
+    "components/native_renderer/src/core/render/modules/world/dlss/dlss_frame_generation.cpp:PonderCapture": {
+      "count": 2,
+      "phase": 1,
+      "reason": "Existing Native ecology coupling pending Phase 1 extraction."
+    },
+    "components/native_renderer/src/core/render/modules/world/dlss/dlss_frame_generation.cpp:ponder_capture": {
+      "count": 1,
+      "phase": 1,
+      "reason": "Existing Native ecology coupling pending Phase 1 extraction."
+    },
+    "components/native_renderer/src/core/render/modules/world/dlss/dlss_module.cpp:PonderCapture": {
+      "count": 1,
+      "phase": 1,
+      "reason": "Existing Native ecology coupling pending Phase 1 extraction."
+    },
+    "components/native_renderer/src/core/render/modules/world/dlss/dlss_module.cpp:ponder_capture": {
+      "count": 1,
+      "phase": 1,
+      "reason": "Existing Native ecology coupling pending Phase 1 extraction."
+    },
+    "components/native_renderer/src/core/render/modules/world/dlss/dlss_wrapper.hpp:m_ponderDiagnosticFrames": {
+      "count": 1,
+      "phase": 1,
+      "reason": "Existing Native ecology coupling pending Phase 1 extraction."
+    },
+    "components/native_renderer/src/core/render/modules/world/fsr_upscaler/fsr_upscaler_module.cpp:PonderCapture": {
+      "count": 1,
+      "phase": 1,
+      "reason": "Existing Native ecology coupling pending Phase 1 extraction."
+    },
+    "components/native_renderer/src/core/render/modules/world/fsr_upscaler/fsr_upscaler_module.cpp:ponder_capture": {
+      "count": 1,
+      "phase": 1,
+      "reason": "Existing Native ecology coupling pending Phase 1 extraction."
+    },
+    "components/native_renderer/src/core/render/modules/world/nrd/nrd_module.cpp:PonderCapture": {
+      "count": 1,
+      "phase": 1,
+      "reason": "Existing Native ecology coupling pending Phase 1 extraction."
+    },
+    "components/native_renderer/src/core/render/modules/world/nrd/nrd_module.cpp:ponder_capture": {
+      "count": 1,
+      "phase": 1,
+      "reason": "Existing Native ecology coupling pending Phase 1 extraction."
+    },
+    "components/native_renderer/src/core/render/ponder_budget.hpp:ponder": {
+      "count": 1,
+      "phase": 1,
+      "reason": "Existing Native ecology coupling pending Phase 1 extraction."
+    },
+    "components/native_renderer/src/core/render/scene_camera.hpp:Ponder": {
+      "count": 1,
+      "phase": 1,
+      "reason": "Existing Native ecology coupling pending Phase 1 extraction."
+    },
+    "components/native_renderer/src/shader/util/vertex.glsl:applyFlywheelAppearanceBase": {
+      "count": 3,
+      "phase": 1,
+      "reason": "Existing Native ecology coupling pending Phase 1 extraction."
+    },
+    "components/native_renderer/src/shader/util/vertex.glsl:applyFlywheelFragmentLighting": {
+      "count": 1,
+      "phase": 1,
+      "reason": "Existing Native ecology coupling pending Phase 1 extraction."
+    },
+    "components/native_renderer/src/shader/util/vertex.glsl:flywheelCardinalLight": {
+      "count": 1,
+      "phase": 1,
+      "reason": "Existing Native ecology coupling pending Phase 1 extraction."
+    },
+    "components/native_renderer/src/shader/util/vertex.glsl:flywheelCrumblingUv": {
+      "count": 2,
+      "phase": 1,
+      "reason": "Existing Native ecology coupling pending Phase 1 extraction."
+    },
+    "components/native_renderer/src/shader/world/ray_tracing/internal/default/world/default.rchit:applyFlywheelFragmentLighting": {
+      "count": 1,
+      "phase": 1,
+      "reason": "Existing Native ecology coupling pending Phase 1 extraction."
+    },
+    "components/native_renderer/src/shader/world/ray_tracing/internal/default/world/default.rchit:flywheelLightUv": {
+      "count": 2,
+      "phase": 1,
+      "reason": "Existing Native ecology coupling pending Phase 1 extraction."
+    },
+    "components/native_renderer/src/shader/world/ray_tracing/internal/default/world/default.rchit:flywheelLocalNormal": {
+      "count": 2,
+      "phase": 1,
+      "reason": "Existing Native ecology coupling pending Phase 1 extraction."
+    },
+    "components/native_renderer/src/shader/world/ray_tracing/internal/default/world/default.rchit:flywheelLocalPosition": {
+      "count": 2,
+      "phase": 1,
+      "reason": "Existing Native ecology coupling pending Phase 1 extraction."
+    },
+    "components/native_renderer/src/shader/world/ray_tracing/internal/default/world/shadow.rahit:applyFlywheelAppearanceBase": {
+      "count": 1,
+      "phase": 1,
+      "reason": "Existing Native ecology coupling pending Phase 1 extraction."
+    },
+    "components/native_renderer/src/shader/world/ray_tracing/internal/default/world/transparent_only.rchit:applyFlywheelFragmentLighting": {
+      "count": 1,
+      "phase": 1,
+      "reason": "Existing Native ecology coupling pending Phase 1 extraction."
+    },
+    "components/native_renderer/src/shader/world/ray_tracing/internal/default/world/transparent_only.rchit:flywheelLightUv": {
+      "count": 2,
+      "phase": 1,
+      "reason": "Existing Native ecology coupling pending Phase 1 extraction."
+    },
+    "components/native_renderer/src/shader/world/ray_tracing/internal/default/world/transparent_only.rchit:flywheelLocalNormal": {
+      "count": 2,
+      "phase": 1,
+      "reason": "Existing Native ecology coupling pending Phase 1 extraction."
+    },
+    "components/native_renderer/src/shader/world/ray_tracing/internal/default/world/transparent_only.rchit:flywheelLocalPosition": {
+      "count": 2,
+      "phase": 1,
+      "reason": "Existing Native ecology coupling pending Phase 1 extraction."
+    },
+    "versions/1.21.1-neoforge/src/main/java/com/radiance/api/render/ComputedSurface.java:ComputedSurface": {
+      "count": 8,
+      "phase": 4,
+      "reason": "Existing ecology/internal-package reference pending Phase 4 migration."
+    },
+    "versions/1.21.1-neoforge/src/main/java/com/radiance/api/render/LayeredWorldMaterial.java:quadColourField": {
+      "count": 1,
+      "phase": 4,
+      "reason": "Existing ecology/internal-package reference pending Phase 4 migration."
+    },
+    "versions/1.21.1-neoforge/src/main/java/com/radiance/client/proxy/world/EntityProxy.java:FLYWHEEL": {
+      "count": 3,
+      "phase": 4,
+      "reason": "Existing ecology/internal-package reference pending Phase 4 migration."
+    },
+    "versions/1.21.1-neoforge/src/main/java/com/radiance/client/render/HdrCameraEffectRenderer.java:captureVeilBlock": {
+      "count": 1,
+      "phase": 4,
+      "reason": "Existing ecology/internal-package reference pending Phase 4 migration."
+    },
+    "versions/1.21.1-neoforge/src/main/java/com/radiance/client/render/HdrCameraEffectRenderer.java:captureVeilFluid": {
+      "count": 1,
+      "phase": 4,
+      "reason": "Existing ecology/internal-package reference pending Phase 4 migration."
+    },
+    "versions/1.21.1-neoforge/src/main/java/com/radiance/client/render/HdrCameraEffectRenderer.java:veil_call": {
+      "count": 2,
+      "phase": 4,
+      "reason": "Existing ecology/internal-package reference pending Phase 4 migration."
+    },
+    "versions/1.21.1-neoforge/src/main/java/com/radiance/client/shader/CustomVertexLayout.java:SABLE_FANCY": {
+      "count": 1,
+      "phase": 4,
+      "reason": "Existing ecology/internal-package reference pending Phase 4 migration."
+    },
+    "versions/1.21.1-neoforge/src/main/java/com/radiance/mixins/vulkan_render_integration/RenderPhaseMixins.java:skipVeilDynamicBufferState": {
+      "count": 1,
+      "phase": 4,
+      "reason": "Existing ecology/internal-package reference pending Phase 4 migration."
+    },
+    "versions/1.21.1-neoforge/src/main/java/com/radiance/mixins/vulkan_render_integration/WorldRendererMixins.java:flywheelVisual": {
+      "count": 2,
+      "phase": 4,
+      "reason": "Existing ecology/internal-package reference pending Phase 4 migration."
+    }
+  },
+  "vulkan_spec": {},
+  "staged_switches": {
+    "RADIANCE_CPU_TOPOLOGY_WORKERS": {
+      "count": 1,
+      "phase": 2,
+      "reason": "Existing disabled CPU preparation experiment; resolve with the Phase 2 source funnels."
+    },
+    "RADIANCE_GS_DEFER_SHADOW_POSITIONS": {
+      "count": 1,
+      "phase": 3,
+      "reason": "Existing disabled shadow-position decode experiment; assess or retire in Phase 3 GPU work."
+    }
+  }
+}

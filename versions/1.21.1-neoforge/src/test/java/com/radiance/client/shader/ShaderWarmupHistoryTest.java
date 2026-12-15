@@ -72,6 +72,28 @@ class ShaderWarmupHistoryTest {
     }
 
     @Test
+    void firstInventoryDrawHasItemAndHighlightShadersWithoutPreviousSession() {
+        ShaderWarmupHistory history = new ShaderWarmupHistory();
+        List<ShaderWarmupHistory.Hint> cold = ShaderRegistry.buildWarmupHints(history);
+        assertTrue(
+                cold.contains(new ShaderWarmupHistory.Hint("rendertype_entity_cutout", "QUADS")));
+        assertTrue(cold.contains(new ShaderWarmupHistory.Hint("rendertype_gui_overlay", "QUADS")));
+        assertEquals(0, history.size());
+        history.record("rendertype_gui_overlay", "QUADS");
+        history.record("rendertype_entity_cutout", "QUADS");
+        assertEquals(cold, ShaderRegistry.buildWarmupHints(history));
+    }
+
+    @Test
+    void creativeItemVariantOnlyJoinsGlobalWarmupAfterActualUse() {
+        ShaderWarmupHistory history = new ShaderWarmupHistory();
+        var solid = new ShaderWarmupHistory.Hint("rendertype_entity_solid", "QUADS");
+        assertFalse(ShaderRegistry.buildWarmupHints(history).contains(solid));
+        history.record(solid.shaderName(), solid.drawMode());
+        assertTrue(ShaderRegistry.buildWarmupHints(history).contains(solid));
+    }
+
+    @Test
     void buildingWarmupCandidatesDoesNotRecordSyntheticUse() throws Exception {
         ShaderWarmupHistory history = new ShaderWarmupHistory();
         history.record("thirdparty:actual", "TRIANGLE_STRIP");

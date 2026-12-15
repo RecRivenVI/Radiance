@@ -41,6 +41,33 @@ int main() {
     require(buildGpuBudget.availableSections() == 0);
     buildGpuBudget.beginFrame(3);
     require(buildGpuBudget.availableSections() == 4);
+    FrameGpuBudget urgentBudget;
+    urgentBudget.beginFrame(1);
+    const auto firstCharge = urgentBudget.charge(urgentBudget.availableSections());
+    urgentBudget.complete(firstCharge, 16'000'000, 1);
+    require(urgentBudget.admissionLimit(4, false) == 0);
+    require(urgentBudget.admissionLimit(4, true) == 1);
+    urgentBudget.charge(1, true);
+    require(urgentBudget.admissionLimit(4, true) == 0);
+    urgentBudget.beginFrame(2);
+    require(urgentBudget.admissionLimit(4, true) == 1);
+    require(urgentBudget.admissionLimit(0, true) == 0);
+    // An old large compaction batch still progresses after its measured unit
+    // cost grows. The next frame admits a prefix, rather than waiting forever
+    // for the entire original batch to fit a 2 ms grant.
+    FrameGpuBudget copyingBudget;
+    using Work = FrameGpuBudget::Work;
+    size_t remainingCopies = 128;
+    uint64_t copyFrames = 0;
+    while (remainingCopies && ++copyFrames < 40) {
+        copyingBudget.beginFrame(copyFrames);
+        const auto count = copyingBudget.admissionLimit(uint32_t(remainingCopies), false, Work::compaction);
+        if (!count) continue;
+        const auto copyCredit = copyingBudget.charge(count, false, Work::compaction);
+        copyingBudget.complete(copyCredit, uint64_t(count) * 250'000, count, Work::compaction);
+        remainingCopies -= count;
+    }
+    require(remainingCopies == 0 && copyFrames > 1);
     reserved = buildGpuBudget.charge(4);
     require(buildGpuBudget.availableSections() == 0);
     buildGpuBudget.complete(reserved, 0, 0);

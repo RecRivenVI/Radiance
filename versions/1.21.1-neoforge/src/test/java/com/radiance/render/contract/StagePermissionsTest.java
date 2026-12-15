@@ -16,13 +16,17 @@ class StagePermissionsTest {
     void explicitPostConsumerIsNarrowAndHasAReason() {
         var permit =
                 StagePermissions.resolve(
-                        StagePermissions.Producer.VEIL_POST_PROCESS,
+                        StagePermissions.Producer.RESOLVED_WORLD_POST_PROCESS,
                         StagePermissions.Target.DEFAULT_WORLD);
         assertNotNull(permit);
+        assertNull(
+                StagePermissions.resolve(
+                        StagePermissions.Producer.RESOLVED_WORLD_POST_PROCESS,
+                        StagePermissions.Target.GUI));
         assertTrue(permit.reason().contains("excludes fixed-buffer"));
         assertNull(
                 StagePermissions.resolve(
-                        StagePermissions.Producer.VEIL_POST_PROCESS,
+                        StagePermissions.Producer.RESOLVED_WORLD_POST_PROCESS,
                         StagePermissions.Target.OFFSCREEN));
     }
 }

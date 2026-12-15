@@ -8,12 +8,10 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.mojang.blaze3d.vertex.VertexConsumer;
-import com.radiance.api.render.RenderPlatform;
 import com.radiance.api.render.RenderSpace;
 import com.radiance.api.render.SourceHooks;
 import com.radiance.api.render.SourceIntegration;
 import com.radiance.client.constant.Constants.RayTracingFlags;
-import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -131,18 +129,11 @@ class CrossSpaceAndCrumblingContractTest {
                     }
                 };
 
-        Field sourcesField = RenderPlatform.class.getDeclaredField("sources");
-        sourcesField.setAccessible(true);
-        @SuppressWarnings("unchecked")
-        List<SourceIntegration> previous = (List<SourceIntegration>) sourcesField.get(null);
-        sourcesField.set(null, List.of(stub));
-        try {
+        try (var ignored = new com.radiance.api.render.RegisteredSources(stub)) {
             assertSame(expected, SourceHooks.blockTransform(null, new BlockPos(0, 69, 0), 0.5f));
             assertNull(SourceHooks.blockTransform(null, new BlockPos(0, 65, 0), 0.5f));
-            SourceHooks.blockEntities(null, null, null, 0.5f);
+            SourceHooks.blockEntitiesWithCrumbling(null, null, null, null, 0.5f);
             assertEquals(1, worldBlockEntitiesCalls.get());
-        } finally {
-            sourcesField.set(null, previous);
         }
         space.close();
     }

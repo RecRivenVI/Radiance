@@ -38,21 +38,39 @@ public record RenderFeaturePlan(Denoising denoising, Reconstruction reconstructi
         }
     }
 
-    public void assemble() {
+    public static RenderFeaturePlan active() {
+        Presets preset = Presets.find(Pipeline.getActivePreset());
+        if (preset == Presets.RT_DLSSRR) {
+            for (var module : Pipeline.INSTANCE.getModules()) {
+                if (!PipelineAssembler.DLSS_MODULE_NAME.equals(module.name)) continue;
+                var mode = module.getAttribute("render_pipeline.module.dlss.attribute.mode");
+                if (mode != null && mode.value != null && mode.value.endsWith(".dlaa"))
+                    return new RenderFeaturePlan(Denoising.RR, Reconstruction.NATIVE);
+            }
+            return new RenderFeaturePlan(Denoising.RR, Reconstruction.DLSS);
+        }
+        return new RenderFeaturePlan(
+                Denoising.NRD,
+                preset == Presets.RT_NRD_FSR
+                        ? Reconstruction.FSR
+                        : preset == Presets.RT_NRD_XESS
+                                ? Reconstruction.XESS
+                                : Reconstruction.DLSS);
+    }
+
+    public void apply(Pipeline.Editor editor) {
         if (!available())
             throw new IllegalStateException("Requested reconstruction combination is unavailable");
-        Pipeline.switchToPresetMode(preset().key, false);
+        editor.selectPreset(preset().key);
         if (denoising == Denoising.RR) {
-            for (Module module : Pipeline.INSTANCE.getModules()) {
-                if (!"render_pipeline.module.dlss.name".equals(module.name)) continue;
-                for (var attribute : module.attributeConfigs) {
-                    if (!"render_pipeline.module.dlss.attribute.mode".equals(attribute.name))
-                        continue;
-                    if (reconstruction == Reconstruction.NATIVE)
-                        attribute.value = "render_pipeline.module.dlss.attribute.mode.dlaa";
-                    else if (attribute.value.endsWith(".dlaa"))
-                        attribute.value = "render_pipeline.module.dlss.attribute.mode.quality";
-                }
+            for (var module : editor.modules()) {
+                if (!PipelineAssembler.DLSS_MODULE_NAME.equals(module.name)) continue;
+                var mode = module.getAttribute("render_pipeline.module.dlss.attribute.mode");
+                if (mode == null) throw new IllegalStateException("Missing DLSS mode");
+                if (reconstruction == Reconstruction.NATIVE)
+                    mode.value = "render_pipeline.module.dlss.attribute.mode.dlaa";
+                else if (mode.value.endsWith(".dlaa"))
+                    mode.value = "render_pipeline.module.dlss.attribute.mode.quality";
             }
         }
     }

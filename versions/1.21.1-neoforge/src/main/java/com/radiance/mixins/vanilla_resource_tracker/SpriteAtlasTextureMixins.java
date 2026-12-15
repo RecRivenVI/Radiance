@@ -1,6 +1,7 @@
 package com.radiance.mixins.vanilla_resource_tracker;
 
 import com.llamalad7.mixinextras.sugar.Local;
+import com.radiance.client.texture.AuxiliaryTextures;
 import com.radiance.mixin_related.extensions.vanilla_resource_tracker.ISpriteExt;
 import net.minecraft.client.renderer.texture.SpriteLoader;
 import net.minecraft.client.renderer.texture.TextureAtlas;
@@ -12,6 +13,12 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 @Mixin(TextureAtlas.class)
 public abstract class SpriteAtlasTextureMixins extends AbstractTextureMixins {
+
+    @Inject(method = "upload", at = @At("RETURN"))
+    private void radiance$trackAtlasMaterials(
+            SpriteLoader.Preparations preparations, CallbackInfo ci) {
+        AuxiliaryTextures.atlasReady(getId(), preparations);
+    }
 
     @Inject(method = "upload", at = @At("HEAD"))
     private void radiance$captureVoxyAtlas(

@@ -9,6 +9,9 @@
 #include <cstdint>
 #include <span>
 #include <stdexcept>
+#include <string>
+#include <string_view>
+#include <numeric>
 #include <vector>
 
 namespace mcvr::chunkGeometry {
@@ -22,6 +25,52 @@ enum class ChunkTraversalBucket : uint8_t {
 
 inline constexpr bool isOpaqueBucket(ChunkTraversalBucket bucket) {
     return bucket != ChunkTraversalBucket::nonOpaque;
+}
+
+struct PartitionRange {
+    uint32_t first, count;
+    uint8_t bucket;
+};
+struct Partitions {
+    std::vector<uint32_t> order;
+    std::vector<PartitionRange> ranges;
+};
+
+// Classify once before moving any geometry payload. Local geometry indices and
+// metadata follow this same stable order; one canonical group adds no BLAS.
+template <class CanonicalKey>
+Partitions partition(std::span<const uint8_t> buckets,
+                     std::span<const std::string> names,
+                     bool splitBuckets,
+                     CanonicalKey canonical) {
+    if (buckets.size() != names.size() || buckets.size() > UINT32_MAX)
+        throw std::invalid_argument("Incomplete chunk partition classification");
+    Partitions result;
+    if (buckets.empty()) return result;
+    uint8_t uniform = buckets.front();
+    for (auto bucket : buckets) {
+        if (bucket > uint8_t(ChunkTraversalBucket::nonOpaque)) throw std::invalid_argument("Unknown traversal bucket");
+        if (bucket != buckets.front()) uniform = uint8_t(ChunkTraversalBucket::nonOpaque);
+    }
+    std::vector<std::string_view> keys;
+    keys.reserve(names.size());
+    for (const auto &name : names) keys.push_back(canonical(name));
+    result.order.resize(names.size());
+    std::iota(result.order.begin(), result.order.end(), 0u);
+    auto bucketOf = [&](uint32_t i) { return splitBuckets ? buckets[i] : uniform; };
+    std::stable_sort(result.order.begin(), result.order.end(), [&](uint32_t a, uint32_t b) {
+        return bucketOf(a) != bucketOf(b) ? bucketOf(a) < bucketOf(b) : keys[a] < keys[b];
+    });
+    for (uint32_t first = 0; first < result.order.size();) {
+        const auto owner = result.order[first];
+        uint32_t end = first + 1;
+        while (end < result.order.size() && bucketOf(result.order[end]) == bucketOf(owner) &&
+               keys[result.order[end]] == keys[owner])
+            ++end;
+        result.ranges.push_back({first, end - first, bucketOf(owner)});
+        first = end;
+    }
+    return result;
 }
 
 inline constexpr uint32_t effectiveFaces(uint32_t materialFlags) {

@@ -9,6 +9,28 @@ import org.junit.jupiter.api.Test;
 class WorldSceneContractTest {
 
     @Test
+    void borrowedBuffersExpireAtSubmitAndAtAbort() {
+        try (var committed = WorldScene.capture(this, "scope", 0)) {
+            var borrowed = committed.buffers();
+            assertEquals(0, committed.submit());
+            org.junit.jupiter.api.Assertions.assertThrows(
+                    IllegalStateException.class, committed::submit);
+            org.junit.jupiter.api.Assertions.assertThrows(
+                    IllegalStateException.class, committed::buffers);
+            org.junit.jupiter.api.Assertions.assertThrows(
+                    IllegalStateException.class, () -> borrowed.getBuffer(null));
+        }
+        var cancelled = WorldScene.capturePriority(this, "scope", 1);
+        var borrowed = cancelled.buffers();
+        cancelled.close();
+        cancelled.close();
+        org.junit.jupiter.api.Assertions.assertThrows(
+                IllegalStateException.class, cancelled::submit);
+        org.junit.jupiter.api.Assertions.assertThrows(
+                IllegalStateException.class, () -> borrowed.getBuffer(null));
+    }
+
+    @Test
     void explicitLineRequestsMustReachWorldReceiverAdmission() throws Exception {
         var admission =
                 WorldScene.class.getDeclaredMethod("isSurfaceMode", VertexFormat.Mode.class);

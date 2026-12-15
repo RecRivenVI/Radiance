@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 import memory_diagnostics
 import memory_guard
+import windows_gpu_events
 from memory_guard import GIB, Pressure, check_global_stop, guarded_process
 
 
@@ -19,6 +20,12 @@ def memory(commit, physical=70):
 
 
 class MemoryGuardTest(unittest.TestCase):
+    def setUp(self):
+        events = patch('windows_gpu_events.recent_events', return_value=dict(
+            available=True, systemEvents=[], liveKernelEvents=[]))
+        self.events = events.start()
+        self.addCleanup(events.stop)
+
     def test_pressure_distinguishes_independent_floors_and_sustained_loss(self):
         self.assertEqual(Pressure().observe(0, memory(32)), 'availableCommit absolute floor')
         self.assertIsNone(Pressure().observe(0, memory(49.984)))
@@ -159,3 +166,34 @@ class MemoryGuardTest(unittest.TestCase):
         self.assertEqual((env['MCVR_AFTERMATH_RESOURCE_ONLY'], env['MCVR_SHADER_SOURCE_DEBUG']), ('1', '0'))
         self.assertTrue(memory_diagnostics.diagnostic_environment(env, 'source'))
         self.assertEqual((env['MCVR_AFTERMATH_RESOURCE_ONLY'], env['MCVR_SHADER_SOURCE_DEBUG']), ('0', '1'))
+
+    def test_stop_preserves_tdr_evidence_only_after_terminating_owned_process(self):
+        spawned = threading.Event()
+        with tempfile.TemporaryDirectory() as folder:
+            case = Path(folder)
+            children = []
+
+            def events(incident):
+                self.assertIsNotNone(children[0].poll())
+                return dict(available=True, systemEvents=[dict(id=13, recordId=7)], liveKernelEvents=[])
+
+            self.events.side_effect = events
+            with self.assertRaisesRegex(RuntimeError, 'absolute floor'):
+                with guarded_process(case, [sys.executable, '-c', 'import time; time.sleep(30)'],
+                                     read=lambda: memory(20 if spawned.is_set() else 74)) as child:
+                    children.append(child)
+                    spawned.set()
+                    child.wait(timeout=4)
+            marker = json.loads((case / 'SYSTEM_MEMORY_STOP.json').read_bytes())
+            self.assertEqual(marker['windowsEventsSummary'], 'windows-gpu-events.json')
+            evidence = json.loads((case / marker['windowsEventsSummary']).read_bytes())
+            self.assertEqual(evidence['systemEvents'][0]['id'], 13)
+
+    def test_event_log_timeout_is_recorded_without_replacing_original_stop(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self.events.side_effect = subprocess.TimeoutExpired('event query', 5)
+            output = windows_gpu_events.capture(Path(folder), '2026-12-07T05:09:59+00:00')
+            report = json.loads(output.read_bytes())
+            self.assertFalse(report['available'])
+            self.assertIn('timed out', report['error'])
+            self.assertEqual(report['incidentUtc'], '2026-12-07T05:09:59+00:00')

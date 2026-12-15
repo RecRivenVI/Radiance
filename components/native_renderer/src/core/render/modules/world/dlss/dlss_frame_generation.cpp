@@ -1,3 +1,4 @@
+#include "core/vulkan/image_sync.hpp"
 #include "core/render/view_frame.hpp"
 #include "core/diagnostics/ponder_capture.hpp"
 #include "core/logging.hpp"
@@ -25,16 +26,8 @@ template <class Image>
 void transition(const std::shared_ptr<vk::CommandBuffer> &cmd,
                 const std::shared_ptr<Image> &image,
                 VkImageLayout layout) {
-    cmd->barriersBufferImage({}, {{.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                                   .srcAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-                                   .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                                   .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-                                   .oldLayout = image->imageLayout(),
-                                   .newLayout = layout,
-                                   .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                                   .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                                   .image = image,
-                                   .subresourceRange = vk::wholeColorSubresourceRange}});
+    cmd->barriersBufferImage({}, {vk::imageBarrierFrom(image, image->imageLayout(), layout, VK_PIPELINE_STAGE_2_NONE,
+                                                       VK_ACCESS_2_NONE, vk::wholeColorSubresourceRange)});
     image->imageLayout() = layout;
 }
 } // namespace
@@ -43,116 +36,17 @@ DlssFrameGeneration::~DlssFrameGeneration() {
     mcvr::StreamlineRuntime::get().disableFG();
 }
 
-void DlssFrameGeneration::blurHudless(Framework &f,
-                                      FrameworkContext &frame,
-                                      const vk::Data::OverlayPostUBO &parameters,
-                                      const std::shared_ptr<vk::DeviceLocalImage> &color) {
-    if (!frame.fgHudlessCaptured || frame.frameIndex >= hudless_.size() || !hudless_[frame.frameIndex]) return;
-    if (parameters.inSize.x <= 0 || parameters.inSize.y <= 0 ||
-        !std::isfinite(parameters.radius * parameters.radiusMultiplier))
-        throw std::invalid_argument("Invalid FG background blur parameters");
-    if (hudlessBlurScratch_.empty()) {
-        hudlessBlurScratch_.resize(f.mainFrameSlotCount());
-        hudlessBlurTables_.resize(f.mainFrameSlotCount());
-        hudlessBlurWeighted_.resize(f.mainFrameSlotCount());
-        hudlessWeightTables_.resize(f.mainFrameSlotCount());
-        hudlessBlurSampler_ = vk::Sampler::create(f.device(), VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_NEAREST,
-                                                  VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
-    }
-    auto source = hudless_[frame.frameIndex];
-    auto &scratch = hudlessBlurScratch_[frame.frameIndex];
-    auto &table = hudlessBlurTables_[frame.frameIndex];
-    auto &weighted = hudlessBlurWeighted_[frame.frameIndex];
-    auto &weightTable = hudlessWeightTables_[frame.frameIndex];
-    if (!color || color->width() != source->width() || color->height() != source->height())
-        throw std::invalid_argument("FG background blur coverage extent mismatch");
-    if (!scratch) {
-        scratch = vk::DeviceLocalImage::create(f.device(), f.vma(), false, source->width(), source->height(), 1,
-                                               source->vkFormat(),
-                                               VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
-        weighted = vk::DeviceLocalImage::create(f.device(), f.vma(), false, source->width(), source->height(), 1,
-                                                VK_FORMAT_R16G16B16A16_SFLOAT,
-                                                VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
-        table =
-            vk::DescriptorTableBuilder{}
-                .beginDescriptorLayoutSet()
-                .beginDescriptorLayoutSetBinding()
-                .defineDescriptorLayoutSetBinding(
-                    {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT})
-                .defineDescriptorLayoutSetBinding({1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT})
-                .endDescriptorLayoutSetBinding()
-                .endDescriptorLayoutSet()
-                .definePushConstant({VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(glm::vec4)})
-                .build(f.device());
-        table->bindSamplerImage(hudlessBlurSampler_, weighted, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 0, 0);
-        table->bindImage(scratch, VK_IMAGE_LAYOUT_GENERAL, 0, 1);
-        weightTable =
-            vk::DescriptorTableBuilder{}
-                .beginDescriptorLayoutSet()
-                .beginDescriptorLayoutSetBinding()
-                .defineDescriptorLayoutSetBinding(
-                    {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT})
-                .defineDescriptorLayoutSetBinding({1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT})
-                .defineDescriptorLayoutSetBinding(
-                    {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT})
-                .endDescriptorLayoutSetBinding()
-                .endDescriptorLayoutSet()
-                .build(f.device());
-        weightTable->bindSamplerImage(hudlessBlurSampler_, source, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 0, 0);
-        weightTable->bindSamplerImage(hudlessBlurSampler_, color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 2, 0);
-        weightTable->bindImage(weighted, VK_IMAGE_LAYOUT_GENERAL, 0, 1);
-        if (!hudlessWeightPipeline_) {
-            auto shader = vk::Shader::create(
-                f.device(), (Renderer::folderPath / "shaders/world/upscaler/fg_hudless_weight_comp.spv").string());
-            hudlessWeightPipeline_ =
-                vk::ComputePipelineBuilder{}.defineShader(shader).definePipelineLayout(weightTable).build(f.device());
-        }
-        if (!hudlessBlurPipeline_) {
-            auto shader = vk::Shader::create(
-                f.device(), (Renderer::folderPath / "shaders/world/upscaler/fg_hudless_blur_comp.spv").string());
-            hudlessBlurPipeline_ =
-                vk::ComputePipelineBuilder{}.defineShader(shader).definePipelineLayout(table).build(f.device());
-        }
-    }
-    auto cmd = frame.recordingOverlayCommands();
-    const auto colorLayout = color->imageLayout();
-    transition(cmd, color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    transition(cmd, source, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    transition(cmd, weighted, VK_IMAGE_LAYOUT_GENERAL);
-    cmd->bindDescriptorTable(weightTable, VK_PIPELINE_BIND_POINT_COMPUTE)->bindComputePipeline(hudlessWeightPipeline_);
-    vkCmdDispatch(cmd->vkCommandBuffer(), (source->width() + 7) / 8, (source->height() + 7) / 8, 1);
-    transition(cmd, weighted, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    transition(cmd, scratch, VK_IMAGE_LAYOUT_GENERAL);
-    const auto push = mcvr::ui::blurParameters(parameters.inSize.x, parameters.inSize.y, parameters.blurDir.x,
-                                               parameters.blurDir.y, parameters.radius, parameters.radiusMultiplier);
-    cmd->bindDescriptorTable(table, VK_PIPELINE_BIND_POINT_COMPUTE)->bindComputePipeline(hudlessBlurPipeline_);
-    vkCmdPushConstants(cmd->vkCommandBuffer(), table->vkPipelineLayout(), VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push),
-                       &push);
-    vkCmdDispatch(cmd->vkCommandBuffer(), (source->width() + 7) / 8, (source->height() + 7) / 8, 1);
-    transition(cmd, scratch, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-    transition(cmd, source, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-    VkImageCopy copy{};
-    copy.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    copy.dstSubresource = copy.srcSubresource;
-    copy.extent = {source->width(), source->height(), 1};
-    vkCmdCopyImage(cmd->vkCommandBuffer(), scratch->vkImage(), scratch->imageLayout(), source->vkImage(),
-                   source->imageLayout(), 1, &copy);
-    transition(cmd, source, VK_IMAGE_LAYOUT_GENERAL);
-    transition(cmd, color, colorLayout);
-    ++frame.fgWeightedBlurPasses;
-}
-
 void DlssFrameGeneration::captureHudless(Framework &f,
                                          FrameworkContext &frame,
-                                         const std::shared_ptr<vk::DeviceLocalImage> &color) {
-    if (!DLSSModule::fgAvailable || failed_) return;
+                                         const std::shared_ptr<vk::DeviceLocalImage> &color,
+                                         const std::shared_ptr<vk::DeviceLocalImage> &target) {
+    if (!DLSSModule::fgAvailable || failed_ || !target) return;
     if (hudless_.empty()) hudless_.resize(f.mainFrameSlotCount());
     auto &image = hudless_[frame.frameIndex];
-    if (!image)
-        image = vk::DeviceLocalImage::create(
-            f.device(), f.vma(), false, color->width(), color->height(), 1, color->vkFormat(),
-            VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-                VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+    if (target->width() != color->width() || target->height() != color->height() ||
+        target->vkFormat() != color->vkFormat())
+        throw std::logic_error("HUD-less target differs from the owning UI attachment");
+    image = target;
     auto cmd = frame.recordingOverlayCommands();
     const auto savedLayout = color->imageLayout();
     // World post-processing owns RGB, not GUI coverage. Establish alpha only at
@@ -188,7 +82,7 @@ void DlssFrameGeneration::captureHudless(Framework &f,
     vkCmdCopyImage(cmd->vkCommandBuffer(), color->vkImage(), color->imageLayout(), image->vkImage(),
                    image->imageLayout(), 1, &copy);
     transition(cmd, color, savedLayout);
-    transition(cmd, image, VK_IMAGE_LAYOUT_GENERAL);
+    transition(cmd, image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     frame.fgHudlessCaptured = true;
 }
 
@@ -207,12 +101,13 @@ bool DlssFrameGeneration::initialize(Framework &f,
             << std::endl;
         return false;
     }
-    depth_ = vk::DeviceLocalImage::create(
-        device_, f.vma(), false, linearDepth->width(), linearDepth->height(), 1, VK_FORMAT_R32_SFLOAT,
-        VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+    depth_.resize(f.mainFrameSlotCount());
     auto shader = vk::Shader::create(
         device_, (Renderer::folderPath / "shaders/world/upscaler/dlss_device_depth_comp.spv").string());
     for (uint32_t i = 0; i < f.mainFrameSlotCount(); ++i) {
+        depth_[i] = vk::DeviceLocalImage::create(
+            device_, f.vma(), false, linearDepth->width(), linearDepth->height(), 1, VK_FORMAT_R32_SFLOAT,
+            VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
         auto table =
             vk::DescriptorTableBuilder{}
                 .beginDescriptorLayoutSet()
@@ -229,17 +124,18 @@ bool DlssFrameGeneration::initialize(Framework &f,
                 .endDescriptorLayoutSet()
                 .definePushConstant({.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT, .offset = 0, .size = sizeof(glm::vec4)})
                 .build(device_);
-        table->bindImage(depth_, VK_IMAGE_LAYOUT_GENERAL, 0, 1);
+        table->bindImage(depth_[i], VK_IMAGE_LAYOUT_GENERAL, 0, 1);
         depthTables_.push_back(table);
     }
     depthPipeline_ =
         vk::ComputePipelineBuilder{}.defineShader(shader).definePipelineLayout(depthTables_[0]).build(device_);
-    uiAlpha_ = vk::DeviceLocalImage::create(
-        device_, f.vma(), false, color->width(), color->height(), 1, VK_FORMAT_R32_SFLOAT,
-        VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+    uiAlpha_.resize(f.mainFrameSlotCount());
     auto uiShader = vk::Shader::create(
         device_, (Renderer::folderPath / "shaders/world/upscaler/dlss_ui_coverage_comp.spv").string());
     for (uint32_t i = 0; i < f.mainFrameSlotCount(); ++i) {
+        uiAlpha_[i] = vk::DeviceLocalImage::create(
+            device_, f.vma(), false, color->width(), color->height(), 1, VK_FORMAT_R32_SFLOAT,
+            VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
         auto table = vk::DescriptorTableBuilder{}
                          .beginDescriptorLayoutSet()
                          .beginDescriptorLayoutSetBinding()
@@ -254,7 +150,7 @@ bool DlssFrameGeneration::initialize(Framework &f,
                          .endDescriptorLayoutSetBinding()
                          .endDescriptorLayoutSet()
                          .build(device_);
-        table->bindImage(uiAlpha_, VK_IMAGE_LAYOUT_GENERAL, 0, 2);
+        table->bindImage(uiAlpha_[i], VK_IMAGE_LAYOUT_GENERAL, 0, 2);
         uiTables_.push_back(table);
     }
     uiPipeline_ = vk::ComputePipelineBuilder{}.defineShader(uiShader).definePipelineLayout(uiTables_[0]).build(device_);
@@ -318,8 +214,10 @@ DlssFrameGeneration::record(Framework &f, FrameworkContext &frame, const std::sh
         mcvr::StreamlineRuntime::get().disableFG();
         return color;
     }
-    if (depth_->width() != linearDepth->width() || depth_->height() != linearDepth->height() ||
-        uiAlpha_->width() != color->width() || uiAlpha_->height() != color->height()) {
+    const auto &depth = depth_.at(frame.frameIndex);
+    const auto &uiAlpha = uiAlpha_.at(frame.frameIndex);
+    if (depth->width() != linearDepth->width() || depth->height() != linearDepth->height() ||
+        uiAlpha->width() != color->width() || uiAlpha->height() != color->height()) {
         reset_ = true;
         mcvr::StreamlineRuntime::get().disableFG();
         return color;
@@ -330,28 +228,27 @@ DlssFrameGeneration::record(Framework &f, FrameworkContext &frame, const std::sh
     auto table = depthTables_[frame.frameIndex];
     table->bindImage(linearDepth, VK_IMAGE_LAYOUT_GENERAL, 0, 0);
     transition(cmd, linearDepth, VK_IMAGE_LAYOUT_GENERAL);
-    transition(cmd, depth_, VK_IMAGE_LAYOUT_GENERAL);
+    transition(cmd, depth, VK_IMAGE_LAYOUT_GENERAL);
     cmd->bindDescriptorTable(table, VK_PIPELINE_BIND_POINT_COMPUTE)->bindComputePipeline(depthPipeline_);
     const mcvr::view::Frame viewFrame{
-        frame.frameIndex, 0, {depth_->width(), depth_->height()}, {uiAlpha_->width(), uiAlpha_->height()}, ubo,
-        nullptr};
+        frame.frameIndex, 0, {depth->width(), depth->height()}, {uiAlpha->width(), uiAlpha->height()}, ubo, nullptr};
     viewFrame.validate();
     const auto &p = viewFrame.current.cameraProjMat;
     const glm::vec4 coefficients(p[2][2], p[3][2], p[2][3], p[3][3]);
     vkCmdPushConstants(cmd->vkCommandBuffer(), table->vkPipelineLayout(), VK_SHADER_STAGE_COMPUTE_BIT, 0,
                        sizeof(coefficients), &coefficients);
-    vkCmdDispatch(cmd->vkCommandBuffer(), (depth_->width() + 15) / 16, (depth_->height() + 15) / 16, 1);
+    vkCmdDispatch(cmd->vkCommandBuffer(), (depth->width() + 15) / 16, (depth->height() + 15) / 16, 1);
     auto hudless = f.encodeDisplay(frame, hudless_[frame.frameIndex], 1);
     transition(cmd, hudless, VK_IMAGE_LAYOUT_GENERAL);
-    transition(cmd, uiAlpha_, VK_IMAGE_LAYOUT_GENERAL);
+    transition(cmd, uiAlpha, VK_IMAGE_LAYOUT_GENERAL);
     auto uiTable = uiTables_[frame.frameIndex];
     uiTable->bindImage(canvas, VK_IMAGE_LAYOUT_GENERAL, 0, 0);
     transition(cmd, canvas, VK_IMAGE_LAYOUT_GENERAL);
     cmd->bindDescriptorTable(uiTable, VK_PIPELINE_BIND_POINT_COMPUTE)->bindComputePipeline(uiPipeline_);
-    vkCmdDispatch(cmd->vkCommandBuffer(), (uiAlpha_->width() + 15) / 16, (uiAlpha_->height() + 15) / 16, 1);
+    vkCmdDispatch(cmd->vkCommandBuffer(), (uiAlpha->width() + 15) / 16, (uiAlpha->height() + 15) / 16, 1);
     transition(cmd, hudless, VK_IMAGE_LAYOUT_GENERAL);
-    transition(cmd, uiAlpha_, VK_IMAGE_LAYOUT_GENERAL);
-    transition(cmd, depth_, VK_IMAGE_LAYOUT_GENERAL);
+    transition(cmd, uiAlpha, VK_IMAGE_LAYOUT_GENERAL);
+    transition(cmd, depth, VK_IMAGE_LAYOUT_GENERAL);
     transition(cmd, motionVectors, VK_IMAGE_LAYOUT_GENERAL);
     auto &sl = mcvr::StreamlineRuntime::get();
     auto token = sl.frame();
@@ -362,8 +259,8 @@ DlssFrameGeneration::record(Framework &f, FrameworkContext &frame, const std::sh
     // UIAlpha is the preferred input. Menu gating is explicit; the SDK's
     // optional automatic detector requires UIColorAndAlpha instead.
     options.flags = sl::DLSSGFlags::eRetainResourcesWhenOff;
-    options.mvecDepthWidth = depth_->width();
-    options.mvecDepthHeight = depth_->height();
+    options.mvecDepthWidth = depth->width();
+    options.mvecDepthHeight = depth->height();
     options.enableUserInterfaceRecomposition = sl::eTrue;
     options.onErrorCallback = [](const sl::APIError &error) {
         const auto result = static_cast<VkResult>(error.vkRes);
@@ -394,7 +291,7 @@ DlssFrameGeneration::record(Framework &f, FrameworkContext &frame, const std::sh
         sl.disableFG();
         return color;
     }
-    const std::shared_ptr<vk::DeviceLocalImage> images[]{depth_, motionVectors, hudless, uiAlpha_};
+    const std::shared_ptr<vk::DeviceLocalImage> images[]{depth, motionVectors, hudless, uiAlpha};
     const sl::BufferType types[]{sl::kBufferTypeDepth, sl::kBufferTypeMotionVectors, sl::kBufferTypeHUDLessColor,
                                  sl::kBufferTypeUIAlpha};
     std::array<sl::Resource, 4> resources{};
@@ -420,7 +317,7 @@ DlssFrameGeneration::record(Framework &f, FrameworkContext &frame, const std::sh
             mcvr::diagnostics::PonderCapture::begin(f.shared_from_this(), Renderer::instance().buffers(), "FG")) {
         capture->copy(f.shared_from_this(), cmd, "final-color", color);
         capture->copy(f.shared_from_this(), cmd, "hudless", hudless);
-        capture->copy(f.shared_from_this(), cmd, "ui-alpha", uiAlpha_);
+        capture->copy(f.shared_from_this(), cmd, "ui-alpha", uiAlpha);
         std::ofstream(capture->directory / "contract.txt")
             << "standard=Final=PremultipliedUI+(1-alpha)*Hudless\n"
             << "fgRequested=1\n"

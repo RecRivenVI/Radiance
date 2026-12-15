@@ -83,11 +83,11 @@ void main() {
     if (worldUBO.skyType == 1 && VPT_CLOUD_MODE == 2u) {
         VolumetricCloudResult cloudResult =
             rayUseIndirectVolumetricCloud(mainRay) ?
-                applyVolumetricCloudBudgeted(gl_WorldRayOriginEXT, rayDir, backgroundRadiance,
+                applyVolumetricCloudBudgeted(sceneCameraPosition(gl_WorldRayOriginEXT, worldUBO), rayDir, backgroundRadiance,
                                              VPT_INDIRECT_VOLUMETRIC_CLOUD_VIEW_STEPS,
                                              VPT_INDIRECT_VOLUMETRIC_CLOUD_LIGHT_STEPS,
                                              VPT_INDIRECT_VOLUMETRIC_CLOUD_AMBIENT_STEPS) :
-                applyVolumetricCloud(gl_WorldRayOriginEXT, rayDir, backgroundRadiance);
+                applyVolumetricCloud(sceneCameraPosition(gl_WorldRayOriginEXT, worldUBO), rayDir, backgroundRadiance);
         backgroundRadiance = cloudResult.color;
         vec3 clampedBackground = max(backgroundRadiance, vec3(0.0));
         vec3 cloudOnly = max(cloudResult.color - clampedBackground * cloudResult.transmittance, vec3(0.0));

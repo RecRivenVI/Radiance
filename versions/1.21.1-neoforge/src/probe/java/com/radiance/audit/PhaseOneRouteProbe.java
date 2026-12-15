@@ -16,6 +16,8 @@ import net.neoforged.neoforge.event.tick.ServerTickEvent;
 /** Owned continuous 20 Hz camera routes; never sends host input or changes loading-chain stages. */
 final class PhaseOneRouteProbe {
     private static final String ROUTE = System.getProperty("radiance.audit.phaseOneRoute", "");
+    private static final String DEBUG_LINES =
+            System.getProperty("radiance.audit.phaseOneDebugLines", "off");
     private static final org.slf4j.Logger LOG = com.mojang.logging.LogUtils.getLogger();
     private static final Gson JSON = new Gson();
     private static int stage;
@@ -107,6 +109,14 @@ final class PhaseOneRouteProbe {
             if (stage == 1) {
                 var server = mc.getSingleplayerServer();
                 if (server == null) throw new IllegalStateException("Integrated server required");
+                switch (DEBUG_LINES) {
+                    case "off" -> {}
+                    case "hitboxes" -> mc.getEntityRenderDispatcher().setRenderHitBoxes(true);
+                    case "borders" -> mc.debugRenderer.switchRenderChunkborder();
+                    default ->
+                            throw new IllegalArgumentException(
+                                    "Unknown debug lines: " + DEBUG_LINES);
+                }
                 playerId = mc.player.getUUID();
                 positioning =
                         server.submit(
@@ -306,6 +316,7 @@ final class PhaseOneRouteProbe {
         var row = new java.util.LinkedHashMap<String, Object>();
         row.put("event", event);
         row.put("route", ROUTE);
+        row.put("debug_lines", DEBUG_LINES);
         row.put("java_ns", now);
         row.put("epoch_ms", System.currentTimeMillis());
         row.put("frame", FrameProfiler.frameToken());

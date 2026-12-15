@@ -47,11 +47,16 @@ class UploadPacer {
 // Charge a predicted interval at admission, then reconcile when the queue's
 // fence yields GPU timestamps. A single indivisible section can still overrun.
 class FrameGpuBudget {
+  public:
+    enum class Work { build, compaction };
+
+  private:
     static constexpr int64_t frameBudgetNs = 2'000'000;
     static constexpr int64_t debtLimitNs = 8 * frameBudgetNs;
     uint64_t frame_ = 0;
     int64_t credit_ = frameBudgetNs;
-    int64_t perSectionNs_ = 150'000;
+    std::array<int64_t, 2> perSectionNs_{150'000, 25'000};
+    uint64_t interactionBorrowFrame_ = std::numeric_limits<uint64_t>::max();
 
   public:
     void beginFrame(uint64_t frame) {
@@ -60,20 +65,29 @@ class FrameGpuBudget {
         credit_ = std::min(frameBudgetNs, credit_ + grants * frameBudgetNs);
         frame_ = frame;
     }
-    uint32_t availableSections() const {
-        return uint32_t(std::max<int64_t>(0, credit_) / perSectionNs_);
+    uint32_t availableSections(Work kind = Work::build) const {
+        return uint32_t(std::max<int64_t>(0, credit_) / perSectionNs_[size_t(kind)]);
     }
-    int64_t charge(size_t sections) {
-        const auto cost = int64_t(sections) * perSectionNs_;
+    uint32_t admissionLimit(uint32_t maximum, bool interactive, Work kind = Work::build) const {
+        // One indivisible nearby update may borrow per frame, never an unbounded
+        // interactive batch. Timestamp reconciliation charges all borrowed work.
+        const auto available = availableSections(kind);
+        const auto urgent = interactive && interactionBorrowFrame_ != frame_ ? 1u : 0u;
+        return std::min(maximum, std::max(available, urgent));
+    }
+    int64_t charge(size_t sections, bool interactive = false, Work kind = Work::build) {
+        if (interactive && sections > availableSections(kind)) interactionBorrowFrame_ = frame_;
+        const auto cost = int64_t(sections) * perSectionNs_[size_t(kind)];
         credit_ -= cost;
         return cost;
     }
-    void complete(int64_t reserved, uint64_t elapsed, size_t sections) {
+    void complete(int64_t reserved, uint64_t elapsed, size_t sections, Work kind = Work::build) {
         const auto measured = int64_t(std::min<uint64_t>(elapsed, 2 * debtLimitNs));
         credit_ = std::clamp(credit_ + reserved - measured, -debtLimitNs, frameBudgetNs);
         if (elapsed && sections) {
             const auto sample = std::clamp(measured / int64_t(sections), int64_t(25'000), frameBudgetNs);
-            perSectionNs_ = std::max(sample, (7 * perSectionNs_ + sample) / 8);
+            auto &estimate = perSectionNs_[size_t(kind)];
+            estimate = std::max(sample, (7 * estimate + sample) / 8);
         }
     }
 };

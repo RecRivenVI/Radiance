@@ -32,9 +32,12 @@ public class ShaderPackSettingsScreen extends Screen {
     private Module module;
     private int scrollY = 0;
 
-    public ShaderPackSettingsScreen(Screen parent) {
+    private final Pipeline.Editor editor;
+
+    ShaderPackSettingsScreen(Screen parent, Pipeline.Editor editor) {
         super(Component.translatable(TITLE));
         this.parent = parent;
+        this.editor = editor;
     }
 
     @Override
@@ -45,8 +48,8 @@ public class ShaderPackSettingsScreen extends Screen {
                         .build());
 
         rows.clear();
-        module = Pipeline.getRayTracingModule();
-        List<AttributeConfig> list = Pipeline.getRayTracingShaderPackAttributes();
+        module = editor.world();
+        List<AttributeConfig> list = editor.packAttributes();
         if (module == null || list.isEmpty()) {
             return;
         }
@@ -64,10 +67,6 @@ public class ShaderPackSettingsScreen extends Screen {
 
     @Override
     public void onClose() {
-        if (module != null) {
-            Pipeline.getModuleAttributes(module);
-            Pipeline.savePipeline();
-        }
         Minecraft.getInstance().setScreen(parent);
     }
 

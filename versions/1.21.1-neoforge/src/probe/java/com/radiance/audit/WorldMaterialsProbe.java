@@ -45,7 +45,8 @@ public final class WorldMaterialsProbe {
     private static boolean snapshotPending;
     private static boolean deepProfileStarted;
     private static long nextDeepQueueCheck;
-    private static long quiesceStarted;
+    private static long quiesceStarted, nextQuiesceCheck;
+    private static int idleServerTick = -1;
     private static boolean effectiveSettingsChecked;
     private static java.util.concurrent.CompletableFuture<Void> setup;
     private static int lightToggleStep;
@@ -259,12 +260,89 @@ public final class WorldMaterialsProbe {
                 return;
             }
             if (!CityFrameComparisonProbe.viewportReady(mc, now)) return;
+            if (MODE.equals("diagram-preview")) {
+                var readyFile =
+                        mc.gameDirectory.toPath().resolve("diagram-parity/preview-ready.txt");
+                if (Files.isRegularFile(readyFile)) {
+                    RESULT.put("fixture", Files.readString(readyFile));
+                    finish(mc);
+                }
+                return;
+            }
+            if (MODE.equals("actor-layers")) {
+                if (RendererReplacementProbe.pollActors(mc, RESULT)) finish(mc);
+                return;
+            }
+            if (ParticleSheetProbe.ACTIVE) {
+                if (ParticleSheetProbe.poll(mc, now, RESULT)) finish(mc);
+                return;
+            }
+            if (MovingModelsProbe.ACTIVE) {
+                if (MovingModelsProbe.poll(mc, now, RESULT)) finish(mc);
+                return;
+            }
+            if (MODE.equals("geometry-budget")) {
+                if (GeometryBudgetProbe.poll(mc, now, RESULT)) finish(mc);
+                return;
+            }
+            if (MODE.equals("block-publication")) {
+                if (BlockPublicationProbe.poll(mc, now, RESULT)) finish(mc);
+                return;
+            }
+            if (MODE.equals("entity-publication")) {
+                if (EntityPublicationProbe.poll(mc, now, RESULT)) finish(mc);
+                return;
+            }
+            if (MODE.equals("source-admission") || MODE.equals("source-pack")) {
+                if (++frames < 80) return;
+                if (MODE.equals("source-pack")) UnregisteredSourceProbe.verifyPack(RESULT);
+                else UnregisteredSourceProbe.verifyAdmission(RESULT);
+                finish(mc);
+                return;
+            }
+            if (MODE.equals("rebuild-stress")) {
+                if (RebuildStressProbe.poll(mc, now, RESULT)) finish(mc);
+                return;
+            }
+            if (MODE.equals("light-snapshot") || MODE.equals("light-index-oracle")) {
+                if (LightSnapshotProbe.poll(mc, now, RESULT)) finish(mc);
+                return;
+            }
+            if (MODE.equals("palette-snapshot")) {
+                if (!LightSnapshotProbe.poll(mc, now, RESULT)) return;
+                RESULT.put("paletteSnapshot", PaletteSnapshotProbe.verify());
+                finish(mc);
+                return;
+            }
+            if (MODE.equals("pipeline-settings") || MODE.equals("pipeline-tone")) {
+                if (PipelineSettingsProbe.poll(mc, RESULT, MODE.equals("pipeline-tone")))
+                    finish(mc);
+                return;
+            }
+            if (MODE.startsWith("settings-persistence-")) {
+                if (SettingsPersistenceProbe.poll(mc, now, RESULT)) finish(mc);
+                return;
+            }
             if (MODE.equals("far-coordinates")) {
                 if (FarCoordinatesProbe.poll(mc, now, RESULT)) finish(mc);
                 return;
             }
             if ((MODE.startsWith("wave2-") || MODE.startsWith("reconstruction-"))) {
                 if (AlgorithmPackContractProbe.poll(MODE, mc, now, RESULT)) finish(mc);
+                return;
+            }
+            if (MODE.equals("optical-quality") || MODE.equals("optical-coverage")) {
+                if (OpticalQualityProbe.poll(mc, RESULT, MODE.equals("optical-coverage")))
+                    finish(mc);
+                return;
+            }
+            if (MODE.equals("optical-balance") || MODE.equals("optical-cost")) {
+                if (OpticalBalanceProbe.poll(mc, RESULT, now, MODE.equals("optical-cost")))
+                    finish(mc);
+                return;
+            }
+            if (MODE.equals("optical-city")) {
+                if (OpticalQualityProbe.city(mc, RESULT, now)) finish(mc);
                 return;
             }
             if (MODE.equals("optical-motion")) {
@@ -677,13 +755,22 @@ public final class WorldMaterialsProbe {
             if (!plain.is(net.minecraft.world.level.block.Blocks.GLASS)
                     || !coloured.is(net.minecraft.world.level.block.Blocks.BLUE_STAINED_GLASS))
                 return;
+            var fluidContact = new net.minecraft.core.BlockPos(6, 67, 0);
+            if (!RESULT.containsKey("fluidContactClientFirstObserved"))
+                RESULT.put(
+                        "fluidContactClientFirstObserved",
+                        FluidBoundaryProbe.contactFixtureState(mc, fluidContact));
+            // The north neighbor is in the adjacent z=-1 chunk. Server setup
+            // completion does not guarantee its block updates reached the client.
+            if (!FluidBoundaryProbe.contactFixtureReady(mc, fluidContact)) return;
+            RESULT.put(
+                    "fluidContactClientReady",
+                    FluidBoundaryProbe.contactFixtureState(mc, fluidContact));
             RESULT.put(
                     "productionFluid",
                     FluidBoundaryProbe.capture(mc, new net.minecraft.core.BlockPos(2, 68, 2)));
             RESULT.put(
-                    "productionFluidContact",
-                    FluidBoundaryProbe.captureContact(
-                            mc, new net.minecraft.core.BlockPos(6, 67, 0)));
+                    "productionFluidContact", FluidBoundaryProbe.captureContact(mc, fluidContact));
             var plainLayer =
                     net.minecraft.client.renderer.ItemBlockRenderTypes.getChunkRenderType(plain);
             var colouredLayer =
@@ -731,7 +818,17 @@ public final class WorldMaterialsProbe {
                         0,
                         0);
         }
-        if (now - transition < 4_000_000_000L || ++frames < 45) return;
+        if (now - transition < 4_000_000_000L) return;
+        if (++frames == 22
+                && MODE.equals("media")
+                && scenes[scene][0].equals("pane-camera-inside")
+                && Boolean.getBoolean("radiance.audit.paneCapture")) {
+            Files.writeString(
+                    mc.gameDirectory.toPath().resolve("radiance-world-capture.request"),
+                    "pane-camera-inside",
+                    java.nio.file.StandardOpenOption.CREATE_NEW);
+        }
+        if (frames < 45) return;
         if (MODE.equals("parallax")
                 && scenes[scene][0].equals("weather-rain")
                 && mc.level.getRainLevel(1.0F) < 0.95F) return;
@@ -1151,7 +1248,7 @@ public final class WorldMaterialsProbe {
         com.radiance.client.pipeline.Pipeline.build();
     }
 
-    private static void command(Minecraft mc, String command) {
+    static void command(Minecraft mc, String command) {
         var server = java.util.Objects.requireNonNull(mc.getSingleplayerServer());
         server.execute(
                 () ->
@@ -1168,60 +1265,48 @@ public final class WorldMaterialsProbe {
         if (server == null) return true;
         long now = System.nanoTime();
         if (quiesceStarted == 0L) quiesceStarted = now;
-        if (now - quiesceStarted > 10_000_000_000L) return true;
-        return server.submit(
-                        () -> {
-                            boolean busy = false;
-                            for (var level : server.getAllLevels()) {
-                                var chunkSource = level.getChunkSource();
-                                chunkSource.removeTicketsOnClosing();
-                                var chunkMap = chunkSource.chunkMap;
-                                chunkMap.getDistanceManager().runAllUpdates(chunkMap);
-                                chunkMap.runGenerationTasks();
-                                if (chunkSource.getPendingTasksCount() > 0) busy = true;
-                                try {
-                                    var taskField =
-                                            net.minecraft.server.level.GenerationChunkHolder.class
-                                                    .getDeclaredField("task");
-                                    taskField.setAccessible(true);
-                                    for (String fieldName :
-                                            new String[] {"updatingChunkMap", "pendingUnloads"}) {
-                                        var mapField =
-                                                net.minecraft.server.level.ChunkMap.class
-                                                        .getDeclaredField(fieldName);
-                                        mapField.setAccessible(true);
-                                        var map = (java.util.Map<?, ?>) mapField.get(chunkMap);
-                                        for (Object value : map.values()) {
-                                            if (value
-                                                    instanceof
-                                                    net.minecraft.server.level.GenerationChunkHolder
-                                                            holder) {
-                                                var taskRef =
-                                                        (java.util.concurrent.atomic
-                                                                                .AtomicReference<
-                                                                        ?>)
-                                                                taskField.get(holder);
-                                                if (taskRef != null
-                                                        && taskRef.get()
-                                                                instanceof
-                                                                net.minecraft.server.level
-                                                                                .ChunkGenerationTask
-                                                                        genTask) {
-                                                    genTask.markForCancellation();
-                                                }
-                                                if (holder.getGenerationRefCount() > 0) {
-                                                    busy = true;
-                                                }
-                                            }
-                                        }
+        if (now < nextQuiesceCheck) return false;
+        nextQuiesceCheck = now + 100_000_000L;
+        // Keep ticking until generation releases its claims. Forcing ticket removal or
+        // cancelling tasks here can make shutdown reschedule the same unload indefinitely.
+        int tick =
+                server.submit(
+                                () -> {
+                                    for (var level : server.getAllLevels()) {
+                                        var source = level.getChunkSource();
+                                        if (source.getPendingTasksCount() > 0
+                                                || !readyToSave(source.chunkMap)) return -1;
                                     }
-                                    chunkMap.runGenerationTasks();
-                                } catch (ReflectiveOperationException ignored) {
-                                }
-                            }
-                            return !busy;
-                        })
-                .join();
+                                    return server.getTickCount();
+                                })
+                        .join();
+        if (tick < 0 || idleServerTick < 0) {
+            idleServerTick = tick;
+            return false;
+        }
+        if (tick == idleServerTick && !server.isPaused()) return false;
+        RESULT.put("serverDrainMillis", (now - quiesceStarted) / 1_000_000.0);
+        return true;
+    }
+
+    private static boolean readyToSave(net.minecraft.server.level.ChunkMap chunks) {
+        // Both maps can hold chunks with pending generation. Only inspect them on the server
+        // thread.
+        try {
+            for (String name : new String[] {"updatingChunkMap", "pendingUnloads"}) {
+                var field = net.minecraft.server.level.ChunkMap.class.getDeclaredField(name);
+                field.setAccessible(true);
+                var holders = (Map<?, ?>) field.get(chunks);
+                for (Object value : holders.values()) {
+                    if (!((net.minecraft.server.level.ChunkHolder) value).isReadyForSaving()) {
+                        return false;
+                    }
+                }
+            }
+        } catch (ReflectiveOperationException failure) {
+            throw new IllegalStateException("Cannot verify server chunk save readiness", failure);
+        }
+        return true;
     }
 
     static void finish(Minecraft mc) {

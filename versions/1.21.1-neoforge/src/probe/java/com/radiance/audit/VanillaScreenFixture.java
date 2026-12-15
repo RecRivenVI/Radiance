@@ -18,7 +18,9 @@ import net.neoforged.neoforge.client.event.RenderBlockScreenEffectEvent;
 import net.neoforged.neoforge.client.event.RenderLevelStageEvent;
 import net.neoforged.neoforge.common.NeoForge;
 
-/** Exercises vanilla camera producers and an external program on the world composition path. */
+/**
+ * Exercises vanilla camera producers and built-in post-processing on the world composition path.
+ */
 final class VanillaScreenFixture {
     private static final EntityType<?>[] CAMERAS = {
         EntityType.CREEPER, EntityType.SPIDER, EntityType.ENDERMAN
@@ -27,7 +29,6 @@ final class VanillaScreenFixture {
     private static long since;
     private static double screenEffectScale;
     private static CompletableFuture<Void> reload;
-    private static ScreenEffects.SpirvProgram custom;
     private static ScreenEffects.Plan plan;
     private static int submissions;
     private static boolean cancelBlock;
@@ -40,18 +41,9 @@ final class VanillaScreenFixture {
     static void start(Minecraft mc, long now) {
         DrawingCensus.INSTANCE.window("R5-entity-post-block");
         DrawingCensusProbe.command(mc, "gamemode creative @a");
-        String program = System.getProperty("radiance.audit.worldScreenSpirv");
-        extended = program != null;
+        extended = Boolean.getBoolean("radiance.audit.worldScreenExtended");
         if (extended) {
             DrawingCensusProbe.command(mc, "weather clear 1000");
-            try {
-                custom =
-                        new ScreenEffects.SpirvProgram(
-                                "probe:world_invert", Files.readAllBytes(Path.of(program)), 1);
-            } catch (java.io.IOException failure) {
-                throw new IllegalStateException(
-                        "Cannot read the world screen fixture program", failure);
-            }
             NeoForge.EVENT_BUS.addListener(VanillaScreenFixture::render);
             NeoForge.EVENT_BUS.addListener(VanillaScreenFixture::cancelBlock);
         }
@@ -219,7 +211,6 @@ final class VanillaScreenFixture {
                 verifyProgram();
                 EntityTakeoverProbe.screenshot(mc, "r223-world-program-reloaded.png");
                 plan = null;
-                custom.close();
             }
             case 17 -> {
                 EntityTakeoverProbe.screenshot(mc, "r223-world-program-closed.png");
@@ -279,7 +270,9 @@ final class VanillaScreenFixture {
                 new ScreenEffects.Plan(
                         ScreenEffects.Role.WORLD_POST,
                         List.of(ScreenEffects.Size.full()),
-                        List.of(new ScreenEffects.Pass(custom, 1, List.of(0))),
+                        List.of(
+                                new ScreenEffects.Pass(
+                                        ScreenEffects.Program.INVERT, 1, List.of(0))),
                         1);
     }
 

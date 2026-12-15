@@ -16,6 +16,22 @@ import org.joml.Vector3f;
 public final class GlyphLocalModel {
     private GlyphLocalModel() {}
 
+    public record EffectShape(
+            Object glyph,
+            float x0,
+            float y0,
+            float x1,
+            float y1,
+            float depth,
+            float r,
+            float g,
+            float b,
+            float a) {}
+
+    public interface EffectSource {
+        EffectShape radiance$effectShape(Object glyph);
+    }
+
     public static boolean eligible(VertexConsumer output) {
         return output instanceof PBRVertexConsumer pbr
                 && pbr.rigidOwner != null

@@ -8,6 +8,8 @@
 #include <thread>
 #include <stdexcept>
 #include <type_traits>
+#include <utility>
+#include <limits>
 
 namespace mcvr {
 // The owner joins outside its publication lock. No input or Vulkan pool may be
@@ -15,7 +17,13 @@ namespace mcvr {
 class ChunkBuildWorker {
   public:
     enum class State { stop, idle, busy };
-    using Step = std::function<State(std::stop_token)>;
+    struct Result {
+        State state;
+        std::chrono::steady_clock::time_point resumeAt = std::chrono::steady_clock::time_point::max();
+        Result(State state) : state(state) {}
+        Result(State state, std::chrono::steady_clock::time_point resumeAt) : state(state), resumeAt(resumeAt) {}
+    };
+    using Step = std::function<Result(std::stop_token)>;
     using Factory = std::jthread (*)(std::function<void(std::stop_token)>);
 
   private:
@@ -23,8 +31,40 @@ class ChunkBuildWorker {
     std::condition_variable ready_;
     std::jthread thread_;
     bool requested_ = false;
+    size_t pauses_ = 0;
+    bool stepping_ = false;
 
   public:
+    // Acquire outside publication/pipeline/queue locks: an active step needs those to finish.
+    class Pause {
+        ChunkBuildWorker *worker_ = nullptr;
+        friend class ChunkBuildWorker;
+        explicit Pause(ChunkBuildWorker &worker) : worker_(&worker) {
+            std::unique_lock lock(worker.mutex_);
+            ++worker.pauses_;
+            worker.ready_.notify_all();
+            worker.ready_.wait(lock, [&] { return !worker.stepping_; });
+        }
+
+      public:
+        Pause() = default;
+        Pause(const Pause &) = delete;
+        Pause &operator=(const Pause &) = delete;
+        Pause(Pause &&other) noexcept : worker_(std::exchange(other.worker_, nullptr)) {}
+        ~Pause() {
+            if (!worker_) return;
+            {
+                std::lock_guard lock(worker_->mutex_);
+                --worker_->pauses_;
+                worker_->requested_ = true;
+            }
+            worker_->ready_.notify_all();
+        }
+    };
+    Pause pause() {
+        return Pause(*this);
+    }
+
     static std::jthread launch(std::function<void(std::stop_token)> operation) {
         return std::jthread(std::move(operation));
     }
@@ -46,12 +86,35 @@ class ChunkBuildWorker {
         thread_ = factory([this, step = std::move(step), failure = std::move(failure)](std::stop_token stop) {
             try {
                 while (!stop.stop_requested()) {
-                    auto state = step(stop);
-                    if (state == State::stop) return;
+                    {
+                        std::unique_lock lock(mutex_);
+                        ready_.wait(lock, [&] { return stop.stop_requested() || pauses_ == 0; });
+                        if (stop.stop_requested()) return;
+                        stepping_ = true;
+                    }
+                    Result result{State::stop};
+                    try {
+                        result = step(stop);
+                    } catch (...) {
+                        {
+                            std::lock_guard lock(mutex_);
+                            stepping_ = false;
+                        }
+                        ready_.notify_all();
+                        throw;
+                    }
                     std::unique_lock lock(mutex_);
-                    auto wake = [&] { return stop.stop_requested() || requested_; };
-                    if (state == State::busy)
-                        ready_.wait_for(lock, std::chrono::milliseconds(1), wake);
+                    stepping_ = false;
+                    ready_.notify_all();
+                    if (result.state == State::stop) return;
+                    auto wake = [&] { return stop.stop_requested() || requested_ || pauses_ != 0; };
+                    // Busy steps await a submitted GPU timeline themselves. Only an actual
+                    // CPU admission deadline may use a timed wait; idle work is notification driven.
+                    if (result.state == State::busy) {
+                        requested_ = false;
+                        continue;
+                    } else if (result.resumeAt != std::chrono::steady_clock::time_point::max())
+                        ready_.wait_until(lock, result.resumeAt, wake);
                     else
                         ready_.wait(lock, wake);
                     requested_ = false;

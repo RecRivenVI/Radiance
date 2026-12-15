@@ -1,3 +1,4 @@
+#include "core/vulkan/image_sync.hpp"
 #include "core/render/bloom.hpp"
 #include "core/render/pipeline.hpp"
 #include "core/render/render_framework.hpp"
@@ -52,16 +53,10 @@ std::shared_ptr<vk::DeviceLocalImage> Bloom::record(Framework &f,
     }
     auto transition = [&](auto image, VkImageLayout next) {
         cmd->barriersBufferImage(
-            {}, {{.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                  .srcAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-                  .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-                  .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT,
-                  .oldLayout = image->imageLayout(),
-                  .newLayout = next,
-                  .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                  .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                  .image = image,
-                  .subresourceRange = vk::wholeColorSubresourceRange}});
+            {}, {vk::imageBarrierFrom(image, image->imageLayout(), next,
+                                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                                      VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT,
+                                      vk::wholeColorSubresourceRange)});
         image->imageLayout() = next;
     };
     auto dispatch = [&](auto table, auto source, auto fine, auto output, float phase) {

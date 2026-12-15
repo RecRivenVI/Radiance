@@ -2,8 +2,8 @@ package com.radiance.client.vertex;
 
 import com.mojang.blaze3d.vertex.*;
 import com.radiance.client.proxy.vulkan.TextureProxy;
-import com.radiance.client.texture.TextureTasks;
 import com.radiance.mixin_related.SourceCompatibility;
+import com.radiance.render.contract.TextureHandle;
 import java.util.*;
 import net.minecraft.client.particle.Particle;
 import net.minecraft.client.renderer.RenderType;
@@ -79,7 +79,7 @@ public final class ParticleQuadTakeover {
 
     private record Key(
             RenderType layer,
-            TextureTasks.Owner texture,
+            TextureHandle texture,
             com.radiance.render.contract.SurfaceMaterial.MaterialPolicy policy,
             float u0,
             float u1,
@@ -88,8 +88,8 @@ public final class ParticleQuadTakeover {
             int light,
             float emission) {}
 
-    private static final Map<Key, Base> BASES = new HashMap<>();
-    private static final int BASE_CAPACITY = 256;
+    private static final LocalGeometryCache.Index<Key, Base> BASES =
+            LocalGeometryCache.WORLD.index(Base::close);
     private static final WeakHashMap<Particle, Owner> OWNERS = new WeakHashMap<>();
     private static long frame, nextOwner, submissions, builds, dynamicQuads;
 
@@ -103,17 +103,9 @@ public final class ParticleQuadTakeover {
 
     static void beginFrame(long value) {
         frame = value;
-        BASES.values()
-                .removeIf(
-                        base -> {
-                            if (frame - base.used <= 120) return false;
-                            base.close();
-                            return true;
-                        });
     }
 
     static void invalidate() {
-        BASES.values().forEach(Base::close);
         BASES.clear();
         OWNERS.clear();
     }
@@ -171,27 +163,16 @@ public final class ParticleQuadTakeover {
                         provider.particleEmission());
         Base base = BASES.get(key);
         if (base == null) {
-            if (BASES.size() == BASE_CAPACITY) {
-                var retired =
-                        BASES.entrySet().stream()
-                                .filter(e -> e.getValue().used != frame)
-                                .min(Comparator.comparingLong(e -> e.getValue().used))
-                                .orElse(null);
-                if (retired == null) {
-                    emit(
-                            consumer, rotation, x, y, z, size, u0, u1, v0, v1, light, red, green,
-                            blue, alpha);
-                    dynamicQuads++;
-                    return;
-                }
-                BASES.remove(retired.getKey());
-                retired.getValue().close();
+            if (LocalGeometryCache.WORLD.fits(512)) base = BASES.admit(key, new Base(key), 512);
+            if (base == null) {
+                emit(
+                        consumer, rotation, x, y, z, size, u0, u1, v0, v1, light, red, green, blue,
+                        alpha);
+                dynamicQuads++;
+                return;
             }
-            base = new Base(key);
-            BASES.put(key, base);
             builds++;
         }
-        base.used = frame;
         Owner owner = OWNERS.computeIfAbsent(particle, k -> new Owner());
         if (owner.frame != frame) {
             owner.frame = frame;
@@ -270,7 +251,6 @@ public final class ParticleQuadTakeover {
         final Key key;
         final ByteBufferBuilder allocator = new ByteBufferBuilder(512);
         final MeshData mesh;
-        long used;
 
         Base(Key key) {
             this.key = key;
@@ -302,7 +282,7 @@ public final class ParticleQuadTakeover {
             return key.layer;
         }
 
-        public TextureTasks.Owner texture() {
+        public TextureHandle texture() {
             return key.texture;
         }
 

@@ -7,14 +7,16 @@ bool dielectricDirectionOnSide(vec3 outgoing, vec3 incidentFacingGeometry, bool 
     return reflection ? side > 1e-7 : side < -1e-7;
 }
 
-bool sampleDielectricBranch(LabPBRMat mat, vec3 incident, vec3 normal, vec3 geometricNormal, float eta,
+bool sampleDielectricBranch(float roughness, vec3 incident, vec3 normal, vec3 geometricNormal, float eta,
                             bool reflection, inout uint seed, out vec3 direction,
                             out vec3 weight, out float directionPdf, out float fresnel) {
     vec3 tangent, bitangent;
     Onb(normal, tangent, bitangent);
     vec3 v = ToLocal(tangent, bitangent, normal, -incident);
-    float alpha = max(mat.roughness * mat.roughness, 1e-4);
-    vec3 h = SampleGGXVNDF(v, alpha, alpha, rand(seed), rand(seed));
+    float alpha = max(roughness * roughness, 1e-4);
+    float u1 = rand(seed);
+    float u2 = rand(seed);
+    vec3 h = SampleGGXVNDF(v, alpha, alpha, u1, u2);
     float vDotH = max(dot(v, h), 1e-6);
     fresnel = DielectricFresnel(vDotH, eta);
     vec3 l = reflection ? reflect(-v, h) : refract(-v, h, eta);
@@ -41,6 +43,12 @@ bool sampleDielectricBranch(LabPBRMat mat, vec3 incident, vec3 normal, vec3 geom
         weight = vec3(0); directionPdf = 0.0; return false;
     }
     return directionPdf > 0.0;
+}
+
+// A low F0 is a poor predictor on the way out of a denser medium. Even water
+// approaches total reflection there. Under TIR the transmission ray is omitted.
+bool balancedSmoothInterface(float roughness, float normalReflectance, float eta) {
+    return roughness <= 0.08 && (normalReflectance >= 0.03 || eta > 1.0);
 }
 
 float dielectricReflectionProbability(float fresnel, float minimumProbability) {
@@ -76,7 +84,7 @@ float dielectricBalancedSelection(uvec2 pixel, uint frameIndex, uint samplingSee
 
 vec3 sampleDielectricWithSelection(LabPBRMat mat, vec3 incident, vec3 normal, vec3 geometricNormal, float eta,
                                    float minimumProbability, float selection, inout uint seed,
-                                   out vec3 direction, out float pdf, out uint lobe) {
+                                   out vec3 direction, out float pdf, out uint lobe, out bool totalReflection) {
     // The same sampled microfacet determines Fresnel and the chosen branch.
     vec3 tangent, bitangent;
     Onb(normal, tangent, bitangent);
@@ -87,7 +95,7 @@ vec3 sampleDielectricWithSelection(LabPBRMat mat, vec3 incident, vec3 normal, ve
     float randomSelection = rand(seed);
     vec3 h = SampleGGXVNDF(v, alpha, alpha, u1, u2);
     float vDotH = max(dot(v, h), 1e-6);
-    float fresnel = DielectricFresnel(vDotH, eta);
+    float fresnel = DielectricFresnel(vDotH, eta, totalReflection);
     float reflectionProbability = dielectricReflectionProbability(fresnel, minimumProbability);
     bool reflection = (selection < 0.0 ? randomSelection : selection) < reflectionProbability;
     float lobeProbability = reflection ? reflectionProbability : (1.0 - reflectionProbability);
@@ -123,15 +131,13 @@ vec3 sampleDielectricWithSelection(LabPBRMat mat, vec3 incident, vec3 normal, ve
 
 vec3 sampleDielectric(LabPBRMat mat, vec3 incident, vec3 normal, vec3 geometricNormal, float eta,
                       inout uint seed, out vec3 direction, out float pdf, out uint lobe) {
-    return sampleDielectricWithSelection(mat, incident, normal, geometricNormal, eta, 0.0, -1.0, seed, direction, pdf, lobe);
-}
-bool sampleDielectricBranch(LabPBRMat mat, vec3 incident, vec3 normal, float eta,
-    bool reflection, inout uint seed, out vec3 direction, out vec3 weight, out float pdf, out float fresnel) {
-    return sampleDielectricBranch(mat, incident, normal, normal, eta, reflection, seed, direction, weight, pdf, fresnel);
+    bool totalReflection;
+    return sampleDielectricWithSelection(mat, incident, normal, geometricNormal, eta, 0.0, -1.0, seed, direction, pdf, lobe, totalReflection);
 }
 vec3 sampleDielectricWithSelection(LabPBRMat mat, vec3 incident, vec3 normal, float eta,
     float floorProbability, float selection, inout uint seed, out vec3 direction, out float pdf, out uint lobe) {
-    return sampleDielectricWithSelection(mat, incident, normal, normal, eta, floorProbability, selection, seed, direction, pdf, lobe);
+    bool totalReflection;
+    return sampleDielectricWithSelection(mat, incident, normal, normal, eta, floorProbability, selection, seed, direction, pdf, lobe, totalReflection);
 }
 vec3 sampleDielectric(LabPBRMat mat, vec3 incident, vec3 normal, float eta,
     inout uint seed, out vec3 direction, out float pdf, out uint lobe) {

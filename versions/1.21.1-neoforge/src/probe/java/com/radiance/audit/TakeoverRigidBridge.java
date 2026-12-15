@@ -5,10 +5,10 @@ import com.mojang.blaze3d.vertex.ByteBufferBuilder;
 import com.mojang.blaze3d.vertex.MeshData;
 import com.radiance.client.constant.Constants;
 import com.radiance.client.proxy.vulkan.TextureProxy;
-import com.radiance.client.texture.TextureTasks;
 import com.radiance.client.vertex.PBRMaterialContext;
 import com.radiance.client.vertex.PBRVertexConsumer;
 import com.radiance.render.contract.DrawStateSnapshot;
+import com.radiance.render.contract.TextureHandle;
 import java.util.List;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.RenderType;
@@ -26,7 +26,7 @@ public final class TakeoverRigidBridge implements AutoCloseable {
 
     private final ByteBufferBuilder allocation = new ByteBufferBuilder(1024);
     private final MeshData mesh;
-    private final TextureTasks.Owner texture;
+    private final TextureHandle texture;
     private final long model = com.radiance.api.render.RenderResources.geometryIdentity();
     private final ResourceLocation textureName;
     private final int type = Constants.GeometryTypes.WORLD_SOLID.getValue();

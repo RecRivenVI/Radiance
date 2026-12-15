@@ -168,9 +168,8 @@ void Instancing::uploadModelMesh(int modelId,
     // are evaluated by the hit shader instead of being lost in the instance-wide TLAS flags.
     model->geometryTypes[meshIndex] = World::WORLD_TRANSPARENT;
     const uint32_t transparency = (static_cast<uint32_t>(materialFlags) >> MATERIAL_TRANSPARENCY_SHIFT) & 0x7u;
-    // Every built-in pack maps the existing "lightning" group to the shared
-    // transparent-only any/closest-hit pair; there is no group literally named
-    // "transparent_only" in the SBT config.
+    // Keep the source name for external-pack overrides. Built-in classification
+    // folds it into the transparent_only canonical program.
     model->groupNames[meshIndex] = transparency == 0 ? "default" : "lightning";
     model->materialKeys[meshIndex] = materialKey == nullptr ? "" : materialKey;
     model->materialFlags[meshIndex] = static_cast<uint32_t>(materialFlags);
@@ -220,7 +219,7 @@ void Instancing::finishModel(int modelId) {
 void Instancing::deleteModel(int modelId) {
     auto found = models_.find(modelId);
     if (found == models_.end()) throw std::runtime_error("Unknown instance model");
-    for (const auto &[id, instance] : instances_)
+    for (const auto &[id, instance] : instances_.records())
         if (instance.model == modelId) throw std::runtime_error("Instance model deleted while an instance uses it");
     // Frames already recorded may still trace its BLAS; a pending build keeps its own builder.
     framework_->frameResourceRetainer().retain(found->second);
@@ -243,7 +242,9 @@ void Instancing::updateInstance(uint64_t id,
     mcvr::scene::InstanceParameters parameters;
     std::memcpy(&parameters, data, sizeof(parameters));
     mcvr::scene::validateInstanceParameters(parameters);
-    auto &instance = instances_[id];
+    const auto *previous = instances_.find(id);
+    const bool reordered = !previous || previous->bias != bias;
+    auto instance = previous ? *previous : InstancingInstance{};
     instance.id = id;
     instance.model = model;
     instance.bias = bias;
@@ -252,9 +253,13 @@ void Instancing::updateInstance(uint64_t id,
     instance.parameters = parameters;
     instance.embeddingPose = glm::make_mat4(embeddingPose);
     instance.embeddingNormal = glm::make_mat3(embeddingNormal);
+    // Decode the immutable wire data once, when GAME publishes an update.
+    // Only declared animation or a moving scene space needs reevaluation at view time.
+    std::tie(instance.decodedTransform, instance.decodedAppearance) = decode(instance, 0, {}, nullptr);
+    instances_.put(id, std::move(instance), reordered);
 }
 void Instancing::deleteInstance(uint64_t id) {
-    instances_.erase(id);
+    instances_.remove(id);
     crumbling_.erase(id);
 }
 void Instancing::beginFrame(glm::ivec3 origin, double ticks) {
@@ -275,26 +280,50 @@ std::vector<std::shared_ptr<vk::BLASBatchBuilder>> Instancing::drainPendingBlasB
     }
     return builders;
 }
-std::vector<PreparedInstance> Instancing::preparedInstances() const {
-    std::vector<PreparedInstance> out;
-    for (const auto &[id, child] : engines_) {
-        auto prepared = child->preparedInstances();
-        out.insert(out.end(), prepared.begin(), prepared.end());
+void Instancing::collectOrder(std::vector<std::pair<uint64_t, uint64_t>> &signature,
+                              std::vector<Source> *sources) const {
+    signature.emplace_back(engineId_, instances_.orderRevision());
+    if (sources)
+        for (const auto *instance : instances_.ordered(
+                 [](const auto &a, const auto &b) { return a.bias != b.bias ? a.bias < b.bias : a.id < b.id; }))
+            sources->push_back({this, instance});
+    for (const auto &[id, child] : engines_) child->collectOrder(signature, sources);
+}
+std::span<const PreparedInstance> Instancing::preparedInstances() {
+    signatureScratch_.clear();
+    collectOrder(signatureScratch_, nullptr);
+    if (signatureScratch_ != acceptedSignature_) {
+        preparedOrder_.clear();
+        signatureScratch_.clear();
+        collectOrder(signatureScratch_, &preparedOrder_);
+        std::sort(preparedOrder_.begin(), preparedOrder_.end(), [](const auto &a, const auto &b) {
+            if (a.instance->bias != b.instance->bias) return a.instance->bias < b.instance->bias;
+            return std::tie(a.engine->engineId_, a.instance->id) < std::tie(b.engine->engineId_, b.instance->id);
+        });
+        acceptedSignature_ = signatureScratch_;
+        if (mcvr::profile::enabled())
+            mcvr::profile::emit(mcvr::profile::frame, 5, "scene.shared.order-rebuild", 1, preparedOrder_.size());
     }
-    for (const auto &[id, instance] : instances_) {
-        auto model = models_.at(instance.model);
-        if (!instance.visible || model->geometry == nullptr) continue;
-        const auto *space = instance.space ? &Renderer::instance().world()->spaces().at(instance.space) : nullptr;
-        auto [transform, appearance] = decode(instance, renderTicks_, renderOrigin_, space);
-        if (auto it = crumbling_.find(id); it != crumbling_.end()) {
+    preparedScratch_.clear();
+    preparedScratch_.reserve(preparedOrder_.size());
+    for (const auto &source : preparedOrder_) {
+        const auto &engine = *source.engine;
+        const auto &instance = *source.instance;
+        auto model = engine.models_.at(instance.model);
+        if (!instance.visible || !model->geometry) continue;
+        const auto *space = instance.space ? &Renderer::instance().world()->spaceState().at(instance.space) : nullptr;
+        auto transform = instance.decodedTransform;
+        auto appearance = instance.decodedAppearance;
+        if (instance.parameters.motion || space)
+            std::tie(transform, appearance) = decode(instance, engine.renderTicks_, engine.renderOrigin_, space);
+        if (auto it = engine.crumbling_.find(instance.id); it != engine.crumbling_.end()) {
             appearance.flags |= CRUMBLING;
             appearance.textureOverride = it->second.texture;
         }
-        out.push_back({model, id, instance.bias, transform, renderOrigin_, appearance,
-                       (appearance.flags & CRUMBLING) != 0, engineId_, instance.space});
+        preparedScratch_.push_back({model, instance.id, instance.bias, transform, engine.renderOrigin_, appearance,
+                                    (appearance.flags & CRUMBLING) != 0, engine.engineId_, instance.space});
     }
-    std::stable_sort(out.begin(), out.end(), [](const auto &a, const auto &b) { return a.bias < b.bias; });
-    return out;
+    return preparedScratch_;
 }
 size_t Instancing::residentModelCount() const {
     size_t count = models_.size();
@@ -305,6 +334,9 @@ void Instancing::close() {
     for (auto &[id, child] : engines_) child->close();
     engines_.clear();
     instances_.clear();
+    preparedOrder_.clear();
+    preparedScratch_.clear();
+    acceptedSignature_.clear();
     models_.clear();
     pendingBlasBuilders_.clear();
     crumbling_.clear();

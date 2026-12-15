@@ -35,6 +35,58 @@ bool slabBoundary(vec3 origin, uint purpose, out float distance, out bool front)
     front=rayQueryGetIntersectionFrontFaceEXT(query,true);
     return true;
 }
+// A reflected path cannot cross a dielectric boundary at a supercritical
+// angle. Only the initial medium qualifies for bounded continuation.
+bool testCameraInternalReflection() {
+    MainRay ray;
+    ray.stateBits = rayDirectImageBit;
+    ray.origin = vec3(0.0);
+    ray.throughput = vec3(1.0);
+    rayInitializeMedium(ray, vec4(.2, .1, .01, 1.5));
+    MediumHistory history = MediumHistory(0u, 0u);
+    LabPBRMat mat;
+    mat.roughness = 0.01;
+    vec3 n = vec3(0, 0, 1);
+    uint seed = 35u, lobe;
+    vec3 direction;
+    float pdf;
+    bool total;
+    // Even a sample reserved for refraction has to reflect here.
+    sampleDielectricWithSelection(mat, vec3(.8, 0, -.6), n, n, 1.5, .5, .99, seed, direction, pdf, lobe, total);
+    if (!total || lobe != 1u || !(pdf > 0.0) || !(direction.z > 0.0)) return false;
+    raySetLobeType(ray, lobe);
+    if (cameraInternalStep(ray, total, 4u)) return false;
+    if (!rayAdvanceQuery(ray, history)) return false;
+    if (rayReflectionCount(ray) != 1u || rayDirectImage(ray)) return false;
+    vec4 medium = ray.currentMedium;
+    for (uint i = 1u; i <= 8u; ++i) {
+        raySetBounce(ray, i);
+        rayPrepareMedium(ray, medium.w, medium.xyz, false, 0.5);
+        if (!cameraInternalStep(ray, total, 4u) || cameraInternalStep(ray, total, 12u) ||
+            cameraInternalStep(ray, total, 128u) || cameraInternalStep(ray, total, 8u) != (i <= 4u)) return false;
+        ray.stateBits |= rayInternalChainBit;
+        if (!rayAdvanceQuery(ray, history) || (ray.stateBits & rayInternalChainBit) != 0u) return false;
+        if (rayReflectionCount(ray) != 1u || ray.currentMedium != medium || rayMediumDepth(ray) != 1u) return false;
+    }
+    if (any(greaterThan(abs(ray.throughput - exp(-medium.xyz * 4.0)), vec3(1e-5)))) return false;
+    raySetBounce(ray, 9u);
+    if (cameraInternalStep(ray, total, 4u)) return false;
+    raySetBounce(ray, 3u);
+    MainRay other = ray;
+    raySetMediumDepth(other, 0u);
+    if (cameraInternalStep(other, total, 4u)) return false;
+    raySetMediumDepth(other, 2u);
+    if (cameraInternalStep(other, total, 4u)) return false;
+    other = ray;
+    other.mediumState |= 1u << refractionShift;
+    if (cameraInternalStep(other, total, 4u)) return false;
+    // The same reflected lobe at normal incidence has a possible transmission.
+    sampleDielectricWithSelection(mat, -n, n, n, 1.5, .5, .01, seed, direction, pdf, lobe, total);
+    if (total || lobe != 1u || cameraInternalStep(ray, total, 4u)) return false;
+    if (!rayAdvanceQuery(ray, history) || rayReflectionCount(ray) != 2u) return false;
+    return !cameraInternalStep(ray, true, 4u);
+}
+
 void main() {
     MediumHistory history = MediumHistory(0u, 0u);
     MediumHistory copiedHistory = MediumHistory(1u, 0u);
@@ -43,7 +95,7 @@ void main() {
     ray.stateBits=0u;ray.throughput=vec3(1);
     rayInitializeMedium(ray,1.0);
     rayPrepareMedium(ray,1.5,vec3(.2,.3,.4),true,0.0);
-    bool passed=near(ray.boundaryEta,1.0/1.5) && rayMediumDepth(ray)==0u;
+    bool passed=testCameraInternalReflection() && near(ray.boundaryEta,1.0/1.5) && rayMediumDepth(ray)==0u;
     passed=passed && !potentialMediumContact(0u,0u,vec3(.5))
         && potentialMediumContact(1u,5u,vec3(.5)) && !potentialMediumContact(1u,4u,vec3(.5))
         && potentialMediumContact(2u,0u,vec3(.5)) && !potentialMediumContact(2u,0u,vec3(2))
@@ -230,17 +282,61 @@ void main() {
     LabPBRMat mat;mat.roughness=0.0;
     uint seed=gl_GlobalInvocationID.x+1u;
     vec3 direction,weight;float pdf,f;
-    bool valid=sampleDielectricBranch(mat,vec3(.5,0,-sqrt(.75)),vec3(0,0,1),1.0/1.5,false,seed,direction,weight,pdf,f);
+    const vec3 flatNormal = vec3(0, 0, 1);
+    bool valid=sampleDielectricBranch(mat.roughness,vec3(.5,0,-sqrt(.75)),flatNormal,flatNormal,1.0/1.5,false,seed,direction,weight,pdf,f);
     passed=passed && valid && abs(direction.x-1.0/3.0)<.001 && abs(f-.0415226)<.001;
     passed=passed && abs(weight.x-(1-f)/2.25)<.001;
-    valid=sampleDielectricBranch(mat,vec3(.8,0,-.6),vec3(0,0,1),1.5,false,seed,direction,weight,pdf,f);
+    valid=sampleDielectricBranch(mat.roughness,vec3(.8,0,-.6),flatNormal,flatNormal,1.5,false,seed,direction,weight,pdf,f);
     passed=passed && !valid && f>.999;
+    // Match the queued sample after a hit changes its lobe and PDF. A
+    // specular scatter from an opaque surface must not opt into this policy.
+    for (uint firstLobe = 0u; firstLobe < 3u; ++firstLobe) {
+        for (uint opaque = 0u; opaque < 2u; ++opaque) {
+            MainRay entry;
+            entry.stateBits = rayMediumInitializedBit | rayIndirectVolumetricCloudBit;
+            raySetLobeType(entry, firstLobe);
+            entry.previousBsdfPdf = opaque != 0u ? 0.25 : -1.0;
+            rayTagFirstGlassReflection(entry);
+            raySetLobeType(entry, 2u);
+            entry.previousBsdfPdf = 1.0;
+            passed = passed && rayFirstGlassReflection(entry, 1) == (firstLobe == 1u && opaque == 0u)
+                && !rayFirstGlassReflection(entry, 0) && !rayFirstGlassReflection(entry, 2)
+                && rayLobeType(entry) == 2u && rayUseIndirectVolumetricCloud(entry);
+        }
+    }
+    passed = passed && balancedSmoothInterface(.08, .03, 1.0 / 1.5)
+        && balancedSmoothInterface(.01, 11.0 / 255.0, 1.0 / 1.5)
+        && !balancedSmoothInterface(.01, .02, 1.0 / 1.333)
+        && !balancedSmoothInterface(.01, .02, 1.0)
+        && balancedSmoothInterface(.01, .02, 1.333)
+        && !balancedSmoothInterface(.09, .04, 1.0 / 1.5)
+        && !balancedSmoothInterface(.09, .02, 1.333);
+    valid = sampleDielectricBranch(mat.roughness, vec3(.8, 0, -.6), flatNormal, flatNormal,
+        1.333, false, seed, direction, weight, pdf, f);
+    passed = passed && !valid && f > .999;
+    valid = sampleDielectricBranch(mat.roughness, vec3(.8, 0, -.6), flatNormal, flatNormal,
+        1.333, true, seed, direction, weight, pdf, f);
+    passed = passed && valid && f > .999 && near(weight.x, 1.0);
+    // The two explicit estimates carry Fresnel weights exactly once. At normal
+    // incidence dividing out the eta-squared transport factor restores unity.
+    uint pairSeed = seed;
+    vec3 reflectedWeight, transmittedWeight;
+    valid = sampleDielectricBranch(mat.roughness, -flatNormal, flatNormal, flatNormal, 1.0 / 1.5, true,
+        pairSeed, direction, reflectedWeight, pdf, f);
+    passed = passed && valid && near(reflectedWeight.x, .04);
+    valid = sampleDielectricBranch(mat.roughness, -flatNormal, flatNormal, flatNormal, 1.0 / 1.5, false,
+        pairSeed, direction, transmittedWeight, pdf, f);
+    passed = passed && valid && near(reflectedWeight.x + 2.25 * transmittedWeight.x, 1.0);
     // A minimum branch probability must change sample counts, not energy. The
     // two coloured environments make missing/double-counted lobes observable.
     passed=passed && near(dielectricReflectionProbability(0,.25),0)
         && near(dielectricReflectionProbability(1,.25),1)
         && near(dielectricReflectionProbability(.04,.25),.25)
-        && near(dielectricReflectionProbability(.96,.25),.75);
+        && near(dielectricReflectionProbability(.96,.25),.75)
+        && near(dielectricReflectionProbability(0,.5),0)
+        && near(dielectricReflectionProbability(1,.5),1)
+        && near(dielectricReflectionProbability(.04,.5),.5)
+        && near(dielectricReflectionProbability(.96,.5),.5);
     // Every sliding 3x3 retains all quartiles, including across cell borders.
     for(uint phase=0u;phase<16u;++phase) {
         for(uint y=0u;y<4u;++y)for(uint x=0u;x<4u;++x) {
@@ -276,22 +372,22 @@ void main() {
         if(dielectricBalancedSelection(gl_GlobalInvocationID.xy,frame,0x7FFFFFFFu)<.271)selectedCount++;
     }
     passed=passed && selectedCount>=277u && selectedCount<=278u;
-    for(int budget=0;budget<3;++budget) {
+    for(int budget=0;budget<4;++budget) {
         vec3 sum=vec3(0);
         uint reflectedSamples=0u;
         uint sampleSeed=gl_GlobalInvocationID.x*7919u+23u;
         for(uint i=0u;i<4096u;++i) {
             uint lobe;
-            float selected=budget==2?dielectricBalancedSelection(uvec2(gl_GlobalInvocationID.xy),i,0x13579BDFu):-1.0;
+            float selected=budget>=2?dielectricBalancedSelection(uvec2(gl_GlobalInvocationID.xy),i,0x13579BDFu):-1.0;
             vec3 value=sampleDielectricWithSelection(mat,vec3(0,0,-1),vec3(0,0,1),1.0/1.5,
-                budget==0?0.0:.25,selected,sampleSeed,direction,pdf,lobe);
+                budget==0?0.0:budget==3?.5:.25,selected,sampleSeed,direction,pdf,lobe);
             vec3 environment=lobe==1u?vec3(2,0,0):vec3(0,0,3);
             if(pdf>0.0)sum+=environment*value/pdf;
             if(lobe==1u)reflectedSamples++;
         }
         vec3 expected=vec3(.08,0,3.0*.96/2.25);
         passed=passed && all(lessThan(abs(sum/4096.0-expected),vec3(.04)))
-            && (budget==0 || (reflectedSamples>800u && reflectedSamples<1250u));
+            && (budget==3 ? reflectedSamples==2048u : budget==0 || (reflectedSamples>800u && reflectedSamples<1250u));
     }
     for(uint i=0u;i<32u;++i) {
         uint lobe;
@@ -314,7 +410,7 @@ void main() {
         rayCommitMedium(wet,wetHistory);
         passed=passed && rayMediumDepth(wet)==0u && near(rayCurrentMedium(wet).w,1.0);
         // Above the water-air critical angle, the transmission branch does not exist.
-        valid=sampleDielectricBranch(nearMat,vec3(.8,0,-.6),vec3(0,0,1),vec3(0,0,1),waterOpticalIor,
+        valid=sampleDielectricBranch(nearMat.roughness,vec3(.8,0,-.6),flatNormal,flatNormal,waterOpticalIor,
             false,seed,direction,weight,pdf,f);
         passed=passed && !valid && f>.999;
     }
@@ -345,10 +441,10 @@ void main() {
     uint accepted=0u,rejected=0u;
     mat.roughness=.35;
     for(uint i=0u;i<4096u;++i) {
-        valid=sampleDielectricBranch(mat,vi,ns,ng,1.0/1.5,true,seed,direction,weight,pdf,f);
+        valid=sampleDielectricBranch(mat.roughness,vi,ns,ng,1.0/1.5,true,seed,direction,weight,pdf,f);
         if(valid) { accepted++;passed=passed && dot(direction,ng)>0.0; }
         else rejected++;
-        valid=sampleDielectricBranch(mat,vi,ns,ng,1.0/1.5,false,seed,direction,weight,pdf,f);
+        valid=sampleDielectricBranch(mat.roughness,vi,ns,ng,1.0/1.5,false,seed,direction,weight,pdf,f);
         if(valid)passed=passed && dot(direction,ng)<0.0;
     }
     passed=passed && accepted>0u && rejected>0u

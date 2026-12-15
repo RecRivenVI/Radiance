@@ -1,5 +1,7 @@
 #include "core/diagnostics/alloc_trace.hpp"
+#include "core/diagnostics/canvas_series.hpp"
 #include "core/diagnostics/fg_timing.hpp"
+#include <sstream>
 #include <stdexcept>
 static int creates = 0, destroys = 0, timings = 0;
 static void allocation(int created, const char *, uint64_t, const char *) {
@@ -15,7 +17,24 @@ static void frame(const McvrAuditFrame *) {}
 static void require(bool value) {
     if (!value) throw std::runtime_error("audit sink contract");
 }
+static void testCanvasSeries() {
+    auto parse = [](const char *request) {
+        std::istringstream stream(request);
+        return mcvr::diagnostics::CanvasSeries::read(stream);
+    };
+    const auto rect = parse("canvas-series 48 504 0 560 1440");
+    require(rect.frames == 48 && rect.fits(2560, 1440));
+    require(!rect.fits(1063, 1440) && !rect.fits(2560, 1439));
+    require(parse("hdr-luminance-update").frames == 0);
+    require(parse("canvas-series 48 0 0 560").frames == 0);
+    require(parse("canvas-series 65 0 0 1 1").frames == 0);
+    require(parse("canvas-series 48 0 0 0 100").frames == 0);
+    require(parse("canvas-series 48 0 0 2560 1440").frames == 0);
+    require(!parse("canvas-series 2 4294967295 0 32 32").fits(2560, 1440));
+}
+
 int main() {
+    testCanvasSeries();
     require(mcvr::diag::recordAllocCreate("buffer", 100) == nullptr);
     require(mcvr::fgdiag::start() == mcvr::fgdiag::Clock::time_point{});
     McvrAuditSink value{MCVR_AUDIT_ABI + 1, sizeof(McvrAuditSink), 3, allocation, timing, wants, frame};

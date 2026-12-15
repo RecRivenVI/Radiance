@@ -38,13 +38,10 @@ public final class BlockEntityPublications {
         boolean restable();
     }
 
-    // A source that keeps repeating its accepted publication rests: native keeps its instances
-    // selected and the frame neither polls nor reselects it. Members rest one by one, grouped by
-    // compiled section. Source events wake a section; a staggered poll bounds the delay of a
-    // change that no event announced.
-    private static final String REST_MODE =
-            Objects.requireNonNullElse(System.getenv("RADIANCE_J1_BLOCK_ENTITY_REST"), "1");
-    private static final boolean REST_VERIFY = REST_MODE.equals("verify");
+    // Only explicit stable inputs with a wake contract can stop polling. Equal draws do
+    // not prove that a renderer has no clock, external state or delayed animation.
+    private static final boolean REST_VERIFY =
+            "verify".equals(System.getenv("RADIANCE_J1_BLOCK_ENTITY_REST"));
     private static final int REST_FRAMES = 3, REST_TICKS = 5;
     private static final Map<List<BlockEntity>, Section> SECTIONS = new IdentityHashMap<>();
     private static final it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<Section> SECTION_KEYS =
@@ -78,7 +75,6 @@ public final class BlockEntityPublications {
                 }
             };
     private static final List<Owner> CANDIDATES = new ArrayList<>();
-    private static final List<RestObservation> OBSERVATIONS = new ArrayList<>();
     private static Section current, globalSection;
     private static int currentSeen, currentStart;
     private static boolean currentProbe, restApply;
@@ -92,14 +88,13 @@ public final class BlockEntityPublications {
         final List<BlockEntity> list;
         final long key, group;
         final List<Owner> rested = new ArrayList<>();
-        List<Snapshot> confirmed;
         RenderSpace space;
         org.joml.Vector3d anchor;
         long[] spatialKeys;
         // Members still visited every frame; null while nobody rests.
         List<BlockEntity> active;
         long seen, quietTick = Long.MIN_VALUE / 2;
-        int members, uncertain;
+        int members;
         boolean woken;
 
         Section(List<BlockEntity> list, long key, long group) {
@@ -110,10 +105,6 @@ public final class BlockEntityPublications {
     }
 
     private BlockEntityPublications() {}
-
-    public static boolean resting() {
-        return true;
-    }
 
     /** Announces that the source at this position, or one that reads it, may have changed. */
     public static void wake(BlockPos pos) {
@@ -135,7 +126,6 @@ public final class BlockEntityPublications {
         for (var section : SECTIONS.values())
             for (var owner : section.rested) {
                 owner.resting = false;
-                owner.probed = false;
                 owner.restSection = null;
                 owner.restStreak = 0;
             }
@@ -264,22 +254,14 @@ public final class BlockEntityPublications {
             release(section);
         } else if (section == globalSection && !GLOBAL_WAKES.isEmpty()) {
             wakeGlobalMembers(section);
-            if (section.confirmed != null)
-                section.confirmed.removeIf(
-                        snapshot ->
-                                GLOBAL_WAKES.contains(sectionKey(snapshot.owner.getBlockPos())));
         }
-        activateConfirmed(section);
-        if (section.uncertain != 0 && (REST_VERIFY || ((restFrame + section.group) & 63) == 0))
-            probeUncertain(section);
-        boolean poll = REST_VERIFY;
         current = section;
         currentSeen = 0;
         currentStart = RESIDENT_SELECTIONS.size();
-        currentProbe = poll && !section.rested.isEmpty();
+        currentProbe = REST_VERIFY && !section.rested.isEmpty();
         CANDIDATES.clear();
         PROBED.clear();
-        if (section.rested.isEmpty() || poll) return section.list;
+        if (section.rested.isEmpty() || REST_VERIFY) return section.list;
         restSkipped += section.rested.size();
         return section.active;
     }
@@ -314,100 +296,6 @@ public final class BlockEntityPublications {
             else SECTION_KEYS.remove(section.key, section);
         }
         restApply = true;
-    }
-
-    private record RestObservation(Section section, Snapshot before, Snapshot current) {}
-
-    private static void confirmObservations() {
-        for (var observation : OBSERVATIONS) {
-            var snapshot = observation.current;
-            var owner = snapshot.publication;
-            var previous = observation.before;
-            var section = observation.section;
-            if (owner.snapshot != snapshot
-                    || owner.removed
-                    || previous == null
-                    || !owner.oldHolds.isEmpty()
-                    || !owner.newHolds.isEmpty()
-                    || snapshot.fontInvalidated
-                    || previous.draws.size() != snapshot.draws.size()) {
-                owner.restStreak = 0;
-                owner.rechecking = false;
-                continue;
-            }
-            boolean same = true;
-            for (int i = 0; i < snapshot.draws.size(); i++) {
-                var draw = snapshot.draws.get(i);
-                if (!draw.reusedResident()
-                        || previous.draws.get(i).submittedIdentity() != draw.submittedIdentity()) {
-                    same = false;
-                    break;
-                }
-            }
-            if (!same) {
-                owner.restStreak = 0;
-                owner.rechecking = false;
-                continue;
-            }
-            if (owner.rechecking) owner.restStreak = REST_FRAMES;
-            else if (owner.lastRestObservation != restFrame - 1) owner.restStreak = 0;
-            owner.rechecking = false;
-            owner.lastRestObservation = restFrame;
-            if (owner.restStreak++ == 0) owner.restSince = restTick;
-            if (owner.restStreak >= REST_FRAMES
-                    && restTick - Math.max(owner.restSince, section.quietTick) >= REST_TICKS) {
-                if (section.confirmed == null) section.confirmed = new ArrayList<>();
-                section.confirmed.add(snapshot);
-            }
-        }
-        OBSERVATIONS.clear();
-    }
-
-    private static void activateConfirmed(Section section) {
-        if (section.confirmed == null) return;
-        int count = section.members;
-        for (var snapshot : section.confirmed) {
-            var owner = snapshot.publication;
-            if (owner.resting
-                    || owner.removed
-                    || owner.seen != frame - 1
-                    || owner.snapshot != snapshot
-                    || snapshot.fontInvalidated
-                    || !owner.oldHolds.isEmpty()
-                    || !owner.newHolds.isEmpty()
-                    || count + snapshot.draws.size() > 65536
-                    || !snapshot.draws.stream().allMatch(RigidModelCapture.Draw::resident))
-                continue;
-            owner.resting = true;
-            owner.restSection = section;
-            owner.probed = true;
-            section.rested.add(owner);
-            section.uncertain++;
-            restRetained++;
-            restRetains++;
-            count += snapshot.draws.size();
-        }
-        section.confirmed.clear();
-        section.confirmed = null;
-        if (count != section.members) publishRested(section, count);
-    }
-
-    private static void probeUncertain(Section section) {
-        int count = section.members;
-        var resting = section.rested.iterator();
-        while (resting.hasNext()) {
-            var owner = resting.next();
-            if (!owner.probed) continue;
-            resting.remove();
-            count -= owner.snapshot.draws.size();
-            owner.restSection = null;
-            owner.resting = false;
-            owner.probed = false;
-            owner.rechecking = true;
-            restRetained--;
-        }
-        section.uncertain = 0;
-        publishRested(section, count);
     }
 
     private static void failProbe(BlockEntity cause) {
@@ -489,8 +377,6 @@ public final class BlockEntityPublications {
         // A handoff or another render pass can select this owner before the next section visit.
         // Remove it from the current group before explicitly selecting or replacing its draws.
         section.rested.remove(owner);
-        if (owner.probed) section.uncertain--;
-        owner.probed = false;
         owner.restSection = null;
         owner.resting = false;
         owner.restStreak = 0;
@@ -511,8 +397,6 @@ public final class BlockEntityPublications {
             owner.resting = false;
             owner.restSection = null;
             owner.restStreak = 0;
-            if (owner.probed) section.uncertain--;
-            owner.probed = false;
             owners.remove();
             woken++;
         }
@@ -552,9 +436,7 @@ public final class BlockEntityPublications {
             for (var owner : section.rested) {
                 owner.resting = false;
                 owner.restSection = null;
-                owner.probed = false;
                 owner.restStreak = 0;
-                if (owner.stableInputs == null && owner.seen != frame) CHECK.add(owner);
             }
             restRetained -= section.rested.size();
             section.rested.clear();
@@ -566,8 +448,6 @@ public final class BlockEntityPublications {
             section.members = 0;
         }
         section.active = null;
-        section.confirmed = null;
-        section.uncertain = 0;
         section.woken = false;
         section.quietTick = restTick;
     }
@@ -590,7 +470,6 @@ public final class BlockEntityPublications {
         };
     }
 
-    /** Sources whose change reached a resting section through the poll instead of an event. */
     /** Member evaluations that kept a section awake, by reason and source; whole process. */
     public static Map<String, Long> restBlockers() {
         var result = new TreeMap<String, Long>();
@@ -599,6 +478,7 @@ public final class BlockEntityPublications {
         return result;
     }
 
+    /** Source changes caught by verification rather than an event. */
     public static Map<String, Long> restMisses() {
         var result = new TreeMap<String, Long>();
         REST_MISSES.forEach((name, count) -> result.put(name, count[0]));
@@ -615,9 +495,9 @@ public final class BlockEntityPublications {
         long seen;
         boolean removed, publicationDue;
         Section restSection;
-        long restSince, lastRestObservation;
+        long restSince;
         int restStreak;
-        boolean resting, probed, rechecking;
+        boolean resting;
         long[] producedBlocker;
         long[] notRestableBlocker;
         Owner previous, next;
@@ -741,14 +621,23 @@ public final class BlockEntityPublications {
             for (var layer : layers) FontAtlasLifecycle.release(this, fontPages, layer);
         }
 
+        boolean resident() {
+            for (var draw : draws) if (!draw.resident()) return false;
+            return true;
+        }
+
+        void holdPendingGeometry() {
+            // A destination may not be submitted until several frames after the last
+            // draw. Its borrowed mesh is guaranteed live only in the capture frame.
+            if (lease == null && !resident()) lease = RigidModelCapture.retainPublication(draws);
+        }
+
         void replay() {
-            boolean resident = draws.stream().allMatch(RigidModelCapture.Draw::resident);
-            if (resident) {
+            if (resident()) {
                 if (!draws.isEmpty()) RESIDENT_SELECTIONS.add(this);
                 submit(false);
             } else {
-                if (lease == null) lease = RigidModelCapture.retainPublication(draws);
-                else lease.retain(draws);
+                holdPendingGeometry();
                 submit(true);
             }
         }
@@ -756,7 +645,6 @@ public final class BlockEntityPublications {
 
     public static void beginFrame() {
         RESIDENT_SELECTIONS.clear();
-        OBSERVATIONS.clear();
         if (seenTail != null) {
             seenTail.next = unseenHead;
             if (unseenHead != null) unseenHead.previous = seenTail;
@@ -811,7 +699,7 @@ public final class BlockEntityPublications {
         if (owner == null || owner.removed || !inputs.equals(owner.stableInputs)) return false;
         var snapshot = owner.snapshot;
         if (snapshot == null || snapshot.fontInvalidated || !snapshot.data.isEmpty()) return false;
-        for (var draw : snapshot.draws) if (!draw.resident()) return false;
+        if (!snapshot.resident()) return false;
         for (var transfer : TRANSFERS) transfer.enroll(owner);
         seen(owner);
         owner.publicationDue = false;
@@ -854,27 +742,12 @@ public final class BlockEntityPublications {
             EntityRenderData mask) {
         var owner = OWNERS.computeIfAbsent(entity, Owner::new);
         var previous = owner.snapshot;
-        boolean automatic =
-                current != null
-                        && empty(body)
-                        && empty(mask)
-                        && !rigid.isEmpty()
-                        && storage.blockEntityHasDistanceOnlyVisibility
-                        && !(storage.blockEntityStableInputs instanceof StableInputs inputs
-                                && inputs.restable())
-                        && PLAIN_OUTLINE.get(entity.getClass())
-                        && com.radiance.adapter.vanilla.VanillaBlockReplacement.canObserveRest(
-                                entity);
-        if (!automatic || owner.resting) {
-            if (current != null || owner.resting) restVisit(owner, entity, false, "produced");
-        }
+        if (current != null || owner.resting) restVisit(owner, entity, false, "produced");
         for (var transfer : TRANSFERS) transfer.enroll(owner);
         var next = new Snapshot(entity, storage, rigid, body, mask);
         next.publication = owner;
         if (previous != null) previous.close();
         owner.snapshot = next;
-        if (automatic) OBSERVATIONS.add(new RestObservation(current, previous, next));
-        else owner.rechecking = false;
         owner.stableInputs = storage.blockEntityStableInputs;
         seen(owner);
         owner.removed = entity.isRemoved();
@@ -910,11 +783,14 @@ public final class BlockEntityPublications {
      * Runs after both world and external BERs. Active sources keep evaluating their real animation.
      */
     public static void endFrame() {
-        confirmObservations();
         var pending = CHECK.iterator();
         while (pending.hasNext()) {
             var owner = pending.next();
-            if ((!owner.oldHolds.isEmpty() || !owner.newHolds.isEmpty())) stopResting(owner);
+            if (!owner.oldHolds.isEmpty() || !owner.newHolds.isEmpty()) {
+                stopResting(owner);
+                if (owner.seen == frame && owner.snapshot != null)
+                    owner.snapshot.holdPendingGeometry();
+            }
             if ((!owner.oldHolds.isEmpty() || owner.publicationDue)
                     && owner.seen != frame
                     && owner.snapshot != null) {
@@ -960,7 +836,7 @@ public final class BlockEntityPublications {
         completed++;
     }
 
-    public static SectionHandoff.Participant retainSource(
+    static SectionHandoff.Participant retainSource(
             Level level, Object source, BooleanSupplier ready) {
         var token = new Object();
         var held =
@@ -987,7 +863,7 @@ public final class BlockEntityPublications {
         };
     }
 
-    public static SectionHandoff.Participant transfer(
+    static SectionHandoff.Participant transfer(
             Level level,
             Object from,
             Object to,
@@ -1101,7 +977,25 @@ public final class BlockEntityPublications {
         return new long[] {OWNERS.size(), TRANSFERS.size(), retained, staged};
     }
 
-    /** On-demand source census: consumable publications, retained owners, staged owners. */
+    public static void clear() {
+        var cleanup = new com.radiance.client.render.LifecycleCleanup();
+        for (var transfer : List.copyOf(TRANSFERS)) cleanup.run(transfer::cancel);
+        for (var owner : List.copyOf(OWNERS.values()))
+            if (owner.snapshot != null) cleanup.run(owner.snapshot::close);
+        OWNERS.clear();
+        CHECK.clear();
+        RESIDENT_SELECTIONS.clear();
+        current = null;
+        PROBED.clear();
+        CANDIDATES.clear();
+        restApply = false;
+        restReset = true;
+        seenHead = seenTail = unseenHead = null;
+        MESHES.clear();
+        STORAGES.clear();
+        cleanup.rethrow();
+    }
+
     public static Map<String, long[]> census() {
         var result = new LinkedHashMap<String, long[]>();
         for (var owner : OWNERS.values()) {
@@ -1115,25 +1009,5 @@ public final class BlockEntityPublications {
             if (!owner.newHolds.isEmpty()) row[2]++;
         }
         return result;
-    }
-
-    public static void clear() {
-        var cleanup = new com.radiance.client.render.LifecycleCleanup();
-        for (var transfer : List.copyOf(TRANSFERS)) cleanup.run(transfer::cancel);
-        for (var owner : List.copyOf(OWNERS.values()))
-            if (owner.snapshot != null) cleanup.run(owner.snapshot::close);
-        OWNERS.clear();
-        CHECK.clear();
-        RESIDENT_SELECTIONS.clear();
-        OBSERVATIONS.clear();
-        current = null;
-        PROBED.clear();
-        CANDIDATES.clear();
-        restApply = false;
-        restReset = true;
-        seenHead = seenTail = unseenHead = null;
-        MESHES.clear();
-        STORAGES.clear();
-        cleanup.rethrow();
     }
 }

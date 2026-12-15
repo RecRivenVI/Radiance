@@ -62,6 +62,24 @@ drawComposition(bool attachment, bool blend, bool logicOp, const VkColorBlendEqu
     return DrawComposition::OtherBackground;
 }
 
+struct HudlessBlend {
+    VkColorBlendEquationEXT equation;
+    VkColorComponentFlags writeMask;
+    bool background;
+};
+inline HudlessBlend hudlessBlend(GuiRole role,
+                                 DrawComposition composition,
+                                 VkColorBlendEquationEXT equation,
+                                 VkColorComponentFlags mask) noexcept {
+    const bool background = composition == DrawComposition::BackgroundModulation ||
+                            (role == GuiRole::BackgroundEffect && composition == DrawComposition::SourceOver);
+    equation.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+    equation.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    equation.alphaBlendOp = VK_BLEND_OP_ADD;
+    constexpr auto rgb = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT;
+    return {equation, background ? mask & rgb : 0u, background};
+}
+
 // Porter-Duff source-over coverage. Color blending remains controlled by the
 // intercepted Minecraft state; this value is the independent FG UI mask.
 constexpr float accumulateCoverage(float destination, float source) noexcept {

@@ -1,15 +1,15 @@
 #include "core/render/scene_scope.hpp"
-
+#include "core/render/frame_execution.hpp"
 
 #include "core/logging.hpp"
 #include "core/render/buffers.hpp"
+#include "core/render/partitioned_scene_layout.hpp"
 #include "core/diagnostics/frame_profile.hpp"
 #include "core/diagnostics/scene_replay.hpp"
 
 #include "common/shared.hpp"
 #include "core/render/chunks.hpp"
 #include "core/render/index_patterns.hpp"
-#include "core/render/overlay_buffer_reuse.hpp"
 #include "core/render/pending_uploads.hpp"
 #include "core/render/modules/ui_module.hpp"
 #include "core/render/pipeline.hpp"
@@ -19,6 +19,7 @@
 #include "core/render/textures.hpp"
 
 #include <algorithm>
+#include <unordered_set>
 #include <cstddef>
 #include <cstring>
 #include <cstdlib>
@@ -52,9 +53,7 @@ Buffers::Buffers(std::shared_ptr<Framework> framework) {
     overlayPostUniformDescriptorRange_ = sizeof(vk::Data::OverlayPostUBO);
     overlayPostUniformStride_ = alignTo(overlayPostUniformDescriptorRange_, overlayDrawUniformAlignment_);
 
-    validOverlayIndex_.resize(size);
-    overlayNextIds_.resize(size);
-    overlayIndexVertexBuffer_.resize(size);
+    overlayBuffers_.resize(size);
 
     overlayDrawUniformBuffer_.resize(size);
     overlayPostUniformBuffer_.resize(size);
@@ -110,8 +109,7 @@ bool Buffers::ensureOverlayDrawUniformBufferCapacityLocked(std::shared_ptr<Frame
 
 void Buffers::beginOverlayFrame(uint32_t frameIndex) {
     std::lock_guard lock(mtx_);
-    validOverlayIndex_[frameIndex].clear();
-    overlayNextIds_[frameIndex] = 0;
+    overlayBuffers_[frameIndex].begin();
     overlayDrawUniformData_[frameIndex].clear();
     overlayDrawUniformWriteOffset_[frameIndex] = 0;
     overlayPostUniformData_[frameIndex].clear();
@@ -128,10 +126,7 @@ void Buffers::resetFrame(bool overlayAlreadyOpen) {
 
 uint32_t Buffers::allocateBuffer(uint32_t frameIndex) {
     std::lock_guard lock(mtx_);
-    const uint32_t id = overlayNextIds_[frameIndex]++;
-    validOverlayIndex_[frameIndex].emplace(id, -1);
-    overlayIndexVertexBuffer_[frameIndex].try_emplace(id, nullptr);
-    return id;
+    return overlayBuffers_[frameIndex].allocate();
 }
 
 uint32_t Buffers::allocatePersistentBuffer() {
@@ -176,14 +171,7 @@ void Buffers::initializeBuffer(uint32_t id, uint32_t size, VkBufferUsageFlags us
         return;
     }
 
-    auto bufferIter = overlayIndexVertexBuffer_[frameIndex].find(id);
-    if (!validOverlayIndex_[frameIndex].contains(id) || bufferIter == overlayIndexVertexBuffer_[frameIndex].end()) {
-        throw std::out_of_range("Overlay buffer id is not allocated: " + std::to_string(id));
-    }
-
-    validOverlayIndex_[frameIndex].at(id) = size;
-
-    auto &slot = overlayIndexVertexBuffer_[frameIndex].at(id);
+    auto &slot = overlayBuffers_[frameIndex].initialize(id, size);
     mcvr::render::ensureOverlayBuffer(
         slot, size, usageFlags, baseBlockSize,
         [&](size_t capacity, VkBufferUsageFlags legalUsage) {
@@ -286,11 +274,7 @@ void Buffers::queueOverlayUpload(uint8_t *srcPointer, uint32_t dstId, uint32_t f
         record.uploadReady = false;
         return;
     }
-    auto buffer = overlayIndexVertexBuffer_[frameIndex].at(dstId);
-    if (validOverlayIndex_[frameIndex].contains(dstId) && buffer != nullptr) {
-        auto size = validOverlayIndex_[frameIndex].at(dstId);
-        if (size > 0) { buffer->uploadToStagingBuffer(srcPointer, size, 0); }
-    }
+    overlayBuffers_[frameIndex].stage(dstId, srcPointer);
 }
 
 void Buffers::queuePersistentUploadRange(uint8_t *srcPointer, uint32_t size, uint32_t dstId, uint32_t dstOffset) {
@@ -353,6 +337,8 @@ void Buffers::performQueuedUpload() {
         auto shared = mcvr::takePendingUploads(importantIndexVertexBuffer_);
         uploads->insert(uploads->begin(), shared->begin(), shared->end());
     }
+    std::unordered_set<const vk::DeviceLocalBuffer *> uniqueUploads;
+    std::erase_if(*uploads, [&](const auto &buffer) { return !buffer || !uniqueUploads.insert(buffer.get()).second; });
     if (mcvr::profile::enabled()) {
         mcvr::profile::emit(mcvr::profile::frame, 5, "buffer.persistent-records", persistentBuffers_.size(), 0);
         mcvr::profile::emit(mcvr::profile::frame, 5, "buffer.persistent-pending", pendingPersistentUploads_.size(), 0);
@@ -368,8 +354,9 @@ void Buffers::performQueuedUpload() {
 
     std::vector<vk::CommandBuffer::BufferMemoryBarrier> uploadPreBufferBarriers, uploadPostBufferBarriers;
 
-    for (auto [bufferId, size] : validOverlayIndex_[frameIndex]) {
-        auto buffer = overlayIndexVertexBuffer_[frameIndex].at(bufferId);
+    auto &overlay = overlayBuffers_[frameIndex];
+    for (const auto bufferId : overlay.pending()) {
+        const auto &buffer = overlay.buffer(bufferId);
         uploadPreBufferBarriers.push_back({
             .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
             .srcAccessMask = VK_ACCESS_2_MEMORY_READ_BIT,
@@ -439,10 +426,7 @@ void Buffers::performQueuedUpload() {
 
     cmdBuffer->barriersBufferImage(uploadPreBufferBarriers, {});
 
-    for (auto [bufferId, size] : validOverlayIndex_[frameIndex]) {
-        auto buffer = overlayIndexVertexBuffer_[frameIndex].at(bufferId);
-        if (size > 0) { buffer->uploadToBuffer(cmdBuffer, size, 0, 0); }
-    }
+    overlay.submit([&](const auto &buffer, uint32_t size) { buffer->uploadToBuffer(cmdBuffer, size, 0, 0); });
 
     for (auto buffer : *uploads) { buffer->uploadToBuffer(cmdBuffer); }
 
@@ -514,11 +498,13 @@ bool Buffers::registerOverlayDrawUniformSize(uint32_t size) {
     return true;
 }
 
-void Buffers::appendOverlayPostUniform(vk::Data::OverlayPostUBO &ubo) {
+void Buffers::appendOverlayPostUniform(vk::Data::OverlayPostUBO &ubo,
+                                       const std::shared_ptr<FrameworkContext> &overlay) {
     std::unique_lock<std::recursive_mutex> lck(mtx_);
     auto framework = Renderer::instance().framework();
-    auto context = framework->safeAcquireCurrentContext();
+    auto context = overlay ? overlay : framework->safeAcquireCurrentContext();
     if (context->frameSubmitted) throw std::logic_error("Cannot append post uniforms after frame submission");
+    mcvr::FrameExecution::checkAccess("overlay post uniform", context.get());
     auto frameIndex = context->frameIndex;
 
     uint32_t uniformOffset = overlayPostUniformCount_[frameIndex] * overlayPostUniformStride_;
@@ -615,6 +601,8 @@ void Buffers::prepareWorldCoordinates(vk::Data::WorldUBO &ubo, World &world) {
     ubo.cameraPos.x = position.x;
     ubo.cameraPos.y = position.y;
     ubo.cameraPos.z = position.z;
+    const glm::dvec3 camera(position.x, position.y, position.z);
+    ubo.sceneCameraOffset = glm::vec4(glm::vec3(camera - mcvr::sectionReferenceOrigin(camera)), 0);
     if (auto chunks = world.chunks()) {
         ubo.chunkGridInfo = chunks->chunkGridInfo();
         ubo.chunkStorageSectionPos = chunks->chunkStorageSectionPos();
@@ -751,8 +739,9 @@ void Buffers::setAndUploadExposureDataBuffer(vk::Data::ExposureData &exposureDat
     exposureDataBuffer_[context->frameIndex]->uploadToBuffer(&exposureData);
 }
 
-int Buffers::getPostID() {
-    auto context = Renderer::instance().framework()->safeAcquireCurrentContext();
+int Buffers::getPostID(const std::shared_ptr<FrameworkContext> &overlay) {
+    auto context = overlay ? overlay : Renderer::instance().framework()->safeAcquireCurrentContext();
+    mcvr::FrameExecution::checkAccess("overlay uniform", context.get());
     return static_cast<int>(overlayPostUniformCount_[context->frameIndex]) - 1;
 }
 
@@ -768,17 +757,13 @@ std::shared_ptr<vk::DeviceLocalBuffer> Buffers::getBuffer(uint32_t id) {
     }
     auto context = Renderer::instance().framework()->safeAcquireCurrentContext();
 
-    auto bufferIter = overlayIndexVertexBuffer_[context->frameIndex].find(id);
-    if (!validOverlayIndex_[context->frameIndex].contains(id) ||
-        bufferIter == overlayIndexVertexBuffer_[context->frameIndex].end()) {
-        throw std::out_of_range("Overlay buffer id is not allocated: " + std::to_string(id));
-    }
-
-    return bufferIter->second;
+    return overlayBuffers_[context->frameIndex].buffer(id);
 }
 
-std::shared_ptr<vk::HostVisibleBuffer> Buffers::overlayDrawUniformBuffer() {
-    auto context = Renderer::instance().framework()->safeAcquireCurrentContext();
+std::shared_ptr<vk::HostVisibleBuffer>
+Buffers::overlayDrawUniformBuffer(const std::shared_ptr<FrameworkContext> &overlay) {
+    auto context = overlay ? overlay : Renderer::instance().framework()->safeAcquireCurrentContext();
+    mcvr::FrameExecution::checkAccess("overlay uniform", context.get());
     return overlayDrawUniformBuffer_[context->frameIndex];
 }
 
@@ -786,8 +771,10 @@ uint32_t Buffers::overlayDrawUniformDescriptorRange() {
     return overlayDrawUniformDescriptorRange_;
 }
 
-std::shared_ptr<vk::HostVisibleBuffer> Buffers::overlayPostUniformBuffer() {
-    auto context = Renderer::instance().framework()->safeAcquireCurrentContext();
+std::shared_ptr<vk::HostVisibleBuffer>
+Buffers::overlayPostUniformBuffer(const std::shared_ptr<FrameworkContext> &overlay) {
+    auto context = overlay ? overlay : Renderer::instance().framework()->safeAcquireCurrentContext();
+    mcvr::FrameExecution::checkAccess("overlay uniform", context.get());
     return overlayPostUniformBuffer_[context->frameIndex];
 }
 

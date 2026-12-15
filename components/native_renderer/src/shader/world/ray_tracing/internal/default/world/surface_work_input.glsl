@@ -12,14 +12,6 @@ uint packSurfaceNormal(vec3 normal) {
     return packSnorm2x16(n.z < 0 ? folded : n.xy);
 }
 
-vec3 unpackSurfaceNormal(uint bits) {
-    vec2 n = unpackSnorm2x16(bits);
-    vec3 normal = vec3(n, 1.0 - abs(n.x) - abs(n.y));
-    normal.xy -= clamp(-normal.z, 0.0, 1.0) *
-        mix(vec2(-1), vec2(1), greaterThanEqual(n, vec2(0)));
-    return normalize(normal);
-}
-
 #if MCVR_SHARC_AUDIT && (USE_SHARC || VPT_SPARSE_GUIDE_READER)
 layout(std430, buffer_reference, buffer_reference_align = 4) buffer SurfaceWorkAudit { uint values[]; };
 void observeSurfaceWork(uint event, uint value) {

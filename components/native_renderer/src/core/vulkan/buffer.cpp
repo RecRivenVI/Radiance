@@ -1,4 +1,6 @@
 #include "core/vulkan/buffer.hpp"
+#include "core/vulkan/mapped_buffer_read.hpp"
+#include "core/vulkan/staged_copies.hpp"
 #include "core/diagnostics/scene_replay.hpp"
 
 #include "core/logging.hpp"
@@ -11,6 +13,7 @@
 #include "core/vulkan/command.hpp"
 #include "core/vulkan/device.hpp"
 #include "core/vulkan/vma.hpp"
+#include "core/vulkan/staging_ring.hpp"
 
 #include <cstring>
 #include <cstdio>
@@ -26,6 +29,15 @@ auto bufferCerr() {
 }
 
 namespace {
+// A transfer-only destination is read back by the CPU. Sequential-write
+// allocations can be uncached and stall the frame when reading an image.
+constexpr VmaAllocationCreateFlags mappedBufferFlags(VkBufferUsageFlags usage) {
+    const auto access = usage == VK_BUFFER_USAGE_TRANSFER_DST_BIT ?
+                            VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT :
+                            VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT;
+    return VMA_ALLOCATION_CREATE_MAPPED_BIT | access;
+}
+
 template <class Action>
 auto allocationCall(const char *label, uint64_t bytes, Action &&action) {
     mcvr::profile::AllocationScope scope(label, bytes);
@@ -57,11 +69,7 @@ vk::HostVisibleBuffer::HostVisibleBuffer(std::shared_ptr<VMA> vma,
 
     VmaAllocationCreateInfo allocationInfo = {};
     allocationInfo.usage = VMA_MEMORY_USAGE_AUTO;
-    allocationInfo.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
-
-    // if (bufferUsage_ & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) {
-    //     allocationInfo.flags |= VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
-    // }
+    allocationInfo.flags = mappedBufferFlags(usage);
 
     const VkResult createResult = allocationCall("allocation.host.vma", size_, [&] {
         return vmaCreateBuffer(vma_->allocator(), &bufferInfo, &allocationInfo, &buffer_, &allocation_,
@@ -94,11 +102,7 @@ vk::HostVisibleBuffer::HostVisibleBuffer(std::shared_ptr<VMA> vma,
 
     VmaAllocationCreateInfo allocationInfo = {};
     allocationInfo.usage = VMA_MEMORY_USAGE_AUTO;
-    allocationInfo.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
-
-    // if (bufferUsage_ & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) {
-    //     allocationInfo.flags |= VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
-    // }
+    allocationInfo.flags = mappedBufferFlags(usage);
 
     const VkResult createResult = allocationCall("allocation.host.vma-aligned", size_, [&] {
         return vmaCreateBufferWithAlignment(vma_->allocator(), &bufferInfo, &allocationInfo, minAlignment, &buffer_,
@@ -176,26 +180,11 @@ VkDeviceAddress &vk::HostVisibleBuffer::bufferAddress() {
     return bufferAddress_;
 }
 
-vk::TemporaryStagingBuffer::TemporaryStagingBuffer(std::shared_ptr<VMA> vma,
-                                                   VkBuffer buffer,
-                                                   VmaAllocation allocation,
-                                                   size_t size)
-    : vma_(vma), buffer_(buffer), allocation_(allocation), size_(size) {
-    allocTraceTag_ = mcvr::diag::recordAllocCreate("staging", size_);
-}
-
-vk::TemporaryStagingBuffer::~TemporaryStagingBuffer() {
-    mcvr::diag::recordAllocDestroy("staging", size_, allocTraceTag_);
-    if (buffer_ != VK_NULL_HANDLE || allocation_ != VK_NULL_HANDLE) {
-        vmaDestroyBuffer(vma_->allocator(), buffer_, allocation_);
-    }
-}
-
 vk::DeviceLocalBuffer::DeviceLocalBuffer(std::shared_ptr<VMA> vma,
                                          std::shared_ptr<Device> device,
                                          size_t size,
                                          VkBufferUsageFlags usageExceptTransfer)
-    : DeviceLocalBuffer(vma, device, true, size, usageExceptTransfer) {}
+    : DeviceLocalBuffer(vma, device, false, size, usageExceptTransfer) {}
 
 vk::DeviceLocalBuffer::DeviceLocalBuffer(std::shared_ptr<VMA> vma,
                                          std::shared_ptr<Device> device,
@@ -223,25 +212,6 @@ vk::DeviceLocalBuffer::DeviceLocalBuffer(std::shared_ptr<VMA> vma,
 // bufferCout() << "created buffer with size: " << size_ << std::endl;
 #endif
 
-    if (persistStaging_) {
-        // staging buffer
-        VkBufferCreateInfo bufferInfo = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-        bufferInfo.size = size_;
-        bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-
-        VmaAllocationCreateInfo allocationInfo = {};
-        allocationInfo.usage = VMA_MEMORY_USAGE_AUTO;
-        allocationInfo.flags =
-            VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
-
-        const VkResult stagingResult = vmaCreateBuffer(vma_->allocator(), &bufferInfo, &allocationInfo, &stagingBuffer_,
-                                                       &stagingAllocation_, &stagingAllocationInfo_);
-        if (stagingResult != VK_SUCCESS) {
-            throwBufferAllocationFailure(stagingResult, "persistent staging buffer", size_);
-        }
-        mappedPtr_ = stagingAllocationInfo_.pMappedData;
-    }
-
     // buffer
     VkBufferCreateInfo bufferInfo = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bufferInfo.size = size_;
@@ -261,15 +231,7 @@ vk::DeviceLocalBuffer::DeviceLocalBuffer(std::shared_ptr<VMA> vma,
         return vmaCreateBuffer(vma_->allocator(), &bufferInfo, &allocationInfo, &buffer_, &allocation_,
                                &allocationInfo_);
     });
-    if (createResult != VK_SUCCESS) {
-        if (stagingBuffer_ != VK_NULL_HANDLE || stagingAllocation_ != VK_NULL_HANDLE) {
-            vmaDestroyBuffer(vma_->allocator(), stagingBuffer_, stagingAllocation_);
-            stagingBuffer_ = VK_NULL_HANDLE;
-            stagingAllocation_ = VK_NULL_HANDLE;
-            mappedPtr_ = nullptr;
-        }
-        throwBufferAllocationFailure(createResult, "device-local buffer", size_);
-    }
+    if (createResult != VK_SUCCESS) { throwBufferAllocationFailure(createResult, "device-local buffer", size_); }
 
     if (usageExceptTransfer & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) {
         VkBufferDeviceAddressInfo deviceAddressInfo{.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
@@ -300,25 +262,6 @@ vk::DeviceLocalBuffer::DeviceLocalBuffer(std::shared_ptr<VMA> vma,
 // bufferCout() << "created buffer with size: " << size_ << std::endl;
 #endif
 
-    if (persistStaging_) {
-        // staging buffer
-        VkBufferCreateInfo bufferInfo = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-        bufferInfo.size = size_;
-        bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-
-        VmaAllocationCreateInfo allocationInfo = {};
-        allocationInfo.usage = VMA_MEMORY_USAGE_AUTO;
-        allocationInfo.flags =
-            VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
-
-        const VkResult stagingResult = vmaCreateBuffer(vma_->allocator(), &bufferInfo, &allocationInfo, &stagingBuffer_,
-                                                       &stagingAllocation_, &stagingAllocationInfo_);
-        if (stagingResult != VK_SUCCESS) {
-            throwBufferAllocationFailure(stagingResult, "persistent aligned staging buffer", size_);
-        }
-        mappedPtr_ = stagingAllocationInfo_.pMappedData;
-    }
-
     // buffer
     VkBufferCreateInfo bufferInfo = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bufferInfo.size = size_;
@@ -339,12 +282,6 @@ vk::DeviceLocalBuffer::DeviceLocalBuffer(std::shared_ptr<VMA> vma,
                                             &allocation_, &allocationInfo_);
     });
     if (createResult != VK_SUCCESS) {
-        if (stagingBuffer_ != VK_NULL_HANDLE || stagingAllocation_ != VK_NULL_HANDLE) {
-            vmaDestroyBuffer(vma_->allocator(), stagingBuffer_, stagingAllocation_);
-            stagingBuffer_ = VK_NULL_HANDLE;
-            stagingAllocation_ = VK_NULL_HANDLE;
-            mappedPtr_ = nullptr;
-        }
         throwBufferAllocationFailure(createResult, "aligned device-local buffer", size_);
     }
 
@@ -362,16 +299,7 @@ vk::DeviceLocalBuffer::~DeviceLocalBuffer() {
     mcvr::profile::AllocationScope total("allocation.device.destroy-total", size_);
     device_->resource(VK_OBJECT_TYPE_BUFFER, (uint64_t)buffer_, bufferAddress_, size_, "MCVR device buffer", false);
     mcvr::diag::recordAllocDestroy("buffer", size_, allocTraceTag_);
-    if (transientStagingRetainer_ != nullptr) {
-        stagingBuffer_ = VK_NULL_HANDLE;
-        stagingAllocation_ = VK_NULL_HANDLE;
-        mappedPtr_ = nullptr;
-        transientStagingRetainer_ = nullptr;
-    }
-    if (stagingBuffer_ != VK_NULL_HANDLE || stagingAllocation_ != VK_NULL_HANDLE) {
-        allocationCall("allocation.vma.destroy-staging", size_,
-                       [&] { vmaDestroyBuffer(vma_->allocator(), stagingBuffer_, stagingAllocation_); });
-    }
+    stagingLease_.reset();
     if (buffer_ != VK_NULL_HANDLE || allocation_ != VK_NULL_HANDLE) {
         allocationCall("allocation.vma.destroy", size_,
                        [&] { vmaDestroyBuffer(vma_->allocator(), buffer_, allocation_); });
@@ -387,160 +315,115 @@ void vk::DeviceLocalBuffer::downloadFromStagingBuffer(void *dest) {
 }
 
 void vk::DeviceLocalBuffer::downloadFromStagingBuffer(void *dest, size_t size, size_t offset) {
-    if (!persistStaging_) {
-        if (stagingBuffer_ != VK_NULL_HANDLE || stagingAllocation_ != VK_NULL_HANDLE || mappedPtr_ != nullptr) {
-            bufferCerr() << "if not persist staging, the staging buffer should not exist!" << std::endl;
-            mcvr::failure::invariant("DeviceLocalBuffer::downloadFromStagingBuffer",
-                                     "non-persistent staging state is already allocated");
-        }
-
-        // staging buffer
-        VkBufferCreateInfo bufferInfo = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-        bufferInfo.size = size_;
-        bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-
-        VmaAllocationCreateInfo allocationInfo = {};
-        allocationInfo.usage = VMA_MEMORY_USAGE_AUTO;
-        allocationInfo.flags =
-            VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
-
-        const VkResult stagingResult = vmaCreateBuffer(vma_->allocator(), &bufferInfo, &allocationInfo, &stagingBuffer_,
-                                                       &stagingAllocation_, &stagingAllocationInfo_);
-        if (stagingResult != VK_SUCCESS) {
-            stagingBuffer_ = VK_NULL_HANDLE;
-            stagingAllocation_ = VK_NULL_HANDLE;
-            mappedPtr_ = nullptr;
-            throwBufferAllocationFailure(stagingResult, "transient download staging buffer", size_);
-        }
-        mappedPtr_ = stagingAllocationInfo_.pMappedData;
-    }
-
-    vmaInvalidateAllocation(vma_->allocator(), stagingAllocation_, offset, size);
-    std::memcpy(dest, mappedPtr_, size);
-
-    if (!persistStaging_) {
-        vmaDestroyBuffer(vma_->allocator(), stagingBuffer_, stagingAllocation_);
-        stagingBuffer_ = VK_NULL_HANDLE;
-        stagingAllocation_ = VK_NULL_HANDLE;
-        mappedPtr_ = nullptr;
-    }
+    if (offset > size_ || size > size_ - offset) throw std::out_of_range("Staging download exceeds its allocation");
+    if (!size) return;
+    if (!stagingLease_) throw std::logic_error("Download requires a completed staging copy");
+    stagingLease_->invalidate(size, offset);
+    readMappedBuffer(dest, {static_cast<const std::byte *>(mappedPtr_), size_t(stagingLease_->size())}, size, offset);
+    if (!persistStaging_) releaseStaging();
 }
 
 void vk::DeviceLocalBuffer::uploadToStagingBuffer(void *src) {
     uploadToStagingBuffer(src, size_, 0);
 }
-
 void vk::DeviceLocalBuffer::uploadToStagingBuffer(void *src, size_t size, size_t offset) {
-    prepareStagingBuffer();
-    std::memcpy(static_cast<uint8_t *>(mappedPtr_) + offset, src, size);
-    vmaFlushAllocation(vma_->allocator(), stagingAllocation_, offset, size);
+    if (offset > size_ || size > size_ - offset) throw std::out_of_range("Staging write exceeds its allocation");
+    if (!size) return;
+    prepareStagingBuffer(offset + size);
+    std::memcpy(static_cast<std::byte *>(mappedPtr_) + offset, src, size);
+    stagedBytes_ = std::max(stagedBytes_, offset + size);
+    stagingLease_->flush(size, offset);
 }
-
 void vk::DeviceLocalBuffer::writeToStagingBuffer(const std::function<void(void *, size_t)> &write) {
     writeToStagingBuffer(size_, write);
 }
-
 void vk::DeviceLocalBuffer::writeToStagingBuffer(size_t size, const std::function<void(void *, size_t)> &write) {
-    if (size > size_) {
-        mcvr::failure::invariant("DeviceLocalBuffer::writeToStagingBuffer", "staging write exceeds buffer size");
+    if (size > size_) throw std::out_of_range("Staging callback exceeds its allocation");
+    if (!size) {
+        write(nullptr, 0);
+        return;
     }
-    prepareStagingBuffer();
+    prepareStagingBuffer(size);
     write(mappedPtr_, size);
-    if (size > 0) {
-        const auto result = vmaFlushAllocation(vma_->allocator(), stagingAllocation_, 0, size);
-        if (result != VK_SUCCESS) {
-            device_->recordFailure(result, "flush directly written upload staging");
-            mcvr::failure::raise(mcvr::failure::Kind::runtime, result, "flush directly written upload staging");
-        }
-    }
+    stagedBytes_ = std::max(stagedBytes_, size);
+    stagingLease_->flush(size);
 }
-
-void vk::DeviceLocalBuffer::prepareStagingBuffer() {
-    if (!persistStaging_) {
-        if (stagingBuffer_ != VK_NULL_HANDLE || stagingAllocation_ != VK_NULL_HANDLE || mappedPtr_ != nullptr) {
-            bufferCerr() << "if not persist staging, the staging buffer should not exist!" << std::endl;
-            mcvr::failure::invariant("DeviceLocalBuffer::uploadToStagingBuffer",
-                                     "non-persistent staging state is already allocated");
-        }
-
-        // staging buffer
-        VkBufferCreateInfo bufferInfo = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-        bufferInfo.size = size_;
-        bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-
-        VmaAllocationCreateInfo allocationInfo = {};
-        allocationInfo.usage = VMA_MEMORY_USAGE_AUTO;
-        allocationInfo.flags =
-            VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
-
-        const VkResult stagingResult = vmaCreateBuffer(vma_->allocator(), &bufferInfo, &allocationInfo, &stagingBuffer_,
-                                                       &stagingAllocation_, &stagingAllocationInfo_);
-        if (stagingResult != VK_SUCCESS) {
-            stagingBuffer_ = VK_NULL_HANDLE;
-            stagingAllocation_ = VK_NULL_HANDLE;
-            mappedPtr_ = nullptr;
-            throwBufferAllocationFailure(stagingResult, "transient upload staging buffer", size_);
-        }
-        mappedPtr_ = stagingAllocationInfo_.pMappedData;
-        transientStagingRetainer_ = TemporaryStagingBuffer::create(vma_, stagingBuffer_, stagingAllocation_, size_);
+void vk::DeviceLocalBuffer::prepareStagingBuffer(size_t requiredBytes, bool readback) {
+    if (!requiredBytes || requiredBytes > size_) throw std::out_of_range("Invalid staging payload extent");
+    if (!readback && stagingLease_ && (!stagingRecorded_ || persistStaging_) && stagingLease_->size() >= requiredBytes)
+        return;
+    auto next = vma_->allocateStaging(requiredBytes, StagingQueueScope::secondary(), persistStaging_, readback);
+    const auto preserved = !readback && stagingLease_ && !stagingRecorded_ ? std::min(stagedBytes_, requiredBytes) : 0;
+    if (preserved) {
+        std::memcpy(next->mappedPtr(), mappedPtr_, preserved);
+        next->flush(preserved);
     }
+    stagingLease_ = std::move(next);
+    stagingBuffer_ = stagingLease_->buffer();
+    mappedPtr_ = stagingLease_->mappedPtr();
+    stagedBytes_ = preserved;
+    stagingRecorded_ = false;
 }
-
 void vk::DeviceLocalBuffer::flushStagingBuffer() {
-    if (!persistStaging_) { return; }
-    vmaFlushAllocation(vma_->allocator(), stagingAllocation_, 0, size_);
+    if (stagingLease_) stagingLease_->flush(stagedBytes_);
 }
-
 void vk::DeviceLocalBuffer::releaseStaging() {
-    if (!persistStaging_) { return; }
-    if (stagingBuffer_ == VK_NULL_HANDLE && stagingAllocation_ == VK_NULL_HANDLE) { return; }
-
-    vmaDestroyBuffer(vma_->allocator(), stagingBuffer_, stagingAllocation_);
+    stagingLifetime_.release();
+    stagingLease_.reset();
     stagingBuffer_ = VK_NULL_HANDLE;
-    stagingAllocation_ = VK_NULL_HANDLE;
     mappedPtr_ = nullptr;
+    stagingRecorded_ = false;
+    stagedBytes_ = 0;
 }
-
-void vk::DeviceLocalBuffer::downloadFromBuffer(VkCommandBuffer cmdBuffer) {
-    downloadFromBuffer(cmdBuffer, size_, 0, 0);
+void vk::DeviceLocalBuffer::downloadFromBuffer(VkCommandBuffer commands) {
+    downloadFromBuffer(commands, size_, 0, 0);
 }
-
-void vk::DeviceLocalBuffer::downloadFromBuffer(VkCommandBuffer cmdBuffer,
+void vk::DeviceLocalBuffer::downloadFromBuffer(VkCommandBuffer commands,
                                                size_t size,
                                                size_t srcOffset,
                                                size_t dstOffset) {
-    VkBufferCopy copyRegion = {srcOffset, dstOffset, size};
-    vkCmdCopyBuffer(cmdBuffer, buffer_, stagingBuffer_, 1, &copyRegion);
+    if (srcOffset > size_ || size > size_ - srcOffset || dstOffset > size_ || size > size_ - dstOffset)
+        throw std::out_of_range("Staging copy exceeds its allocation");
+    if (!size) return;
+    prepareStagingBuffer(dstOffset + size, true);
+    stagingLease_->record(commands);
+    const VkBufferCopy copy{srcOffset, stagingLease_->offset() + dstOffset, size};
+    vkCmdCopyBuffer(commands, buffer_, stagingBuffer_, 1, &copy);
+    stagingRecorded_ = true;
 }
-
-void vk::DeviceLocalBuffer::uploadToBuffer(VkCommandBuffer cmdBuffer) {
-    uploadToBuffer(cmdBuffer, size_, 0, 0);
+uint64_t vk::DeviceLocalBuffer::uploadToBuffer(VkCommandBuffer commands, std::span<const VkBufferCopy> copies) {
+    if (std::none_of(copies.begin(), copies.end(), [](const auto &copy) { return copy.size != 0; })) return 0;
+    if (!stagingLease_) throw std::logic_error("Buffer upload requires an unconsumed staging payload");
+    const auto batch = rebasedStagedCopies(copies, stagingLease_->offset(), stagingLease_->size(), size_);
+    stagingLease_->record(commands);
+    vkCmdCopyBuffer(commands, stagingBuffer_, buffer_, static_cast<uint32_t>(batch.regions.size()),
+                    batch.regions.data());
+    stagingRecorded_ = true;
+    return batch.bytes;
 }
-
-void vk::DeviceLocalBuffer::uploadToBuffer(VkCommandBuffer cmdBuffer, size_t size, size_t srcOffset, size_t dstOffset) {
-    if (stagingBuffer_ == VK_NULL_HANDLE || buffer_ == VK_NULL_HANDLE)
-        throw std::logic_error("Buffer upload requires an unconsumed staging payload");
-    VkBufferCopy copyRegion = {srcOffset, dstOffset, size};
-    vkCmdCopyBuffer(cmdBuffer, stagingBuffer_, buffer_, 1, &copyRegion);
+void vk::DeviceLocalBuffer::uploadToBuffer(VkCommandBuffer commands) {
+    uploadToBuffer(commands, stagedBytes_, 0, 0);
 }
-
-void vk::DeviceLocalBuffer::uploadToBuffer(std::shared_ptr<CommandBuffer> cmdBuffer) {
-    uploadToBuffer(cmdBuffer, size_, 0, 0);
+void vk::DeviceLocalBuffer::uploadToBuffer(VkCommandBuffer commands, size_t size, size_t srcOffset, size_t dstOffset) {
+    if (!size) return;
+    if (!stagingLease_) throw std::logic_error("Buffer upload requires an unconsumed staging payload");
+    if (srcOffset > stagingLease_->size() || size > stagingLease_->size() - srcOffset || dstOffset > size_ ||
+        size > size_ - dstOffset)
+        throw std::out_of_range("Staging copy exceeds its allocation");
+    stagingLease_->record(commands);
+    const VkBufferCopy copy{stagingLease_->offset() + srcOffset, dstOffset, size};
+    vkCmdCopyBuffer(commands, stagingBuffer_, buffer_, 1, &copy);
+    stagingRecorded_ = true;
 }
-
-void vk::DeviceLocalBuffer::uploadToBuffer(std::shared_ptr<CommandBuffer> cmdBuffer,
+void vk::DeviceLocalBuffer::uploadToBuffer(std::shared_ptr<CommandBuffer> commands) {
+    uploadToBuffer(commands, stagedBytes_, 0, 0);
+}
+void vk::DeviceLocalBuffer::uploadToBuffer(std::shared_ptr<CommandBuffer> commands,
                                            size_t size,
                                            size_t srcOffset,
                                            size_t dstOffset) {
-    uploadToBuffer(cmdBuffer->vkCommandBuffer(), size, srcOffset, dstOffset);
-
-    if (!persistStaging_ && transientStagingRetainer_ != nullptr) {
-        Renderer::instance().framework()->frameResourceRetainer().retain(transientStagingRetainer_);
-        transientStagingRetainer_ = nullptr;
-        stagingBuffer_ = VK_NULL_HANDLE;
-        stagingAllocation_ = VK_NULL_HANDLE;
-        mappedPtr_ = nullptr;
-    }
+    uploadToBuffer(commands->vkCommandBuffer(), size, srcOffset, dstOffset);
+    if (stagingLifetime_.consumeAfterRecord(persistStaging_)) releaseStaging();
 }
 
 size_t vk::DeviceLocalBuffer::size() {
@@ -556,6 +439,8 @@ VkBuffer &vk::DeviceLocalBuffer::vkBuffer() {
 }
 
 void *vk::DeviceLocalBuffer::mappedPtr() {
+    prepareStagingBuffer(size_);
+    stagedBytes_ = size_;
     return mappedPtr_;
 }
 

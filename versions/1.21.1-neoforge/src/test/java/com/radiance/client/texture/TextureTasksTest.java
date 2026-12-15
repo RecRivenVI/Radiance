@@ -2,6 +2,7 @@ package com.radiance.client.texture;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import com.radiance.render.contract.TextureHandle;
 import java.util.ArrayDeque;
 import java.util.HashMap;
 import java.util.Map;
@@ -21,12 +22,12 @@ final class TextureTasksTest {
     private final Map<Integer, Integer> pixels = new HashMap<>();
     private final AtomicInteger closes = new AtomicInteger();
 
-    private TextureTasks.Owner allocate(int id) {
+    private TextureHandle allocate(int id) {
         pixels.put(id, 0);
         return tasks.register(id);
     }
 
-    private TextureTasks.Task upload(TextureTasks.Owner owner, int value) {
+    private TextureTasks.Task upload(TextureHandle owner, int value) {
         return tasks.submit(
                 owner,
                 true,
@@ -35,7 +36,7 @@ final class TextureTasksTest {
                 closes::incrementAndGet);
     }
 
-    private void release(TextureTasks.Owner owner) {
+    private void release(TextureHandle owner) {
         tasks.release(owner, () -> pixels.remove(owner.id()));
     }
 

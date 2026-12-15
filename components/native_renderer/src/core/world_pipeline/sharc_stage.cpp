@@ -293,9 +293,7 @@ void SharcStage::recordUpdateAndResolve(const StageFrameContext &frame,
 
     auto cmd = frame.commandBuffer;
     const uint32_t f = frame.frameIndex;
-    scene->setupHitGroupSbt(updatePass_.hitGroupNameToIndex, updatePass_.fallbackHitGroupIndex,
-                            updatePass_.shadowHitGroupIndex, updatePass_.hitGroupLayouts.at(f), cmd,
-                            updatePass_.sbts.at(f), nullptr, "world");
+    scene->observeStaticHitSbt();
 
     updateConfig(frame, options);
     frame.descriptorTable->bindBuffer(configBuffers_[f], 4, 0);
@@ -338,7 +336,6 @@ void SharcStage::recordUpdateAndResolve(const StageFrameContext &frame,
                           WorldResourceId::OutFirstHitSpecular,
                           WorldResourceId::OutFirstHitClear,
                           WorldResourceId::OutFirstHitBaseEmission,
-                          WorldResourceId::OutFogImage,
                           WorldResourceId::OutFirstHitRefraction,
                           WorldResourceId::OutReflectionGuide,
                           WorldResourceId::OutReflectionMotionDepth,
@@ -419,7 +416,6 @@ void SharcStage::sealAudit(const StageFrameContext &frame) {
 }
 
 void SharcStage::releaseWorldScene() {
-    for (auto &layout : updatePass_.hitGroupLayouts) { layout.reset(); }
     const VkResult res = clearStorage();
     if (res != VK_SUCCESS) { mcvr::failure::raise(mcvr::failure::Kind::runtime, res, "world unload SHARC reset"); }
     sharcFrameIndex_ = 0;

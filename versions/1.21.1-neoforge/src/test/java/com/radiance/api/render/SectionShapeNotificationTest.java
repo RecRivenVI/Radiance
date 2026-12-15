@@ -10,9 +10,6 @@ import org.junit.jupiter.api.Test;
 class SectionShapeNotificationTest {
     @Test
     void notifiesShapeOwnersWithoutASectionObjectAndFloorsNegativeCoordinates() throws Exception {
-        var field = RenderPlatform.class.getDeclaredField("sources");
-        field.setAccessible(true);
-        Object previous = field.get(null);
         var seen = new ArrayList<BlockPos>();
         SourceIntegration.World observer =
                 new SourceIntegration.World() {
@@ -24,13 +21,10 @@ class SectionShapeNotificationTest {
                         seen.add(origin);
                     }
                 };
-        try {
-            field.set(null, List.of(observer));
+        try (var ignored = new RegisteredSources(observer)) {
             SourceHooks.invalidateSectionShape(new BlockPos(-1, 75, 17));
             SourceHooks.invalidateSectionShape(new BlockPos(-17, -1, -16));
             assertEquals(List.of(new BlockPos(-16, 64, 16), new BlockPos(-32, -16, -16)), seen);
-        } finally {
-            field.set(null, previous);
         }
     }
 }

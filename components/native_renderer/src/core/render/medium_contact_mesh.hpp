@@ -13,21 +13,18 @@ inline std::shared_ptr<Mesh> makeMesh(const std::vector<std::vector<vk::VertexFo
                                       const std::vector<std::vector<uint32_t>> &policies,
                                       std::span<const uint32_t> flags = {},
                                       const std::vector<std::vector<uint32_t>> &sheetPairs = {}) {
-    if (!flags.empty() && std::none_of(flags.begin(), flags.end(), [](uint32_t f) {
-            return (f & (abi::FACE_MEDIUM_BOUNDARY_BIT | abi::FACE_SURFACE_LAYERS_BIT)) != 0;
-        }))
-        return {};
+    // Composed surface layers require any-hit for coverage, but ordinaryLayerVertex excludes transmission.
+    const auto boundary = [](uint32_t f) { return (f & abi::FACE_MEDIUM_BOUNDARY_BIT) != 0; };
+    if (!flags.empty() && std::none_of(flags.begin(), flags.end(), boundary)) return {};
     auto mesh = std::make_shared<Mesh>();
     mesh->primitiveCounts.resize(indices.size());
     for (uint32_t g = 0; g < indices.size(); ++g) {
         mesh->primitiveCounts[g] = uint32_t(indices[g].size() / 3);
-        if (g < flags.size() && !(flags[g] & (abi::FACE_MEDIUM_BOUNDARY_BIT | abi::FACE_SURFACE_LAYERS_BIT))) continue;
+        if (g < flags.size() && !boundary(flags[g])) continue;
         for (uint32_t p = 0; p < mesh->primitiveCounts[g]; ++p) {
             const auto first = indices[g][p * 3];
             const auto &v = vertices[g].at(first);
-            if ((v.alphaMode & abi::PACKED_ALPHA_MASK) != abi::ALPHA_TRANSMISSION &&
-                !(g < flags.size() && (flags[g] & abi::FACE_SURFACE_LAYERS_BIT)))
-                continue;
+            if ((v.alphaMode & abi::PACKED_ALPHA_MASK) != abi::ALPHA_TRANSMISSION) continue;
             Triangle t;
             t.geometry = g;
             t.primitive = p;

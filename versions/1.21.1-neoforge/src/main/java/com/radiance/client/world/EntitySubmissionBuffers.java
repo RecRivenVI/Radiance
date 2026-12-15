@@ -41,6 +41,13 @@ public final class EntitySubmissionBuffers implements AutoCloseable {
         return view;
     }
 
+    /** Columns are written sequentially. JNI always consumes their first element. */
+    public static long filledAddress(ByteBuffer column) {
+        if (column.position() != column.capacity())
+            throw new IllegalStateException("Incomplete entity submission column");
+        return MemoryUtil.memAddress(column, 0);
+    }
+
     @Override
     public void close() {
         if (slot == null) MemoryUtil.memFree(storage);

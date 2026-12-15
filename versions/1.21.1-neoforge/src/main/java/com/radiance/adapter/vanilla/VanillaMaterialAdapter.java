@@ -7,6 +7,8 @@ import com.radiance.client.constant.Constants.GeometryTypes;
 import com.radiance.render.contract.RenderAbi;
 import net.minecraft.client.renderer.RenderStateShard;
 import net.minecraft.client.renderer.RenderType;
+import net.minecraft.client.renderer.texture.MissingTextureAtlasSprite;
+import net.minecraft.resources.ResourceLocation;
 
 /** Version-specific source classification; backends consume its fields, never source names. */
 public final class VanillaMaterialAdapter {
@@ -14,13 +16,12 @@ public final class VanillaMaterialAdapter {
 
     /** Packed Minecraft lightmap coordinates are raster inputs, never PT material or emission. */
     public static int lightmap(int packed) {
-        return com.radiance.client.render.RasterPreviewScope.active() ? packed : 0;
+        return com.radiance.api.render.RasterPreviewScope.active() ? packed : 0;
     }
 
     public static com.radiance.api.render.LocalSurface surface(
             com.radiance.api.render.LocalSurface value) {
-        if (value.light() == 0 || com.radiance.client.render.RasterPreviewScope.active())
-            return value;
+        if (value.light() == 0 || com.radiance.api.render.RasterPreviewScope.active()) return value;
         return new com.radiance.api.render.LocalSurface(
                 value.flags(),
                 0,
@@ -222,6 +223,17 @@ public final class VanillaMaterialAdapter {
         return com.radiance.render.contract.SourceAlpha.encode(mode, rule);
     }
 
+    public static ResourceLocation textureId(RenderType renderLayer) {
+        if (renderLayer instanceof RenderType.CompositeRenderType multiPhase) {
+            return multiPhase
+                    .state
+                    .textureState
+                    .cutoutTexture()
+                    .orElse(MissingTextureAtlasSprite.getLocation());
+        }
+        return MissingTextureAtlasSprite.getLocation();
+    }
+
     public static int getAlphaMode(RenderType renderLayer) {
         if (!(renderLayer instanceof RenderType.CompositeRenderType multiPhase)) {
             return ALPHA_MODE_OPAQUE;
@@ -363,7 +375,8 @@ public final class VanillaMaterialAdapter {
             return WORLD_NO_REFLECT;
         }
 
-        RenderType.CompositeRenderType multiPhase = (RenderType.CompositeRenderType) renderLayer;
+        if (!(renderLayer instanceof RenderType.CompositeRenderType multiPhase))
+            return WORLD_TRANSPARENT;
         if (multiPhase.name.contains("solid")) {
             // solid
             return WORLD_SOLID;

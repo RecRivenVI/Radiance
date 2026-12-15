@@ -2,16 +2,24 @@
 
 ## 目标
 
-验证阶段 0～2 及已登记特殊世界材质的当前实现：实际物品框与绘画、共享资源和独立实例、原始生成器双执行对照、热帧不重复生产、材质状态、重载、删除重建，以及边界方块／水／附加区段几何的完成发布。1920×1080、静音，仅使用本项自己的实例，不计性能。
+验证阶段 0～2 及已登记特殊世界材质的当前实现，覆盖实际物品框与绘画、共享资源和独立实例、原始生成器双执行对照、热帧不重复生产、材质状态、重载、删除重建、边界方块／水／附加区段几何的完成发布，以及光学重建质量。默认分辨率为 1920×1080，固定 SPBR 光学专项使用 2560×1440。全部静音，仅使用本项自己的实例。光学专项只在 `optical-balance` 和 `optical-cost` 的独立计时窗口内测量帧率。
 
 ## 运行
 
-134／135 定向运行使用下列模式；产物路径在 `core`／`extra` 参数中指定，不从旧 Git HEAD 重建基线：
+定向验证使用本次生成的产品包，分别传给 `<core>` 与 `<extra>`。两组冷启动必须先成功跑写入窗口。`<write-result>` 和 `<pack-result>` 分别替换为本次设置写入和外部算法包切换输出的结果目录。第二次启动只继承前一进程实际保存的设置，校验清单见同目录的 `restart-settings.index.json`。
 
 ```powershell
 py -3.14 -X utf8 components/render_diagnostics/benchmark/world_materials.py startup candidate <core>
 py -3.14 -X utf8 components/render_diagnostics/benchmark/world_materials.py surfaces candidate <core>
 py -3.14 -X utf8 components/render_diagnostics/benchmark/world_materials.py optical-motion candidate <core> --settings-archive <settings>
+py -3.14 -X utf8 components/render_diagnostics/benchmark/world_materials.py optical-quality glass <core> --shared-native-runtime
+py -3.14 -X utf8 components/render_diagnostics/benchmark/world_materials.py optical-coverage film <core> --shared-native-runtime
+py -3.14 -X utf8 components/render_diagnostics/benchmark/world_materials.py optical-water pool <core> --shared-native-runtime
+py -3.14 -X utf8 components/render_diagnostics/benchmark/world_materials.py optical-city facade <core> --shared-native-runtime --city-world validations/performance-scene_replay/result/execution150/inputs/city-dense-world.zip
+py -3.14 -X utf8 components/render_diagnostics/benchmark/world_materials.py optical-balance street <core> --shared-native-runtime --city-world validations/performance-scene_replay/result/execution150/inputs/city-dense-world.zip
+py -3.14 -X utf8 components/render_diagnostics/benchmark/world_materials.py optical-balance tilted <core> --shared-native-runtime --extra <extra> --city-world validations/conformance-takeover/result/optics-balance/tilted-world.zip
+py -3.14 -X utf8 components/render_diagnostics/benchmark/world_materials.py optical-balance returns <core> --shared-native-runtime --city-world validations/performance-scene_replay/result/execution150/inputs/city-dense-world.zip --optical-audit auto
+py -3.14 -X utf8 components/render_diagnostics/benchmark/world_materials.py optical-cost aperture <core> --shared-native-runtime
 py -3.14 -X utf8 components/render_diagnostics/benchmark/world_materials.py reconstruction-nrd candidate-nrd <core> --shared-native-runtime
 py -3.14 -X utf8 components/render_diagnostics/benchmark/world_materials.py reconstruction-rr candidate-rr <core> --shared-native-runtime
 py -3.14 -X utf8 components/render_diagnostics/benchmark/world_materials.py far-coordinates candidate-far <core> --shared-native-runtime
@@ -23,11 +31,32 @@ py -3.14 -X utf8 components/render_diagnostics/benchmark/world_materials.py ends
 py -3.14 -X utf8 components/render_diagnostics/benchmark/world_materials.py handoff candidate <core> --extra <extra>
 py -3.14 -X utf8 components/render_diagnostics/benchmark/world_materials.py levitite candidate <core> --extra <extra>
 py -3.14 -X utf8 components/render_diagnostics/benchmark/world_materials.py levitite-ponder candidate <core> --extra <extra>
+py -3.14 -X utf8 components/render_diagnostics/benchmark/world_materials.py actor-layers platform-actor-layers <core>
+py -3.14 -X utf8 components/render_diagnostics/benchmark/world_materials.py moving-models platform-moving-models <core>
+py -3.14 -X utf8 components/render_diagnostics/benchmark/world_materials.py debug-lines platform-debug-lines <core>
+py -3.14 -X utf8 components/render_diagnostics/benchmark/world_materials.py geometry-budget platform-geometry-budget <core>
+py -3.14 -X utf8 components/render_diagnostics/benchmark/world_materials.py block-publication platform-block-publication <core>
+py -3.14 -X utf8 components/render_diagnostics/benchmark/world_materials.py entity-publication platform-entity-publication <core>
+py -3.14 -X utf8 components/render_diagnostics/benchmark/world_materials.py source-admission platform-source-admission <core>
+py -3.14 -X utf8 components/render_diagnostics/benchmark/world_materials.py source-pack platform-source-pack <core> --extra <extra>
+py -3.14 -X utf8 components/render_diagnostics/benchmark/world_materials.py frame-execution platform-frame-execution <core>
+py -3.14 -X utf8 components/render_diagnostics/benchmark/world_materials.py particle-sheets platform-particle-sheets <core>
+py -3.14 -X utf8 components/render_diagnostics/benchmark/world_materials.py diagram-preview platform-diagram-preview <core> --extra <extra>
+py -3.14 -X utf8 components/render_diagnostics/benchmark/world_materials.py pipeline-settings platform-pipeline-settings <core>
+py -3.14 -X utf8 components/render_diagnostics/benchmark/world_materials.py pipeline-tone platform-pipeline-tone <core>
+py -3.14 -X utf8 components/render_diagnostics/benchmark/world_materials.py settings-persistence-write-stochastic-true-false platform-write <core>
+py -3.14 -X utf8 components/render_diagnostics/benchmark/world_materials.py settings-persistence-read-stochastic-true-false platform-read <core> --settings-archive <write-result>/restart-settings.zip
+py -3.14 -X utf8 components/render_diagnostics/benchmark/world_materials.py wave2-case-b platform-wave2-case-b <core>
+py -3.14 -X utf8 components/render_diagnostics/benchmark/world_materials.py wave2-case-b-restart platform-wave2-case-b-restart <core> --settings-archive <pack-result>/restart-settings.zip
 ```
 
 `<core>` 和 `<extra>` 为冻结的配套发行 JAR 路径。运行器核对第三方输入哈希、记录实际配置、校验归档读回后回收复制环境；设备丢失保全停止，不自动重试。截图供本轮人工观察，不以生成图片代替视觉通过。
 
 `optical-motion` 的 `<settings>` 为验证目录内已经冻结的设置归档。分别为 RR 与 NRD＋DLSS SR 使用对应设置。镜面与两层有色玻璃分别记录独立物体移动及相机转头。每段检查八份完成的读回以及包含手持物的截图。NRD 配置另读回反射和透射引导及噪声输入。读回有额外同步，仅用于画面与输入检查。
+
+`optical-quality`、`optical-coverage`、`optical-water`、`optical-city` 使用登记的 `prism_optics_20261212` 只读输入，单独创建验证实例。以 32 视距、SPBR、DLSS 光线重建均衡档运行，1485×835 输入、2560×1440 输出，关闭补帧。第一项对比空窗、透明玻璃与浅蓝玻璃，包含静止、横移、转头、远景和放大视角，另测单层和叠层半透明。第二项只切换为随机覆盖。第三项运行完整 `media` 场景，沿用其受控曝光、反射预算和接触夹具。第四项使用冻结城市副本，在原生区块计数与 Java 队列均稳定后记录幕墙。四项都不计性能。
+
+`optical-balance` 和 `optical-cost` 使用相同的画面设置。前者先拍楼内，再在街上以两档视场角看幕墙。只在倾斜塔楼组传入配套的 `<extra>` 和带子世界的冻结存档。后者在同一机位依次测无遮挡、整面普通玻璃、7×5 格浅蓝染色玻璃窗、整面浅蓝染色玻璃和再次无遮挡。普通玻璃走镂空材质，作为无介质对照。染色玻璃两窗测量不同屏占比的介质开销。每个机位都等区块工作结束，再留 120 帧预热，分别采 4 秒 `FRAME_ONLY` 和 4 秒 `TIMED`。截图、连续读回与转头在计时结束后进行。
 
 `reconstruction-nrd` 依次验证 NRD＋FSR、NRD＋DLSS 超分和 NRD＋XeSS。`reconstruction-rr` 在独立运行中验证 DLSS 光线重建。每项均核对活跃预设、SDK 路径和内外尺寸，并保留截图。XeSS 还须报告 SDK 版本、协商的输入范围和 SDK 接收的首帧尺寸，且尺寸匹配、无执行错误或线性缩放回退。各运行分别记录 `reconstruction-result.json`。
 
@@ -84,6 +113,28 @@ python -X utf8 components/render_diagnostics/benchmark/platform_integration.py s
 每次结束须有 `PLATFORM_INTEGRATION PASS`、原版来源与重载对照、正常保存及 Native 关闭；实际适配来源与预期一致。失败先留存，修正明确原因后才追加验证，不盲目重启。设备丢失停止整个用例组。状态页只证明真实 CPU 路由，画面与人工验收分开记录。
 
 ## 通过标准
+
+平台验证还要核对下列结果。每窗保留 `world-materials.json`、运行日志和对应的像素或采样证据。计时比较使用相同预热、同一探针和相同的画面设置，关闭校验层，只把重复运行后可区分的差值当成收益。
+
+- `actor-layers` 对照实际渲染调用与顶点。检查装备、装饰、发光附加层的同时出现和移除，正午与午夜的光照表，船体进出水面以及模型替换。`moving-models`、`debug-lines` 核对姿态和端点。`particle-sheets` 每帧核对实例与动态四边形之和，并记录分配和时间。
+- `geometry-budget` 混合多个局部几何来源。`block-publication`、`entity-publication` 核对可复用对象及其失效，尤其是移动、换装、附加层和事件回调。`source-admission` 与 `source-pack` 区分纯访问器、实际改写与其他来源。
+- `frame-execution` 检查独立的读写目标、嵌套异常、连续像素读回、改尺寸和重新进世界。`diagram-preview` 检查装配图的两个离屏目标与最终窗口，覆盖旋转、改尺寸和重载。
+- 设置冷启动核对随机覆盖、引导开启和垂直同步关闭同时保留。验收时检查菜单实际选中值和 Vulkan 同步设置。
+- `pipeline-settings` 和 `pipeline-tone` 分别核对模块重建次数、持久化和可见的颜色变化。`wave2-case-b` 与 `wave2-case-b-restart` 使用同一个算法包，验证切换、失败后保留原画面、切回、重新选择以及重启后实际输出。
+
+光学专项的采样结束后，探针等待单人服务器的区块生成和保存依赖自然完成。`serverDrainMillis` 记录采样后的等待，不计入帧率。还须核对进程正常退出，单独写出 `world-materials.json` 不算整窗通过。
+
+光学专项要求完整帧序和有限值。`optical-quality` 检查 80 帧读回和 21 张截图，反射目标区域至少 90% 有有限反射命中，横移的平行玻璃平面区域对独立 Snell 光路解的运动误差 P95 小于 0.02 输入像素。分层模式要有显式前景合成。`optical-coverage` 检查 24 帧与 3 张截图，前层覆盖率在 48%～52%，叠层后片可见率在 22%～28%，连续八帧严格交替的像素少于 25%。`optical-city` 保留同机位 13 张截图。自动判据只核对这些信号，边缘细节、残影和颗粒仍需目视。
+
+`optical-water` 需通过 20 个介质视角并核实水下相机。取 `water-exit-tir.png` 下部透过水体侧面看到的天空，范围为 x ∈ [580, 1980)、y ∈ [1000, 1188)。对 RGB8 三通道均值逐行求相邻像素差的标准差，行间中位数须小于 2，区域均值须大于 10 且小于 220。该判据只适用于上述固定视角、配置和分辨率，不用于其他材质或动态水波区域。
+
+同一组 `optical-water` 还要核对薄玻璃内部的真实距离。相机在截面宽 1/8 格的黄绿色玻璃柱中心。用相机矩阵与逐帧抖动独立求出每个读回像素到侧面或端面的首交深度，与实测深度的绝对误差须小于 0.0001 格。小于 0.0001 格的正反射距离只允许出现在真实棱角的 1 个输入像素内。指定无障碍区域内反射距离须大于 0.01 格，不能把近处界面当作后方引导。
+
+薄片右侧斜带从输出图第 340 行检查至第 1259 行，宽 75 像素。保留含黄绿色像素的原始行数 `yellowRows`。上半段有观察者自身倒影，若同一行左邻或右邻等宽带至少一半也是黄绿色，先记作大片色面。仍逐个检查中心带内的命中，若左右各 37 像素处均非黄绿色，该行仍算可疑，防止大片倒影遮蔽一旁的独立细线。下半段保留所有颜色命中。两段合计的可疑行数 `streakRows` 须少于 10。检测器单测须抓到斜带边缘宽一像素、长十行的线。
+
+`optical-balance`、`optical-cost` 分别须有 6、10 个完整计时窗。核对实际相机、视场角、32 视距、输出分辨率和零生成帧。倾斜塔楼内相机距蓝玻璃出口约 0.065 格，指定区域反射距离须大于 0.1 格，静态运动向量长度 P95 须小于 0.01 输入像素。显示读回必须覆盖 48 个连续帧序号、视图一致、数值有限。报告给出墙面、明暗边缘和暗部的亮度波动，以及去掉静态底图后向右和向左各错一像素的相关性之差。正值偏向右移，负值偏向左移。读回间隔仅用于核实采样节奏，帧率单独取自无读回窗口。
+
+`--optical-audit` 单独检查次级光线返回后的像素归属和首次玻璃反射标记。用 `auto` 记录实际生效模式，用 `1` 保留分步追踪并关闭重排，用 `0` 走普通追踪。每个机位须同时观察到首次玻璃反射和其他光线，两个错配数都必须为零。诊断窗不参与帧率比较。
 
 134／135 的材质补充在相同项目内夹具执行，`world_materials.py` 的 `startup`、`end`、`surfaces`、`endsea` 分别观察窗口交接、跨维度、连续介质／光源／曝光和实际来源遮罩。Core 与 Extra 路径传入本轮冻结产物；`endsea` 必须使用配套 Extra，不能只用公式测试代替深度及软强度纹理读回。
 

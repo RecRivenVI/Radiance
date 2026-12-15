@@ -1,90 +1,83 @@
 # 原生渲染组件
 
-`native_renderer` 是原 MCVR 的源码组件，在统一仓库中维护渲染、着色器与资源生命周期；迁移前的源码位于历史 MCVR 仓库。
+`components/native_renderer` 是随 `Radiance` 一同演进与发版的 C++/Vulkan/GLSL 核心产品组件，统一负责加速结构管理、世界路径追踪调度、Vulkan GUI/离屏光栅合成、重建超分后端与资源生命周期。跨语言整数常量与布局唯一定义在 `components/native_renderer/src/common/render_abi.def`。
 
-## Java 接入平台与来源
+## 架构层次与现行锚点
 
-本体内置 `com.radiance.adapter.vanilla` 与 `adapter.neoforge`，负责原版状态、姿态、材质、事件和视图求值；公共入口在 `com.radiance.api.render`。第三方解释、Mixin、版本资格及源数据布局在同级独立仓库 `../Radiance-Extra/`；本体不引用 Extra 类或构建，Extra 不进入本体 JAR。
-
-```mermaid
-flowchart LR
-    V[原版语义求值] --> J[公共绘制与生命周期]
-    E[Extra 第三方薄适配] --> J
-    C[合法标准入口的有限捕获] --> J
-    J --> R[Native 资源与场景]
-    R --> W[世界 PT 与视图]
-    R --> U[Vulkan GUI 与预览]
-    W --> F[效果计划与呈现]
-    U --> F
+```text
+Java 宿主胶水 & 同级公共平台 API (radiance-api)
+  ↓ JNI（render_abi.def 单一事实源 + verifyJniHeaders）
+SceneService（PublishedSceneSnapshot 槽位录制门禁）
+  ├── 静态/动态分区 GPU 场景表 + 静态配对 Hit SBT (O(HitGroups), stride = 0)
+  ├── 三通道实例与几何：Static Retained / Transient Instanced / Dynamic Batched + LodScene
+  └── ChunkBuildScheduler（Arena 切片 + 桶/canonical HitGroup 分区 BLAS 压缩 + 队列 Timeline 同步 + GPU 预算闭环）
+  ↓ PublishedSceneSnapshot（只读）
+PathTracingModule（Built-in C++ Stage 编排器 │ ExternalAdapter v1 外部算法包）
+  ↓ 输出裁剪掩码（1x1 未消费替换）+ 双附件 UI MRT + 重建后处理
+FrameExecution（1-deep 异步提交与呈现重叠 + Streamline/FSR3/XeSS 后端边界）
 ```
 
-| 入口 | 正式消费者与数据寿命 |
+现行核心中**必须永久保留的高水准基础设施**：
+
+- **值契约与小对象克制**：`common/render_abi.def`、`core/render/view_frame.hpp`、`core/render/scene_space.hpp`、`common/final_position.hpp`、`ui_coverage.hpp`。
+- **生命周期与碎片防护**：`FrameRetention`（`frameSerial` 双条件锁外安全退役）、`VMA::smallResourcePool`（`<= 256 KiB` 独立 4 MiB 池防止钉死 256 MiB 大块）、`ChunkBuildWorker::Pause` RAII 重建/卸载护栏、`World::releaseScene` 有序停机链。
+- **独立远景边界**：`LodScene` + `LodFrameTables` + `WorldUBO.lodGeometry`（与 `ChunkProxy` 槽位彻底解耦，C++ 零解析 Voxy 位布局）。
+- **区块后台调度**：`VmaVirtualBlock` Arena、按遍历桶和 canonical HitGroup 的静态 BLAS 拆分（确定不透明桶启用 `VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR`）、`FrameGpuBudget` 2 ms GPU 时间戳反馈限流与背压闭环。
+
+## 已定案的底层演进架构（Phase 0–3 执行基准）
+
+### 1. Vulkan 同步、显存安全与 Spec 绝对合规（Phase 0–1）
+
+| 问题根源（现状实查） | 终极架构裁决 |
 | --- | --- |
-| `RenderPlatform` / `SourceIntegration` | 构造期按实际模组登记参与者；固定 API 版本，不匹配即拒绝；热帧不探测缺席模组 |
-| `WorldScene` / `WorldLines` | 原版与 Extra 共用帧、阶段、坐标、查询用途及所有权；未提交的阶段回滚，不改变 PT 语义 |
-| `LocalModelBatch` / `PersistentInstances` | 烘焙与刚性部件实际入口；CPU 直接缓冲同步借用到 JNI 返回，纹理所有者覆盖提交；Native 持有模型与实例 |
-| `InstanceScene` / `InstanceParameters` | 通用共享网格与参数实例；创建、更新、选择、删除各有入口，Native 同步复制有界 CPU 输入；不暴露 Vulkan 对象 |
-| `RenderSpace` / `SectionScene` | 来源拥有共同坐标空间与区段成员；父姿态变化不重写成员内容，区段生命周期进入统一编译、版本和发布流程 |
-| `LodScene` | 紧凑 LOD 节点、面和材质投影；版本、代际、完整 cut、near/LOD 交接与退休仍有界 |
-| `WorldView` | 不可变矩阵和雾等求值结果；原版相机状态由 Vanilla 适配一次求值，再复制到正式帧输入 |
-| `RasterDraws` / `DrawLayers` | GUI、字体、合法离屏与有限程序；即时附件依赖和状态恢复保持，世界不恢复后置光栅 |
-| `ScreenEffects` | 已编译程序的有序效果定义；Native 统一验证输入输出并执行，预览合成与 FG 策略另属各自职责 |
+| 帧生成深度与界面透明度输入已按录制槽分配独立图像 | Phase 0 使用每槽 `std::vector`、绑定表与 `frameIndex` 选择，生命周期由同步空闲边界保护。 |
+| 离屏图像使用附件、采样、传输或 `GENERAL` 布局，厂商宏已移除 | Phase 0 仅允许实际 Swapchain 图像进入 `PRESENT_SRC_KHR`，由零豁免 Spec 门禁守卫。 |
+| 可选 SDK 代理会启用 `VK_NV_low_latency2` | 平台可选扩展表同时登记受设备支持的 `VK_KHR_present_id` 依赖；低延迟仍可选，核心 Timeline 已在 Phase 1 无条件启用。 |
+| 缓冲区读回已按实际 `offset` 拷贝；默认 staging 已改为每队列暂存环 | Phase 0 修复偏移与边界检查；Phase 1 使用每队列 32 MiB Ring Staging，按实际提交完成回收，溢出和读回保留独立分配。 |
+| `BufferArena::Slice` 保存真实范围与切片拥有者身份 | Phase 0 的 census、场景元数据及在途孤儿审计按切片/BLAS 实际字节数计量，同一背板的不同切片不互相遮蔽。 |
+| `Device` 仅在可选原生低延迟路径开启时才启用核心 Vulkan 1.2 `timelineSemaphore`，迫使 Chunk 队列每批新建 binary `VkSemaphore` 并让 `ChunkBuildWorker` 每 1 ms 忙轮询；单队列 GPU 被禁用 BLAS 压缩 | **Phase 1 根治**：无条件启用核心 `timelineSemaphore`；Chunk 后台队列以单调 timeline 值信号通知主队列（清零 per-batch binary semaphore 创建与 1 ms 轮询）；解耦 BLAS 压缩与 `useSecondaryQueue_`，单队列 GPU 在帧尾按 `FrameGpuBudget` 预算完成压缩以保留 40–50% 显存节省。 |
+| 热路径遍布 `VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT` 重屏障；`WorldResources::transition` 每阶段堆分配 `std::unordered_map` | **Phase 1 根治**：将 `WorldResources::transition` 改为栈上固定 `std::array` + 精确前驱/后继阶段掩码辅助器，清理 `WorldResources`、`DlssFrameGeneration`、`DLSSModule`、`recordPresentCopy` 中的全管线停顿屏障。 |
 
-渲染线程负责场景提交。注册快照可读；对象移除只登记到线程安全的待退休集合，在后续正式帧向 Native 传递。CPU 缓冲不能在 JNI 返回前修改或释放；返回后可复用。GPU 缓冲由 Native 帧所有者保活，不能因 Java 返回就提前回收。
+Swapchain 首次布局转换即使丢弃旧内容，也必须衔接 acquire 信号量的 transfer 等待阶段。记录器以共享阶段常量登记已获取图像的前驱访问；门禁同时校验等待点与记录点，真实 WSI GPU 用例覆盖双提交与重复呈现，不引入全管线屏障。
 
-### 持久实例的实际范围
+### 2. 场景表分区、静态配对 Hit SBT 与原点吸附（Phase 1）
 
-具有来源对象身份的局部刚性模型跨帧保留模型和实例记录；未变化只传当前视图选择的 64 位身份，变化传由 ABI 定义的 160 字节参数记录及必要绑定。Java 在绑定和参数打包之前检查已接受的实际状态，并复用不可变的局部模型绑定；比较姿态、外观和资源身份，不重新生产全部顶点后 hash。离开某个视图只停止选择，不代表删除；实体／方块实体／已接管粒子移除、弱所有者失效、世界关闭及重载使相应身份退休。
+Phase 1 Batch B 已落实以下联动结构并通过自动门禁。完整隔离实机与前后性能矩阵仍须在 Batch C 完成后验证：
 
-Native 强驻留模型单独受 64 MiB 预算和 65,536 项实例上限约束，普通模型 LRU 预算独立。超限记录仍完整绘制，本帧临时资源由在途帧持有，Java 收到拒绝驻留的身份，下帧继续提交；不以预算删除合法几何。已接管粒子有明确来源寿命，姿态、颜色与朝向继续按原逻辑求值；未接管粒子和真正每帧变化的程序化内容保留瞬时路径。
+1. **静态置前、动态置后分区场景表**：设备常驻场景表固定划为静态区间 `[0, StaticCap)` 与动态区间 `[StaticCap, ...)`。动态实体数量任意增减不再引起静态区块索引与 `blasOffsets` 偏移漂移，彻底消除整表缀尾 GPU 拷贝与 `std::map` 重排，只对脏页执行 Ring Staging 分段上传。
+2. **静态配对 Hit SBT（$O(\text{HitGroups})$ 常量级，每帧零上传）**：
+   - 合并 `PrimaryHitStage` 中 17 个完全相同的 `priority_outline_*` HitGroup（并移出硬编码的 `"simulated:lock"`）、6 个相同文本组与 6 个相同 `transparent_only` 组，内置固定为 **12 类**；外部包保留自己的命名程序映射。
+   - SBT 表组织为固定 $M$ 对 `[shadow_k, hitGroup_k]`（共 $2M$ 条记录、约 1–2 KiB，随管线构建**一次性静态上传**，运行期零拷贝零重传）。
+   - TLAS 每个实例的 `instanceShaderBindingTableRecordOffset = 2 * hitGroupIndex`；所有阴影射线维持 `(offset = 0, stride = 0)`，**所有成像/次级/引导/优先级射线统一切换为 `(offset = 1, stride = 0)`**。
+   - **架构不变量（单一 BLAS 单一 HitGroup）**：同一个 BLAS 内所有子几何统一使用同一个 HitGroup；多材质区块 BLAS 仍继续通过 `gl_GeometryIndexEXT` 查询设备常驻表 `blasOffsets[gl_InstanceCustomIndexEXT] + gl_GeometryIndexEXT`；若极少数实体/模型包含不同 HitGroup，则在构建期按 HitGroup 拆分 BLAS。
+3. **256 格区块原点吸附 + S4 GPU 静态装配永久转正**：
+   - 采用每移动 256 格才切换一次区域浮点参考原点，将相机局部偏移存入 `WorldUBO`。常规漫游帧中全部已发布静态区块的 `VkAccelerationStructureInstanceKHR` 矩阵逐字节保持不变；将 `RADIANCE_S4_STATIC_ASSEMBLY` 转正为默认唯一实现并删除旧 CPU 静态矩阵循环回退。
+   - 为 `S2` 介质接触目录实现基于提交 `VkBufferCopy` 列表的真实分段增量上传，遥测字节数严格由实际提交的拷贝描述符累加，删除虚假遥测。
+4. **统一持久实例引擎 + 瞬态/合批双流**：合并重复的 `InstanceScene`（Flywheel）与 `RigidSceneNative` 为单一 Native 持久实例引擎（消除 Flywheel 每帧新建 `std::vector` + 272B 全量解包 + `std::stable_sort`）；瞬态实例流与动态合批棱柱/粒子 BLAS 流留待 Phase 2；Phase 1 补齐 `ChunkProxy.relocateBatch(long[])` 批量 JNI；将 `render_framework.cpp` 中每帧深拷贝整棵 `Spaces` 空间树改为不可变写时复制快照 `shared_ptr<const SpacesState>`。
 
-Sable 通过容器观察者及区段、plot、方块实体的实际变更入口维护成员，只在变化时重收集。固定局部锚点和共同空间保存大坐标精度；移动结构更新父姿态，已有区段及局部模型保持自身资源身份。Flywheel 的 embedding 同样使用共同空间，父变化不再把所有实例标脏；实例自己的变化、解析动画和删除仍按来源规则执行。Sable 提交最终插值姿态，Native 不重复插值；其他来源可显式选用带时间的 TRS 端点模式，接口与历史边界见[空间机制](mechanism-scene_space.md)。
+### 3. RT 管线整合、重建器门控与 UI MRT（Phase 1–3）
 
-这不是完整的 GPU 场景数据库：每个视图仍整理选中实例及相机相对派生数据，必要的 TLAS、历史和元数据表依既有内容判变上传。GPU 表全量版本及其帧所有者仍可能共存；[配对实验](../research/experiment-source_owned_scene.md)确认巨大结构更早就绪及有限移动收益，静止收益未稳定超过波动，不把减少准备或 JNI 参数重传等同于整帧提速。
+1. **驱动约束感知的 RT 管线整合（Phase 3）**：
+   - 实证确认 `optical_guides_stage.cpp` 存在 NVIDIA `621.x` 驱动稳定性约束：`OpReorderThreadWithHitObjectNV` (SER) 与完整 `!VPT_SECONDARY_ONLY` 的 `default.rchit` 同管线组合会引发驱动崩溃，而 `VPT_GUIDE_HIT_ONLY` 的 `optical_guides.rgen` 在 SER 下亦会异常。
+   - 因此，整合 `coverage_surface` / `coverage_background` 等管线时**严禁重新把逻辑塞回主/次级 raygen 造成寄存器与 SPIR-V 膨胀**；改采用**共享同一 HitGroup 集合的单一 `VkPipeline` + 多条 RayGen SBT 记录**（例如 `secondary_path` 与 `coverage_background` 共用同一个 `VPT_SECONDARY_ONLY` + SER `VkPipeline`，`primary_hit` 与 `coverage_surface` 共用非 SER 完整 Hit `VkPipeline`），同时压低管线数量、显存与 SBT 维护成本，并持续受 20 变体 3% 热路径 SPIR-V 体积门禁守卫。
+2. **NRD / DLSS / Snapshot（Phase 1 已实现，终局运行验证中）**：
+   - NRD 从已有透射引导做分块 GPU 归约，统计有效透射像素；光学候选队列计数不冒充有效透射计数。设备本地计数通过间接调度关闭零透射帧的第二次 `prepare` 与 `REBLUR_SPECULAR` 工作。完成帧槽只回读 4 字节，以延迟创建第二套全分辨率输入、输出和历史；创建前保留原始透射颜色。首次使用后保留资源至管线销毁，避免反复分配。
+   - GPU 透射重新活跃时按当前 NRD SPIR-V 反射得到的字段偏移，应用与 REBLUR 公开重置模式一致的四项历史参数；连续活跃帧正常累积。主视角、前一帧视角和天空参数统一读取当前 `PublishedSceneSnapshot`。
+   - DLSS 将 `firstHitDepth`、`motionVector`、`normalRoughness` 三项引导上采样合并为一次调度，图像描述符仅在资源绑定时更新。FSR3/XeSS 的独立消费者继续使用对应单项着色器，共用滤波实现。
+3. **UI MRT 双附件与帧重叠（Phase 1 已实现，实际 FG 待人工验收）**：
+   - GUI 角色与 `ScreenEffects` 的生成查询、提交走 `producerOverlay`，使用显式帧槽的覆盖命令和 uniform；菜单模糊由同一 `ScreenEffects` 路径提交。
+   - UI 通过 `hasHudlessTarget` 能力状态选择双颜色附件单 RenderPass；`overlayColor` 与 `hudlessColor` 共享深度附件，分别设置混合方程和颜色写入掩码。普通 HUD 不写入无 HUD 附件，支持的背景混合同时作用于两附件；已移除镜像绘制、镜像深度拷贝和成员指针递归替换。
+   - 无 HUD 目标按需创建，UI 与通用重建路径不引入 Streamline 类型。实际 FG 的捕获和 SDK 资源声明仍只在既有 FG 边界中完成。
+   - 每槽的临时覆盖缓冲按编号保留到槽复用。录制时只上传当段新增的载荷。离屏读回后可以继续引用先前编号，已消费的暂存范围不再上传。重复读回与异常恢复由 `frame-execution` 核对。
 
-### Extra 的源格式与有限兼容
+### 4. 重建后端与 Windows Streamline 集成
 
-Flywheel 的八种源实例布局由 Extra 解释成 272 字节通用参数，Native 只执行刚性变换、颜色、UV 和解析运动；共享模型、embedding、lighting 与 crumbling 保留。Voxy 源 key、8 字节 quad 和 64 字节投影表由 Extra 转成通用节点、16 字节面及 224 字节模型记录；不展开成逐顶点通用网格。扩大后的输入占用计入原有预算，是本轮的明确代价。旧公开 shader 资源路径继续保留以兼容引用，内部类型和处理不再解释 Voxy 位布局。
+- **公开版默认后端与运行时解耦**：Native 后端通过清晰的重建/插帧能力接口隔离实现，确保缺失 NVIDIA 运行时、非 NVIDIA GPU 或公开版无 DLL 包装时自然采用 `FSR3` / `XeSS` / 内置原生抗锯齿与降噪路径启动，不强制要求 Streamline 初始化成功才能运行。
+- Windows 以 Streamline 统一接入 DLSS SR、RR、FG 与 Reflex。按[当前 SDK 对应的 NVIDIA 指南](../reference/dependency-rendering.md)逐项核对 Vulkan 初始化、设备功能支持、帧标识、资源状态与生命周期、功能调用顺序和呈现时序。通用渲染路径继续向各后端提供所需的帧数据。
 
-Extra 通过固定 `Radiance-game` 开发构件编译，通过 `Radiance-probe` 编译自己的探针；产品组合使用两份实际发行 JAR。访问变换从本体构件提取，不复制定义。两仓库目前同步开发同一 API 版本，未建立多代兼容层。Mixin 修改的直接资格按实际加载记录和已审阅的精确资源身份判断，不凭安装模组名单放行。
+## 开发者构建与验证命令
 
-有限兼容只在明确恢复边界拒绝不支持的来源绘制，保留事件和状态清理；必要初始化、Native／GPU 错误继续真实传播，不保证任意第三方绝不崩溃。没有 OpenGL context、通用 GLSL 翻译器或世界后置光栅。
-
-来源离屏附件可以作为世界材质输入。世界合成边界封存此前的离屏命令，GPU 按上传、离屏输入、世界 PT、GUI 后缀和最终合成的顺序执行；这与把世界几何放到 PT 后补画不同。附件按实际颜色／深度格式使用只读布局，借用和帧栅栏继续保活。一般帧不为这条依赖等待 CPU，显式读回才等待完成并消费已经提交的前缀。
-
-### 效果与状态显示
-
-`ScreenEffects` 和 `effect_plan.hpp` 接收受约束的程序、读写图、尺寸、阶段及采样；`screen_effects.cpp` 按描述绑定实际输入、执行并合成。公开形式、代际和既有互操作能力见[公共接入合同](../reference/api-render_platform.md)。蜘蛛保持四次可分离模糊加合成，苦力怕／反色复用原 shader。`preview_composition.cpp` 只整理现有图解预览，不恢复 Ponder PT。GUI 变暗、真实全屏模糊关 FG 等既定政策不变。
-
-设置中的“绘制接管状态”按需收集真实请求和 CPU 消费，最多 128 类明细及溢出汇总，关闭页面停止收集。它分别显示直接／捕获、来源、执行器、未消费／拒绝以及持久计数；缺席或未出现的来源不冒充已验证。该页面不是 GPU 完成证明、性能分析器或目视验收结果。
-
-## 组件边界
-
-Java/JNI 声明保留在 Target；已提交头文件在 `components/native_renderer/jni/`。Target 的 `generateJniHeaders` 生成到 `build/generated/jni/`，`verifyJniHeaders` 比较全部文件名称与字节。
-
-组件通过 CMake 配置、编译、安装到自身 `build/`，独立 JAR 只包含原生运行库与着色器资源。十四个子模块保持原 URL 和固定提交。着色器包内的 `extern/sharc/include` 路径保持不变。
-
-## 加载与发布
-
-启动准备保留同一个 Early Window 和可用的加载渲染路径。世界管线先在独立资源上准备，现有编译工作线程执行耗时任务，窗口所属线程在等待期间继续绘制 LoadingScene 和处理事件；工作线程不录制加载帧。进度分别报告源码编译、shader module 和管线创建的真实完成量，不推算剩余时间。窗口尺寸改变时保留原始帧上下文快照，准备完成后核对尺寸与槽位数，必要时复用已编译资源重新适配，再安全启用。必要世界管线在菜单可交互前完成。
-
-管线缓存保持驱动内部同步，未设置 `VK_PIPELINE_CACHE_CREATE_EXTERNALLY_SYNCHRONIZED_BIT`。创建操作持生命周期共享锁，统计单独同步，缓存保存和销毁使用排他锁；光追创建最多同时两项，设备所有者在销毁前结束所有创建任务。驱动反馈区分准入等待、缓存锁等待、实际调用和阶段反馈。按[规范的同步约定](https://docs.vulkan.org/refpages/latest/refpages/source/VkPipelineCacheCreateFlagBits.html)共享缓存，不让编译工作线程操作窗口提交状态。
-
-编译定义不同但优化结果逐字节相同、且阶段相同的 SPIR-V 复用一个 shader module；哈希仅定位候选，仍比较完整字节。管线的阶段表复用相同模块和阶段的索引，SBT 的组数、顺序与材质身份保持独立，不合并材质组。进度使用实际源码请求、模块及管线资源的完成量。
-
-路径追踪的完整介质历史属于 raygen 的私有光路状态；命中阶段通过载荷交换当前／外层介质、吸收和待提交边界事件。透射才提交入栈／出栈或相接介质的顶层替换，反射、折射与透明覆盖的兄弟分支各保留独立历史。容量由算法的反弹上限推导，不以缩短历史或降低浮点精度换取编译速度。
-
-物理介质方向独立于单面成像可见性。流体正反绘制成员保留同一真实朝外法线，移除世界 PT 流体的光栅深度偏移以免与玻璃之间产生虚假空气夹层，实际几何法线约束反射／透射的所在侧；连续引导采用同一判定。水下相机从流体贴图的实际 alpha 和公共水材质取得吸收，其他原版透明方块内的相机查询真实边界。船内排除域保持空气，独立 GUI 预览不继承玩家浸没状态。
-
-成对几何同时保留来源材质一致性标记；同材质薄片继续按一侧一个成员归属，相接的不同介质则通过边界数值邻域内的反向事件确认 A→B，不能只凭“当前已有介质”判断嵌套。此查询复用小载荷，不执行阴影通光近似；普通阴影路径保持独立。Advanced 使用已有的全精度表面缓存保存当前／外层介质、目标边界和真实几何法线，避免跨阶段只恢复折射率却丢失边界事件。
-
-接触准备依据最终几何和已声明的光学角色，保留透射三角形的局部空间索引与来源孪生身份，不按光栅渲染层推断介质。稳定模型的内部候选只准备一次；空间网格筛出可能的外部邻居，后台按几何和相对姿态版本准备候选。包围范围只作排除，数值不确定、未知输入和未完成准备都保留实际查询；共同父空间运动复用局部关系。静态场景登记、未变化的位表与目录复用，GPU 在途帧继续持有自己的不可变版本。
-
-通用命中着色器不执行内联接触遍历或邻居材质解码。确有潜在接触时，命中阶段在照明和 BSDF 采样前，通过既有载荷字段发出边界请求；raygen 查清目标介质和折射率，再精确续接同一已接受图元。续接不重复吸收，也不增加载荷或复制完整表面。相机初始介质识别独立保留；准备端确认无接触的表面直接跳过这条查询和续接路径。
-
-外层 SERVICE 发行 JAR 是安装入口；它包含引导类、许可、原生资源、资源索引和内嵌 GAME JAR。GAME Maven 构件 `Radiance-game` 只服务开发者编译集成。
-
-## 验证
+本组件构建规则、Submodule、`hot_path_spirv_baseline.json` 守卫与静态安全检查命令见[构建与本地验证](../development/procedure-build.md)。
 
 ```powershell
 .\gradlew.bat :native_renderer:check
@@ -92,40 +85,41 @@ Java/JNI 声明保留在 Target；已提交头文件在 `components/native_rende
 .\gradlew.bat :version:1.21.1-neoforge:verifyJniHeaders
 ```
 
-普通 `check` 只运行无 GPU 的 CTest；GPU 合同测试带 `gpu` 标签，需显式运行。Windows 使用 CMake 检出的默认 Visual Studio x64 生成器；FSR 使用官方 Vulkan 运行库，NRD 的 SPIR-V 着色器随本机构建生成。
+## 当前跨语言字节数与版本基线
 
-## 配置缓存
+下表核对当前源码事实，由 `verify_config_and_doc_sync.py` 逐项守卫；后续阶段设计不改变本表的当前默认值。
 
-[gradle.properties](../../gradle.properties) 只保留配置缓存、JVM 参数与工作线程上限三项 Gradle 设置；JVM 堆上限保留 4G，工作线程上限为 2，不显式启用并行执行或构建缓存。配置文件仍通过模板的文件内容提供器读取，验证目录由 `ValidationDirectories` 列出。
+全部 ABI 常量的数值摘要由门禁核对；表格列出尺寸与版本，位标记及偏移同样受摘要约束。
 
-当前关闭配置缓存。开启后的 `verifyRelease` 实测报告 `render_diagnostics` 的 `configureNativeAudit`、`buildNativeAudit`，以及参考 Target 的 `generateBootstrapRuntimeIndex`、`generateEmbeddedGameMetadata`、`generateLauncherMetadata` 捕获 Gradle 脚本对象，缓存无法保存；关闭原因与任务名写在配置项上方。不修改模板插件来绕过检查。
+<!-- radiance-abi-sha256: 2bb23dd48741079a8ef17a0bb287bf9e5e1f7857b65ee3f8fa84e3eb97b45b3d -->
 
-`native_renderer` 的 clang-format 检查使用 Gradle 提供的 `ExecOperations`，在任务执行时从 PATH 或 Visual Studio 查找工具；它可单独使用配置缓存，不表示整条构建链已经支持配置缓存。
+<!-- radiance-abi-facts -->
 
-## 本地 GPU 诊断采集
+| 标识                          | 值    |
+| ----------------------------- | ----- |
+| `LOD_INPUT_VERSION`           | `2`   |
+| `EFFECT_PLAN_VERSION`         | `1`   |
+| `LOD_QUAD_BYTES`              | `16`  |
+| `LOD_MODEL_BYTES`             | `224` |
+| `PLATFORM_API_VERSION`        | `16`  |
+| `CANONICAL_INSTANCE_VERSION`  | `1`   |
+| `CANONICAL_INSTANCE_BYTES`    | `272` |
+| `BOUND_INSTANCE_HEADER_BYTES` | `32`  |
+| `PBR_CANONICAL_BYTES`         | `128` |
+| `PBR_COMPACT_BYTES`           | `100` |
+| `POSITION_VERTEX_BYTES`       | `16`  |
+| `MATERIAL_VERTEX_BYTES`       | `80`  |
+| `LINE_VERSION`                | `1`   |
+| `LINE_STYLE_BYTES`            | `64`  |
+| `LINE_VERTEX_BYTES`           | `72`  |
+| `SOURCE_CANONICAL_VERSION`    | `0`   |
+| `SOURCE_COMPACT_VERSION`      | `1`   |
+| `ENTITY_INPUT_VERSION`        | `3`   |
+| `RIGID_INPUT_VERSION`         | `5`   |
+| `RIGID_RECORD_BYTES`          | `216` |
+| `RIGID_BINDING_VERSION`       | `2`   |
+| `RIGID_BINDING_BYTES`         | `80`  |
+| `WORLD_UNIFORM_WIRE_BYTES`    | `704` |
+| `WORLD_UNIFORM_BYTES`         | `736` |
 
-原生代码中的诊断由进程环境控制，产品普通启动默认不启用。项目内 Gradle 客户端通过[诊断配置](../development/debugging-gpu_diagnostics.md)设置轻量事件，并在 Windows 的 SERVICE 设备创建之前加载工具组件的本地 JVMTI 诊断模块。SDK 不进入 native_renderer 或产品包，现有 GPU 资源所有权、错误传播、保存和关闭顺序保持不变。
-
-主要对象名称和有界 CPU 事件关联资源、命令缓冲、队列、fence 与 pass；逐实例 AS 成员追踪另行开启。CPU 录制记录与 GPU 完成证据分开，故障查询和 SDK 诊断输出等待均有界。证据写入失败不得覆盖首个错误；未产出诊断记录不等于没有 GPU 故障。
-
-## 查询与场景参与
-
-主世界静态区块按槽位网格的 4×4×4 空间页维护有效发布集合，页内按槽位排序。实际几何发布、删除、重定位和资源释放使相应页失效；已无几何的空完成只推进区段代际和交接，不失效渲染快照。世界重置使用新的集合身份。不变页复用已整理的地址、材质、来源面规则和命中组表，按实际动态前缀调整偏移；静态页的顺序同时用于 TLAS、材质索引与 SBT，不改变内容参与。相机相对变换与 TLAS 仍逐帧生成，静态几何的上一帧地址和变换规则保持不变；外部区段继续使用逐视图变换历史。
-
-快照持有发布时的不可变资源所有者，由现有帧退休机制保活，不持有可变槽位来代替 GPU 资源寿命。CPU 表的批量复制、元数据上传与 TLAS 构建仍存在，未引入全局 GPU 常驻场景表；局部持久模型和实例另按上述合同管理。隔离诊断可设置 `MCVR_STATIC_SCENE_CACHE=0` 对照原有组织路径；`MCVR_CHUNK_SCENE_VERIFY=1` 检查快照与实际发布资源的对应关系，其额外遍历不纳入正常性能数据。
-
-重建页的各字段独立比较并复用不可变 CPU 块，未变字段继续使用原目录身份；字段块不持有旧 BLAS 或材质 GPU 资源。介质接触源按不可变页身份与来源 generation 追踪，仅重建变更页的贡献；页偏移变化只更新来源放置，移除页的来源按原生命周期退休。
-
-场景元数据表在每个录制槽位保留主、备缓冲，偏移平移时把未变区段复制到备缓冲并交换版本，容量按 `bit_ceil` 增长。Host staging 缓冲同样只增不缩。只有槽位 fence 已完成且本帧未重复录制时允许复用；辅助视图和同帧重复录制继续生成独立在途版本。介质目录按视图共享不可变版本，内容未变时跨槽复用，变化时只上传一次。退休池有界，只有没有外部引用且容量足够时才重用设备缓冲及其持久 staging；在途帧继续保活自己记录的版本。
-
-具有相同命中组映射、shadow 与 fallback 索引的 Pass 共享解析缓存；每个录制槽位保留自己的不可变索引与调色板快照。每条不可变管线的槽位共享 Hit SBT 物理缓冲缓存和静态打包块，各自维护 SBT 区域及所选版本引用；布局变化时发布新版本。物理缓冲只有在帧退休后不存在外部引用且容量足够时才能重写，退休缓冲池上限为该 Pass 的录制上下文数，另保留当前版本。GPU 在途旧版本仍由帧退休机制保活，静态／动态记录顺序及采样键保持不变。
-
-设备主队列族至少提供两条队列时，使用同族第二队列运行既有区段后台构建流程；容量不足则保留渲染线程路径。只因存在不同族计算队列不启用区段异步，避免排他缓冲缺少跨族所有权转移。后台构建保留原预算、fence 完成检查和主队列 semaphore 发布依赖，不以 CPU 观察到完成代替 GPU 可见性。
-
-区块提交在短临界区内取得完整句柄、网格版本和弱对象身份，随后在锁外复制 JNI 借用输入并执行 CPU 拓扑准备。发布前重新持锁，核对代际、当前所有者、目标版本及 fatal 状态；世界重置、槽位复用或新版本使旧准备结果失效。准备阶段不持有旧区段的 GPU 资源；发光采样、上传与 GPU 完成后的发布和退休继续使用原有同步路径。拓扑、材料与查询语义不因缩小锁范围改变。
-
-成像与传光的权威矩阵见[查询规则决策](adr-1-query_visibility.md)。`query_policy.hpp` 同时供 C++ 与 GLSL 的行为回归和 shader 使用；固定几何通道沿用现有 Java/JNI 数值，查询用途通过 payload 贯穿折射与分支，并保存在 Advanced 的跨 pass 状态中。
-
-来源面状态继续供直接成像的硬件与 any-hit 路径使用。传光查询移除朝向剔除，重合成对成员只贡献一个界面。优先级覆盖率与照明分别执行，照明复用普通 PT 命中路径，不使用 lightmap 代替。
-
-船内排除体由来源网格提取，按实例变换写入每个帧上下文的 `waterExclusionBuffer`，与场景元数据一起上传并退休。控制网格不计入 TLAS。普通水面及发光水面候选通过同一位置过滤；发光记录的备用通道保存源 UV，记录大小不变。JNI 签名不变。
+<!-- /radiance-abi-facts -->

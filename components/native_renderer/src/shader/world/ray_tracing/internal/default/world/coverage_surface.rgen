@@ -36,13 +36,12 @@ void main() {
     layer.origin = offsetQueryOrigin(source.origin, source.direction, source.direction);
     layer.throughput = vec3(1);
     layer.radiance = vec3(0);
-    raySetCaptureSurface(layer, false);
     raySetCoverageCapture(layer, false);
     resetMainRay(layer, 0);
     layer.stateBits = uiPrimaryTraceState(layer.stateBits, 0u);
     mainRay = layer;
     uint mask = queryMask(rayQueryPurpose(layer), worldUBO.isFirstPerson > 0);
-    traceImagingRay(queryTraversalFlags(rayQueryPurpose(layer), VPT_RAY_FLAGS), mask, 1, 1, VPT_WORLD_MISS_INDEX,
+    traceImagingRay(queryTraversalFlags(rayQueryPurpose(layer), VPT_RAY_FLAGS), mask, 1, 0, VPT_WORLD_MISS_INDEX,
         layer.origin, 0.0, layer.direction, imagingTraceLimit(layer, 1000.0), 0);
     mainRay.stateBits &= ~rayUiPrimaryBit;
 

@@ -46,7 +46,11 @@ public final class ShaderRegistry {
                     new ShaderWarmupHistory.Hint("position_color", VertexFormat.Mode.QUADS.name()),
                     new ShaderWarmupHistory.Hint("position_tex", VertexFormat.Mode.QUADS.name()),
                     new ShaderWarmupHistory.Hint(
-                            "position_tex_color", VertexFormat.Mode.QUADS.name()));
+                            "position_tex_color", VertexFormat.Mode.QUADS.name()),
+                    new ShaderWarmupHistory.Hint(
+                            "rendertype_entity_cutout", VertexFormat.Mode.QUADS.name()),
+                    new ShaderWarmupHistory.Hint(
+                            "rendertype_gui_overlay", VertexFormat.Mode.QUADS.name()));
     private static final Object LOCK = new Object();
 
     private static final Map<ShaderInstance, Map<VertexFormat.Mode, ShaderDefinition>> CACHE =
@@ -345,28 +349,33 @@ public final class ShaderRegistry {
                 if (generation != expectedGeneration) {
                     return;
                 }
-                ShaderInstance shader = liveByName.get(hint.shaderName());
-                Long liveGeneration = shader == null ? null : LIVE_SHADERS.get(shader);
-                if (liveGeneration == null
-                        || liveGeneration != expectedGeneration
-                        || !hasCompleteMetadata(shader)) {
-                    continue;
-                }
                 VertexFormat.Mode drawMode;
                 try {
                     drawMode = VertexFormat.Mode.valueOf(hint.drawMode());
                 } catch (IllegalArgumentException ignored) {
                     continue;
                 }
-                try {
-                    getOrCreateForWarmup(shader, drawMode);
-                } catch (RuntimeException | LinkageError exception) {
-                    RadianceClient.LOGGER.warn(
-                            "Skipping dynamic shader warmup for {} / {}",
-                            hint.shaderName(),
-                            hint.drawMode(),
-                            exception);
-                }
+                warmup(liveByName.get(hint.shaderName()), drawMode);
+            }
+        }
+    }
+
+    public static void warmup(ShaderInstance shader, VertexFormat.Mode drawMode) {
+        if (shader == null) return;
+        RenderSystem.assertOnRenderThread();
+        synchronized (LOCK) {
+            Long liveGeneration = LIVE_SHADERS.get(shader);
+            if (liveGeneration == null
+                    || liveGeneration != generation
+                    || !hasCompleteMetadata(shader)) return;
+            try {
+                getOrCreate(shader, drawMode);
+            } catch (RuntimeException | LinkageError exception) {
+                RadianceClient.LOGGER.warn(
+                        "Skipping dynamic shader warmup for {} / {}",
+                        shader.getName(),
+                        drawMode,
+                        exception);
             }
         }
     }
@@ -375,20 +384,6 @@ public final class ShaderRegistry {
         LinkedHashSet<ShaderWarmupHistory.Hint> hints = new LinkedHashSet<>(DEFAULT_WARMUP_HINTS);
         hints.addAll(history.newestFirst());
         return List.copyOf(hints);
-    }
-
-    private static ShaderDefinition getOrCreateForWarmup(
-            ShaderInstance shaderProgram, VertexFormat.Mode drawMode) {
-        Map<VertexFormat.Mode, ShaderDefinition> shadersByMode =
-                CACHE.computeIfAbsent(
-                        shaderProgram, ignored -> new EnumMap<>(VertexFormat.Mode.class));
-        ShaderDefinition cached = shadersByMode.get(drawMode);
-        if (cached != null) {
-            return cached;
-        }
-        ShaderDefinition created = create(shaderProgram, drawMode);
-        shadersByMode.put(drawMode, created);
-        return created;
     }
 
     private static boolean hasCompleteMetadata(ShaderInstance shaderProgram) {

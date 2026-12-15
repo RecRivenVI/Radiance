@@ -64,17 +64,6 @@ public final class RenderAuditBridge {
         }
     }
 
-    public static long currentIntentId() {
-        RenderAuditSink observer = sink;
-        if (observer == null) return 0L;
-        try {
-            return observer.currentIntentId();
-        } catch (Throwable error) {
-            failed(observer, error);
-            return 0L;
-        }
-    }
-
     public static void transition(
             long intentId, String state, String destination, String detail, boolean terminal) {
         RenderAuditSink observer = sink;

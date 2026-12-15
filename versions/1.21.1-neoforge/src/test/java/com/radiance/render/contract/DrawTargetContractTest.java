@@ -20,8 +20,7 @@ class DrawTargetContractTest {
                                             ? DrawTargetContract.BufferDrawRoute
                                                     .VULKAN_CUSTOM_TARGET
                                             : DrawTargetContract.BufferDrawRoute.REJECT_WORLD_MESH;
-                            case OUTSIDE, UNSUPPORTED_OPENGL ->
-                                    DrawTargetContract.BufferDrawRoute.REJECT_UNSCOPED;
+                            case OUTSIDE -> DrawTargetContract.BufferDrawRoute.REJECT_UNSCOPED;
                         };
                 var scope = new DrawTargetContract.Scope(kind, "registered-source");
                 var decision = DrawTargetContract.classify(scope, framebuffer);

@@ -107,9 +107,9 @@ int main(int argc, char **argv) {
             std::ifstream input(argv[1], std::ios::binary);
             uint32_t header[4]{};
             input.read(reinterpret_cast<char *>(header), sizeof(header));
-            require(header[0] == 0x31454e4c && header[1] == 14 && header[2] == sizeof(SourceVertex) && header[3] == 4,
+            require(header[0] == 0x31454e4c && header[1] == 14 && header[2] == sizeof(SourceVertex) && header[3] == 2,
                     "actual Java source ABI");
-            std::array<SourceVertex, 4> vertices{};
+            std::array<SourceVertex, 2> vertices{};
             input.read(reinterpret_cast<char *>(vertices.data()), sizeof(vertices));
             require(bool(input), "complete Java input");
             auto frame = capturedFrame(vertices[0], {});
@@ -118,7 +118,9 @@ int main(int argc, char **argv) {
             pose[1] = glm::dvec4(frame.y, 0);
             pose[2] = glm::dvec4(frame.z, 0);
             require((vertices[0].color >> 24) == 102, "source fractional alpha retained");
-            for (const auto [a, b] : segments(0, vertices.size())) {
+            const auto lines = segments(2, vertices.size());
+            require(lines.size() == 1 && lines[0].first == 0 && lines[0].second == 1, "logical Java endpoints");
+            for (const auto [a, b] : lines) {
                 auto [valid, points] = prism(vertices[a].position, vertices[b].position, .0125, frame);
                 require(valid && cornerError(initial, points, pose) < 1e-6, "Java capture to actual native extrusion");
             }

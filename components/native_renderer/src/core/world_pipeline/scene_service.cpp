@@ -62,7 +62,8 @@ SceneService::acquireForRecording(const std::shared_ptr<const PublishedSceneSnap
 
 std::shared_ptr<const PublishedSceneSnapshot>
 SceneService::prepareFrame(const std::shared_ptr<FrameworkContext> &context,
-                           std::shared_ptr<vk::DescriptorTable> textures) {
+                           std::shared_ptr<vk::DescriptorTable> textures,
+                           bool namedTraversal) {
     mcvr::profile::Scope prepare("default-scene-prepare");
     const auto framework = context->framework.lock();
     const auto world = Renderer::instance().world();
@@ -78,7 +79,7 @@ SceneService::prepareFrame(const std::shared_ptr<FrameworkContext> &context,
     const auto [pendingCount, pendingBytes] = chunks->buildBacklog();
     publishSectionBacklog(pendingCount, pendingBytes);
     auto &geometry = storage_->pathTracing->recording(context->frameIndex);
-    geometry.render(false);
+    geometry.render(false, namedTraversal);
     auto publishedPathTracing = std::make_shared<const PathTracingScene>(geometry);
     geometry.lastPublishedScene = publishedPathTracing;
     auto snapshot = std::make_shared<const PublishedSceneSnapshot>(PublishedSceneSnapshot{

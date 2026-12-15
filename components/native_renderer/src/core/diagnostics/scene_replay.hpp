@@ -40,7 +40,7 @@ void capture(WorldPrepareContext &context,
              size_t staticPrefix,
              std::span<const glm::uvec2> sampleKeys,
              const mcvr::RigidSceneColumns::Publication &rigid);
-bool render(WorldPrepareContext &context);
+bool render(WorldPrepareContext &context, bool namedTraversal = false);
 void captureOutput(const std::shared_ptr<vk::CommandBuffer> &commands,
                    const std::shared_ptr<vk::DeviceLocalImage> &image);
 struct PtInput {
@@ -68,7 +68,7 @@ inline std::shared_ptr<vk::HostVisibleBuffer> replayTextureMapping() {
     return {};
 }
 inline void registerBuffer(uint64_t, const std::shared_ptr<vk::DeviceLocalBuffer> &) {}
-inline bool render(WorldPrepareContext &) {
+inline bool render(WorldPrepareContext &, bool = false) {
     return false;
 }
 inline void captureOutput(const std::shared_ptr<vk::CommandBuffer> &, const std::shared_ptr<vk::DeviceLocalImage> &) {}

@@ -5,7 +5,6 @@ import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.radiance.adapter.vanilla.VanillaEntityReplacement;
 import com.radiance.adapter.vanilla.VanillaLivingReplacement;
-import com.radiance.adapter.vanilla.VanillaModelPose;
 import com.radiance.audit.FrameProfiler;
 import com.radiance.audit.FrameTimings.Stage;
 import com.radiance.audit.ProducerCensus;
@@ -13,7 +12,6 @@ import com.radiance.client.vertex.BoundPartCapture;
 import com.radiance.client.vertex.RigidModelCapture;
 import com.radiance.client.vertex.StorageVertexConsumerProvider;
 import java.util.List;
-import net.minecraft.client.model.Model;
 import net.minecraft.client.renderer.MultiBufferSource;
 import net.minecraft.client.renderer.entity.EntityRenderDispatcher;
 import net.minecraft.world.entity.Entity;
@@ -50,7 +48,9 @@ public final class ProfileTakeoverWorkMixins {
 
     @Mixin(value = VanillaLivingReplacement.class, remap = false)
     public abstract static class Living {
-        @WrapMethod(method = "renderOne")
+        @WrapMethod(
+                method =
+                        "render(Lnet/minecraft/client/renderer/entity/EntityRenderDispatcher;Lnet/minecraft/world/entity/LivingEntity;FLcom/mojang/blaze3d/vertex/PoseStack;Lcom/radiance/client/vertex/StorageVertexConsumerProvider;Lnet/minecraft/client/renderer/MultiBufferSource;I)V")
         private static void audit$state(
                 EntityRenderDispatcher dispatcher,
                 LivingEntity entity,
@@ -69,18 +69,18 @@ public final class ProfileTakeoverWorkMixins {
         }
     }
 
-    @Mixin(value = VanillaModelPose.class, remap = false)
+    @Mixin(value = BoundPartCapture.class, remap = false)
     public abstract static class Poses {
-        @WrapMethod(
-                method =
-                        "extract(Lnet/minecraft/client/model/Model;Lcom/mojang/blaze3d/vertex/PoseStack;I)Ljava/util/List;")
-        private static List<VanillaModelPose.Part> audit$pose(
-                Model model,
-                PoseStack pose,
-                int color,
-                Operation<List<VanillaModelPose.Part>> original) {
+        @WrapMethod(method = "add")
+        private void audit$pose(
+                BoundPartCapture.Part part,
+                net.minecraft.client.renderer.RenderType layer,
+                com.mojang.blaze3d.vertex.VertexConsumer consumer,
+                int light,
+                int overlay,
+                Operation<Void> original) {
             try (var stage = FrameProfiler.span(Stage.ENTITY_POSE_EXTRACT)) {
-                return original.call(model, pose, color);
+                original.call(part, layer, consumer, light, overlay);
             }
         }
     }

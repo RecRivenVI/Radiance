@@ -326,22 +326,11 @@ void FSR3Upscaler::destroyContext() {
     }
 
     auto framework = Renderer::try_instance() == nullptr ? nullptr : Renderer::instance().framework();
-    const bool deviceLost = framework == nullptr ? mcvr::failure::isDeviceLost() : framework->isDeviceLost();
-    if (m_device != VK_NULL_HANDLE && !deviceLost) {
-        const VkResult idleResult = vkDeviceWaitIdle(m_device);
-        if (idleResult != VK_SUCCESS && framework != nullptr) {
-            framework->recordFailure(idleResult, "vkDeviceWaitIdle(FSR3 destroy)");
-        }
-    }
+    if (m_device != VK_NULL_HANDLE && framework && !framework->isDeviceLost()) { framework->waitDeviceIdle(); }
 
     ffx::ReturnCode result = ffx::DestroyContext(reinterpret_cast<ffx::Context &>(m_fsrContext));
     if (result != ffx::ReturnCode::Ok) {
-        if (m_device != VK_NULL_HANDLE && !deviceLost) {
-            const VkResult idleResult = vkDeviceWaitIdle(m_device);
-            if (idleResult != VK_SUCCESS && framework != nullptr) {
-                framework->recordFailure(idleResult, "vkDeviceWaitIdle(FSR3 destroy retry)");
-            }
-        }
+        if (m_device != VK_NULL_HANDLE && framework && !framework->isDeviceLost()) { framework->waitDeviceIdle(); }
         result = ffx::DestroyContext(reinterpret_cast<ffx::Context &>(m_fsrContext));
     }
     if (result != ffx::ReturnCode::Ok) {

@@ -171,11 +171,11 @@ JNIEXPORT void JNICALL Java_com_radiance_client_proxy_world_ChunkProxy_markChunk
 
 /*
  * Class:     com_radiance_client_proxy_world_ChunkProxy
- * Method:    relocateSingle
- * Signature: (JIIIJ)V
+ * Method:    relocateBatch
+ * Signature: ([J)V
  */
-JNIEXPORT void JNICALL Java_com_radiance_client_proxy_world_ChunkProxy_relocateSingle
-  (JNIEnv *, jclass, jlong, jint, jint, jint, jlong);
+JNIEXPORT void JNICALL Java_com_radiance_client_proxy_world_ChunkProxy_relocateBatch
+  (JNIEnv *, jclass, jlongArray);
 
 /*
  * Class:     com_radiance_client_proxy_world_ChunkProxy

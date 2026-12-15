@@ -38,7 +38,7 @@ def main():
                'versions/1.21.1-neoforge/src/test/java/com/radiance/compatibility/voxy',
                'documents/reference/registry-takeover_coverage.md']
     elif options.stage=='1':
-        scope=['versions/1.21.1-neoforge/src/main/java/com/radiance/render/contract',
+        scope=['components/render_api/src/main/java/com/radiance/render/contract',
                'versions/1.21.1-neoforge/src/test/java/com/radiance/render/contract/TakeoverSubmissionTest.java',
                'versions/1.21.1-neoforge/src/main/java/com/radiance/client/vertex/RigidModelCapture.java',
                'versions/1.21.1-neoforge/src/test/java/com/radiance/client/vertex/CapturedDrawBoundaryTest.java',

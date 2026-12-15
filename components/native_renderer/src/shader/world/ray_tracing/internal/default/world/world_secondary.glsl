@@ -89,7 +89,7 @@ void traceSecondary(inout MainRay rayState,
 #if VPT_SECONDARY_RAYGEN || VPT_COVERAGE_SECONDARY
         mainRay.pad0 = rayPackTransportPixel(RADIANCE_PIXEL.xy);
 #endif
-        traceImagingRay( queryTraversalFlags(rayQueryPurpose(mainRay), VPT_RAY_FLAGS), mask, 1, 1, missId, mainRay.origin, 0.0, mainRay.direction, imagingTraceLimit(mainRay, len), 0);
+        traceImagingRay( queryTraversalFlags(rayQueryPurpose(mainRay), VPT_RAY_FLAGS), mask, 1, 0, missId, mainRay.origin, 0.0, mainRay.direction, imagingTraceLimit(mainRay, len), 0);
         rayState = mainRay;
 
 #if VPT_TRACE_COVERAGE_FIRST_SURFACE
@@ -151,11 +151,31 @@ void traceSecondary(inout MainRay rayState,
 #endif
         if (rayThinWall(rayState)) break;
 
-        if (b > 2 || (b == 2 &&
-            max(rayState.throughput.r, max(rayState.throughput.g, rayState.throughput.b)) < 0.1)) {
-            float maxComponent = max(rayState.throughput.r, max(rayState.throughput.g, rayState.throughput.b));
+        // The first reflected hit (including emission) is already resolved.
+        // Apply roulette only to the remaining low-weight transport.
+        bool firstGlassReflection = false;
+#if VPT_SECONDARY_RAYGEN
+        firstGlassReflection = rayFirstGlassReflection(rayState, b);
+#if USE_SHARC && MCVR_SHARC_AUDIT
+        if (b == 1 && VPT_TRANSPARENT_SPLIT_MODE == VPT_TRANSPARENT_SPLIT_MODE_BALANCED &&
+            all(equal(secondaryImagePixel.xy & 15u, uvec2(0)))) {
+            // Re-read the immutable work item at the point of use. A local copy
+            // carried through reordering would share the failure under test.
+            uint slot = gl_LaunchIDEXT.y * secondaryDispatchWidth + gl_LaunchIDEXT.x;
+            uvec4 head = secondaryWork.entries[slot].metadata;
+            uint pixel = secondaryImagePixel.x + secondaryImageExtent.x * secondaryImagePixel.y;
+            bool reflected = (head.z & 3u) == 1u && uintBitsToFloat(head.w) <= 0.0;
+            observeTransportCounter(RADIANCE_AUDIT_FIRST_RETURNS);
+            if (reflected) observeTransportCounter(RADIANCE_AUDIT_FIRST_GLASS_REFLECTIONS);
+            if (firstGlassReflection != reflected) observeTransportCounter(RADIANCE_AUDIT_FIRST_GLASS_MISMATCHES);
+            if ((head.x & secondaryPixelMask) != pixel) observeTransportCounter(RADIANCE_AUDIT_FIRST_PIXEL_MISMATCHES);
+        }
+#endif
+#endif
+        float maxComponent = max(rayState.throughput.r, max(rayState.throughput.g, rayState.throughput.b));
+        if (b > 2 || ((b == 2 || firstGlassReflection) && maxComponent < 0.1)) {
             float rrProbability = min(maxComponent, 0.9);
-            if (rand(rayState.seed) > rrProbability) { break; }
+            if (!(rand(rayState.seed) < rrProbability)) break;
             rayState.throughput /= rrProbability;
         }
     }

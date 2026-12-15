@@ -3,6 +3,7 @@ package com.radiance.client.vertex;
 import static org.junit.jupiter.api.Assertions.*;
 
 import com.mojang.blaze3d.vertex.*;
+import com.radiance.render.contract.TextureHandle;
 import java.util.*;
 import net.minecraft.SharedConstants;
 import net.minecraft.client.model.geom.ModelPart;
@@ -44,7 +45,7 @@ class PartModelCaptureTest {
     void smallLiveAppearanceVersionsAreNotRejectedAt512AndRemainImmutable() {
         PartModelCapture.beginFrame(this, 1);
         var snapshot = PartModelCapture.Snapshot.read(List.of(cube(false)));
-        var texture = new com.radiance.client.texture.TextureTasks.Owner(1, 1);
+        var texture = new TextureHandle(1, 1);
         var policy = com.radiance.render.contract.SurfaceMaterial.ordinaryPolicy(0);
         var entries = new ArrayList<PartModelCapture.Entry>();
         for (int i = 0; i < 700; i++) {
@@ -69,14 +70,7 @@ class PartModelCaptureTest {
                         snapshot, layer, texture, null, policy, 15728880, 0, 0xff000000));
         var replacement =
                 PartModelCapture.localVersion(
-                        snapshot,
-                        layer,
-                        new com.radiance.client.texture.TextureTasks.Owner(1, 2),
-                        null,
-                        policy,
-                        0,
-                        0,
-                        0xff000000);
+                        snapshot, layer, new TextureHandle(1, 2), null, policy, 0, 0, 0xff000000);
         assertNotSame(entries.getFirst(), replacement, "Reused texture ID has a new generation");
         assertEquals(24 * 128, entries.getFirst().mesh().vertexBuffer().remaining());
     }
@@ -85,22 +79,35 @@ class PartModelCaptureTest {
     void bytePressureRetainsQueuedVersionsThenEvictsOnlyInALaterFrame() {
         PartModelCapture.beginFrame(this, 1);
         var source = PartModelCapture.Snapshot.read(List.of(cube(false)));
-        var texture = new com.radiance.client.texture.TextureTasks.Owner(1, 1);
+        var texture = new TextureHandle(1, 1);
         var policy = com.radiance.render.contract.SurfaceMaterial.ordinaryPolicy(0);
         var original =
                 PartModelCapture.localVersion(source, layer, texture, null, policy, 0, 0, -1);
-        var full = new PartModelCapture.Snapshot(new float[32768 * 23], null);
-        assertNull(PartModelCapture.localVersion(full, layer, texture, null, policy, 0, 0, -1));
-        assertSame(
-                original,
-                PartModelCapture.localVersion(source, layer, texture, null, policy, 0, 0, -1));
-        assertEquals(24 * 128, original.mesh().vertexBuffer().remaining());
-        PartModelCapture.beginFrame(this, 1);
-        assertNotNull(PartModelCapture.localVersion(full, layer, texture, null, policy, 0, 0, -1));
-        assertEquals(16 * 1024 * 1024, PartModelCapture.counters()[6]);
-        assertEquals(1, PartModelCapture.counters()[4]);
-        PartModelCapture.invalidate();
-        assertEquals(0, PartModelCapture.counters()[6]);
+        // Other geometry occupies the rest of the shared pool. The 16 MiB part still
+        // cannot replace a live draw, but fits exactly once that draw is no longer pinned.
+        LocalGeometryCache.Index<String, String> other = LocalGeometryCache.WORLD.index(v -> {});
+        try {
+            assertNotNull(
+                    other.admit("model", "live", LocalGeometryCache.WORLD_BUDGET - (16L << 20)));
+            var full = new PartModelCapture.Snapshot(new float[32768 * 23], null);
+            assertNull(PartModelCapture.localVersion(full, layer, texture, null, policy, 0, 0, -1));
+            assertSame(
+                    original,
+                    PartModelCapture.localVersion(source, layer, texture, null, policy, 0, 0, -1));
+            assertEquals(24 * 128, original.mesh().vertexBuffer().remaining());
+            LocalGeometryCache.WORLD.beginFrame();
+            PartModelCapture.beginFrame(this, 1);
+            assertEquals("live", other.get("model"));
+            assertNotNull(
+                    PartModelCapture.localVersion(full, layer, texture, null, policy, 0, 0, -1));
+            assertEquals(16 * 1024 * 1024, PartModelCapture.counters()[6]);
+            assertEquals(1, PartModelCapture.counters()[4]);
+            PartModelCapture.invalidate();
+            assertEquals(0, PartModelCapture.counters()[6]);
+            assertEquals("live", other.get("model"));
+        } finally {
+            other.clear();
+        }
     }
 
     @Test

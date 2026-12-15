@@ -85,11 +85,9 @@ public final class SourceBindings {
         return history;
     }
 
-    public static long localHistory(Owner owner, long identity, int ordinal) {
-        return owner.radiance$bindings()
-                .history(
-                        com.radiance.api.render.LocalModel.class,
-                        (identity << 32) | Integer.toUnsignedLong(ordinal));
+    /** Local model identities span the full long, with a separate history per part. */
+    public long localHistory(long identity, int ordinal) {
+        return history(ordinal, identity);
     }
 
     @SuppressWarnings("unchecked")

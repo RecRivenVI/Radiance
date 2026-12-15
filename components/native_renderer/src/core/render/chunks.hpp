@@ -7,10 +7,14 @@ class Mesh;
 namespace mcvr {
 struct ChunkBufferArenas;
 }
+namespace vk {
+class StagingLease;
+}
 #include "common/singleton.hpp"
 #include "core/all_extern.hpp"
 #include "core/vulkan/all_core_vulkan.hpp"
 
+#include "core/vulkan/buffer_arena.hpp"
 #include "core/render/emission.hpp"
 #include "core/render/chunk_scene_metadata.hpp"
 #include "core/render/scene_resource_version.hpp"
@@ -94,9 +98,9 @@ struct ChunkBuildData : public SharedObject<ChunkBuildData> {
     std::vector<VkDeviceAddress> indexBufferAddresses;
     std::vector<VkDeviceAddress> positionBufferAddresses;
     std::vector<VkDeviceAddress> materialBufferAddresses;
-    std::shared_ptr<vk::DeviceLocalBuffer> indexBuffer;
-    std::shared_ptr<vk::DeviceLocalBuffer> positionBuffer;
-    std::shared_ptr<vk::DeviceLocalBuffer> materialBuffer;
+    vk::DeviceBufferArena::Slice indexBuffer;
+    vk::DeviceBufferArena::Slice positionBuffer;
+    vk::DeviceBufferArena::Slice materialBuffer;
     std::shared_ptr<vk::BLAS> blas;
     std::vector<mcvr::ChunkBlasPartition> blasPartitions;
     std::vector<LightInfo> lightInfos;
@@ -141,17 +145,20 @@ struct ChunkBuildDataBatch : public SharedObject<ChunkBuildDataBatch> {
     std::vector<std::shared_ptr<ChunkBuildData>> batchData;
     // Transient upload source shared by the batch. The destinations are each chunk's own
     // geometry buffers, so a published chunk never keeps another chunk's memory alive.
-    std::shared_ptr<vk::HostVisibleBuffer> geometryStaging;
+    std::shared_ptr<vk::StagingLease> geometryStaging;
     std::vector<GeometryUpload> geometryUploads;
     std::shared_ptr<vk::BLASBatchBuilder> blasBatchBuilder;
     std::unique_ptr<vk::BLASCompactionQueries> compactionQueries;
     std::vector<std::shared_ptr<vk::BLAS>> compactionSources;
     std::chrono::steady_clock::time_point submittedAt{};
-    std::shared_ptr<vk::Semaphore> readySemaphore;
+    uint64_t completionValue = 0;
     uint64_t profileBatchId = 0;
     uint64_t reservedInputBytes = 0;
     int64_t reservedGpuNs = 0;
-    int64_t buildGpuNs = 0;
+    std::vector<uint64_t> compactionSizes;
+    size_t compactionCursor = 0;
+    uint32_t compactionUnits = 0;
+    bool profileCollected = false;
     bool interactive = false;
 
     ChunkBuildDataBatch(std::vector<std::shared_ptr<ChunkBuildData>> &&batchData);
@@ -183,10 +190,13 @@ class ChunkBuildScheduler : public SharedObject<ChunkBuildScheduler> {
     // Never join while holding the chunk publication mutex.
     void stopWorker();
     void notifyWork();
+    // The caller drains GPU submissions while this scope prevents any new worker step.
+    mcvr::ChunkBuildWorker::Pause pauseWorker();
 
     void tryCheckBatchesFinish(FrameworkContext *context = nullptr);
     void waitAllBatchesFinish();
     void tryScheduleBatches(uint32_t maxBatchSize, uint64_t recordingFrame = 0);
+    void finishFrame(uint64_t frame);
 
     uint32_t chunkBuildingBatchSize();
     uint32_t chunkBuildingTotalBatches();
@@ -200,15 +210,17 @@ class ChunkBuildScheduler : public SharedObject<ChunkBuildScheduler> {
         uint64_t bytes = 0; // device-local geometry and BLAS storage of in-flight batches
     };
     Census census() const;
-    void collectInFlightBuffers(std::unordered_set<const void *> &buffers) const;
+    void collectInFlightBuffers(std::set<std::weak_ptr<vk::DeviceLocalBuffer>,
+                                         std::owner_less<std::weak_ptr<vk::DeviceLocalBuffer>>> &buffers) const;
 
   private:
     struct BuildTimestamps;
     void scheduleBatches(uint32_t maxBatchSize);
-    void pollBatches(bool wait);
+    void pollBatches(bool wait, bool allowCompaction = true);
     VkResult compactBatch(ChunkBuildDataBatch &batch,
                           const std::shared_ptr<vk::CommandBuffer> &commands,
-                          const std::shared_ptr<vk::Fence> &fence);
+                          const std::shared_ptr<vk::Fence> &fence,
+                          uint32_t maximum);
     void publishCompleted(FrameworkContext *context = nullptr, bool drainAll = true);
     mcvr::chunkInput::Queue &queuedIndex_;
     std::vector<std::shared_ptr<Chunk1>> &chunks_;
@@ -257,9 +269,9 @@ struct ChunkRenderData : public SharedObject<ChunkRenderData> {
     std::shared_ptr<std::vector<VkDeviceAddress>> indexBufferAddresses;
     std::shared_ptr<std::vector<VkDeviceAddress>> positionBufferAddresses;
     std::shared_ptr<std::vector<VkDeviceAddress>> materialBufferAddresses;
-    std::shared_ptr<vk::DeviceLocalBuffer> indexBuffer;
-    std::shared_ptr<vk::DeviceLocalBuffer> positionBuffer;
-    std::shared_ptr<vk::DeviceLocalBuffer> materialBuffer;
+    vk::DeviceBufferArena::Slice indexBuffer;
+    vk::DeviceBufferArena::Slice positionBuffer;
+    vk::DeviceBufferArena::Slice materialBuffer;
     std::shared_ptr<std::vector<LightInfo>> lightInfos;
     std::shared_ptr<vk::DeviceLocalBuffer> lightBuffer;
     uint32_t lightCount = 0;
@@ -300,9 +312,9 @@ struct Chunk1 : public SharedObject<Chunk1> {
     std::shared_ptr<std::vector<VkDeviceAddress>> indexBufferAddresses;
     std::shared_ptr<std::vector<VkDeviceAddress>> positionBufferAddresses;
     std::shared_ptr<std::vector<VkDeviceAddress>> materialBufferAddresses;
-    std::shared_ptr<vk::DeviceLocalBuffer> indexBuffer;
-    std::shared_ptr<vk::DeviceLocalBuffer> positionBuffer;
-    std::shared_ptr<vk::DeviceLocalBuffer> materialBuffer;
+    vk::DeviceBufferArena::Slice indexBuffer;
+    vk::DeviceBufferArena::Slice positionBuffer;
+    vk::DeviceBufferArena::Slice materialBuffer;
     std::shared_ptr<std::vector<LightInfo>> lightInfos;
     std::shared_ptr<vk::DeviceLocalBuffer> lightBuffer;
     uint32_t lightCount = 0;

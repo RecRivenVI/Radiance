@@ -7,36 +7,6 @@ import org.junit.jupiter.api.Test;
 
 class RenderSpaceTest {
     @Test
-    void explicitSourceEndpointsClampAndFinalPoseEndsInterpolation() {
-        var source = new RenderSpace();
-        var independent = new RenderSpace();
-        long unrelated = independent.version();
-        var position = new Vector3d(30000000.125, 2, -30000000.375);
-        var before = new PoseEndpoint(position, new Quaterniond(), new Vector3d(-2, 3, 4));
-        position.x = 0;
-        var after =
-                new PoseEndpoint(
-                        new Vector3d(30000002.125, 6, -30000004.375),
-                        new Quaterniond().rotateY(.8),
-                        new Vector3d(-4, 5, 6));
-        source.motion(before, after, 10, 12, 11);
-        var middle = source.transform(new Matrix4d());
-        assertEquals(30000001.125, middle.m30());
-        assertEquals(before.interpolate(after, 10, 12, 11), middle);
-        assertEquals(unrelated, independent.version());
-        source.sample(20);
-        assertEquals(before.interpolate(after, 10, 12, 12), source.transform(new Matrix4d()));
-        source.pose(new Matrix4d(), new Matrix3f());
-        assertThrows(IllegalStateException.class, () -> source.sample(11));
-        var mirrored = new PoseEndpoint(new Vector3d(), new Quaterniond(), new Vector3d(1, 1, 1));
-        assertThrows(
-                IllegalArgumentException.class, () -> source.motion(before, mirrored, 10, 12, 11));
-        assertEquals(new Matrix4d(), source.transform(new Matrix4d()));
-        source.close();
-        independent.close();
-    }
-
-    @Test
     void parentMotionPreservesLocalMembersAndExactRevisions() {
         var parent = new RenderSpace();
         var child = new RenderSpace(parent);

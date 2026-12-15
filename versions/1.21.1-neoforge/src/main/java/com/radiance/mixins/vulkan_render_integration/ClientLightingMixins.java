@@ -4,19 +4,26 @@ import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.radiance.client.proxy.world.ClientLightUpdates;
+import com.radiance.client.proxy.world.SectionBiomes;
 import com.radiance.client.render.ClientWorldBoundary;
 import java.util.Deque;
 import net.minecraft.client.multiplayer.ClientChunkCache;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.client.renderer.LevelRenderer;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Holder;
 import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
+import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.lighting.LevelLightEngine;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 public final class ClientLightingMixins {
     private ClientLightingMixins() {}
@@ -24,6 +31,32 @@ public final class ClientLightingMixins {
     @Mixin(ClientLevel.class)
     public abstract static class Level {
         @Shadow @Final private Deque<Runnable> lightUpdateQueue;
+
+        @Unique private volatile int radiance$biomeRevision;
+
+        @Inject(
+                method = {"onChunkLoaded", "unload", "clearTintCaches"},
+                at = @At("HEAD"))
+        private void radiance$invalidateBiomes(CallbackInfo ci) {
+            ++radiance$biomeRevision;
+        }
+
+        // Only the radius > 0 loop. Preserve each resolver invocation, coordinate and RGB sum.
+        @WrapOperation(
+                method = "calculateBlockTint",
+                at =
+                        @At(
+                                value = "INVOKE",
+                                target =
+                                        "Lnet/minecraft/client/multiplayer/ClientLevel;getBiome(Lnet/minecraft/core/BlockPos;)Lnet/minecraft/core/Holder;",
+                                ordinal = 1))
+        private Holder<Biome> radiance$sampleBiome(
+                ClientLevel level, BlockPos pos, Operation<Holder<Biome>> original) {
+            var samples = SectionBiomes.current(level);
+            if (samples == null) return original.call(level, pos);
+            var cached = samples.find(pos, radiance$biomeRevision);
+            return cached != null ? cached : samples.remember(pos, original.call(level, pos));
+        }
 
         @WrapMethod(method = "pollLightUpdates")
         private void radiance$limitBulkLightPublication(Operation<Void> original) {

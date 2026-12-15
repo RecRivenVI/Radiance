@@ -3,13 +3,44 @@ package com.radiance.client.vertex;
 import static org.junit.jupiter.api.Assertions.*;
 
 import com.mojang.blaze3d.vertex.*;
+import com.radiance.render.contract.TextureHandle;
+import it.unimi.dsi.fastutil.objects.Object2ObjectLinkedOpenCustomHashMap;
 import java.util.*;
+import net.minecraft.client.model.geom.ModelPart;
 import net.minecraft.client.renderer.block.model.BakedQuad;
 import net.minecraft.core.Direction;
 import org.joml.Matrix4f;
 import org.junit.jupiter.api.Test;
 
 class RigidModelCaptureTest {
+    @Test
+    void layersShareOnlyTheSamePartAndPoseInFirstAppearanceOrder() {
+        var groups =
+                new Object2ObjectLinkedOpenCustomHashMap<BoundPartCapture.Part, List<Integer>>(
+                        1, BoundPartCapture.PART_POSES);
+        var head = new ModelPart(List.of(), Map.of());
+        var body = new ModelPart(List.of(), Map.of());
+        var pose = new PoseStack();
+        var scratch = BoundPartCapture.Scratch.borrow();
+        var original = scratch.snapshot(head, pose.last(), -1);
+        var tint = scratch.snapshot(head, pose.last(), 0xff00ff00);
+        var other = scratch.snapshot(body, pose.last(), -1);
+        pose.translate(.01f, 0, 0);
+        var moved = scratch.snapshot(head, pose.last(), -1);
+        int i = 0;
+        for (var part : List.of(original, other, tint, moved, tint))
+            groups.merge(part, List.of(i++), BoundPartCapture::appendLayer);
+        assertEquals(
+                List.of(List.of(0, 2, 4), List.of(1), List.of(3)),
+                new ArrayList<>(groups.values()));
+        groups.clear();
+        groups.merge(tint, List.of(5), BoundPartCapture::appendLayer);
+        assertEquals(List.of(5), groups.get(original));
+        assertEquals(0f, original.pose().pose().m30());
+        assertEquals(.01f, moved.pose().pose().m30());
+        scratch.release();
+    }
+
     @Test
     void publicationKeepsDrawBeyondFrameAndThroughDeferredRelease() {
         var pose = new Matrix4f();
@@ -367,7 +398,7 @@ class RigidModelCaptureTest {
 
     @Test
     void batchRecordsMatchTheNativeLayoutAndShareGroupNames() {
-        var owner = new com.radiance.client.texture.TextureTasks.Owner(9, 4);
+        var owner = new TextureHandle(9, 4);
         var input = java.nio.ByteBuffer.allocateDirect(1024);
         var other = java.nio.ByteBuffer.allocateDirect(512);
         try (var batch = new RigidModelCapture.Batch(2)) {

@@ -1,5 +1,7 @@
 #pragma once
+#include "core/vulkan/image_sync.hpp"
 #include "audit_sink.hpp"
+#include "canvas_series.hpp"
 #include "core/logging.hpp"
 #include "core/render/render_framework.hpp"
 #include "core/render/buffers.hpp"
@@ -24,6 +26,7 @@ struct PonderCapture {
     std::shared_ptr<vk::Device> device;
     std::filesystem::path directory;
     std::vector<Image> images;
+    CanvasSeries canvas;
     VkEvent completed = VK_NULL_HANDLE;
     bool sealed = false;
 
@@ -53,7 +56,12 @@ struct PonderCapture {
               const char *name,
               const std::shared_ptr<vk::DeviceLocalImage> &source) {
         uint32_t width = source->width(), height = source->height(), x = 0, y = 0;
-        if (const auto text = std::getenv("RADIANCE_CAPTURE_CENTER_FRACTION")) {
+        if (canvas.frames) {
+            x = canvas.x;
+            y = canvas.y;
+            width = canvas.width;
+            height = canvas.height;
+        } else if (const auto text = std::getenv("RADIANCE_CAPTURE_CENTER_FRACTION")) {
             const float fraction = std::strtof(text, nullptr);
             if (fraction > 0.0f && fraction < 1.0f) {
                 width = std::max(1u, uint32_t(width * fraction));
@@ -66,19 +74,8 @@ struct PonderCapture {
         auto buffer = vk::HostVisibleBuffer::create(framework->vma(), device, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
         const auto original = source->imageLayout();
         auto transition = [&](VkImageLayout before, VkImageLayout after) {
-            commands->barriersBufferImage(
-                {}, {{
-                        .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                        .srcAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-                        .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                        .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-                        .oldLayout = before,
-                        .newLayout = after,
-                        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                        .image = source,
-                        .subresourceRange = vk::wholeColorSubresourceRange,
-                    }});
+            commands->barriersBufferImage({}, {vk::imageBarrierFrom(source, before, after, VK_PIPELINE_STAGE_2_NONE,
+                                                                    VK_ACCESS_2_NONE, vk::wholeColorSubresourceRange)});
         };
         transition(original, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         VkBufferImageCopy region{};
@@ -102,14 +99,17 @@ struct PonderCapture {
                     const std::shared_ptr<vk::DeviceLocalBuffer> &source) {
         auto target =
             vk::HostVisibleBuffer::create(framework->vma(), device, source->size(), VK_BUFFER_USAGE_TRANSFER_DST_BIT);
-        commands->barriersBufferImage({{.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                                        .srcAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-                                        .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-                                        .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT,
-                                        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                                        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                                        .buffer = source}},
-                                      {});
+        commands->barriersBufferImage(
+            {{.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                              VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR |
+                              VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+              .srcAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+              .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+              .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT,
+              .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+              .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+              .buffer = source}},
+            {});
         VkBufferCopy region{0, 0, source->size()};
         vkCmdCopyBuffer(commands->vkCommandBuffer(), source->vkBuffer(), target->vkBuffer(), 1, &region);
         images.push_back({name, target, {}, source});
@@ -132,7 +132,7 @@ struct PonderCapture {
         barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
         vkCmdPipelineBarrier(commands->vkCommandBuffer(), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0,
                              1, &barrier, 0, nullptr, 0, nullptr);
-        vkCmdSetEvent(commands->vkCommandBuffer(), completed, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+        vkCmdSetEvent(commands->vkCommandBuffer(), completed, VK_PIPELINE_STAGE_TRANSFER_BIT);
         sealed = true;
     }
 
@@ -146,23 +146,21 @@ struct PonderCapture {
         const bool nrd = std::string_view(backend) == "NRD";
         const bool ui = SceneRecordingScope::active() != nullptr;
         struct Request {
-            bool accepted = false;
+            unsigned remaining = 0;
+            CanvasSeries series;
             unsigned frame = 0;
             std::weak_ptr<Buffers> selected;
             std::filesystem::path root;
         };
         static Request requests[5];
-        auto &[accepted, frame, selected, root] = requests[nrd ? 4 : display ? 3 : fg ? 1 : (ui ? 0 : 2)];
-        const char *singleFrame = std::getenv("RADIANCE_CAPTURE_SINGLE_FRAME");
-        const auto limit = display || fg || (singleFrame && std::string_view(singleFrame) == "1") ? 1u : 8u;
+        auto &[remaining, series, frame, selected, root] = requests[nrd ? 4 : display ? 3 : fg ? 1 : (ui ? 0 : 2)];
         const char *request = nrd     ? "radiance-nrd-capture.request" :
                               display ? "radiance-display-capture.request" :
                               fg      ? "radiance-fg-capture.request" :
                                         (ui ? "radiance-ponder-capture.request" : "radiance-world-capture.request");
         // A completed burst (or a destroyed scene) can accept a new request.
         // Request files are moved on acceptance, so this never auto-retriggers.
-        if (accepted && (frame >= limit || selected.expired())) accepted = false;
-        if (!accepted) {
+        if (!remaining || selected.expired()) {
             std::error_code ec;
             if (!std::filesystem::exists(request, ec)) return {};
             const auto stamp = std::chrono::system_clock::now().time_since_epoch().count();
@@ -175,13 +173,18 @@ struct PonderCapture {
             std::filesystem::rename(request, root / "request.accepted");
             selected = buffers;
             frame = 0;
-            accepted = true;
+            const char *singleFrame = std::getenv("RADIANCE_CAPTURE_SINGLE_FRAME");
+            remaining = display || fg || (singleFrame && std::string_view(singleFrame) == "1") ? 1u : 8u;
+            if (display) {
+                std::ifstream input(root / "request.accepted");
+                series = CanvasSeries::read(input);
+                if (series.frames) remaining = series.frames;
+            }
             mcvr::log::info("PonderCapture") << "[PonderCapture] Accepted: " << root << std::endl;
         }
-        // Capture both views of a transition, not just the first/current view.
-        // Eight evaluations total keeps readback memory bounded (four paired frames).
-        if (frame >= limit) return {};
+        --remaining;
         auto capture = std::make_shared<PonderCapture>();
+        capture->canvas = series;
         capture->device = framework->device();
         capture->directory = root / ("frame-" + std::to_string(++frame));
         std::filesystem::create_directories(capture->directory);
@@ -210,7 +213,11 @@ struct PonderCapture {
         const auto *sampling = static_cast<const vk::Data::WorldUBO *>(buffers->worldUniformBuffer()->mappedPtr());
         std::ofstream(capture->directory / "sampling.txt")
             << "frame " << sampling->samplingFrameIndex << "\nseed " << sampling->samplingSeed << '\n';
-        if (display) {
+        if (series.frames) {
+            const auto stamp = std::chrono::steady_clock::now().time_since_epoch();
+            std::ofstream(capture->directory / "record-ns.txt")
+                << std::chrono::duration_cast<std::chrono::nanoseconds>(stamp).count();
+        } else if (display) {
             if (auto skyBuffer = buffers->skyUniformBuffer(); skyBuffer && skyBuffer->mappedPtr()) {
                 const auto *sky = static_cast<const vk::Data::SkyUBO *>(skyBuffer->mappedPtr());
                 std::ofstream file(capture->directory / "sky.txt");

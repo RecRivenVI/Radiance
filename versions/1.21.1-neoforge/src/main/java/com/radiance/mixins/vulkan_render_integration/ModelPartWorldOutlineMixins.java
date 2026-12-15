@@ -13,7 +13,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 @Mixin(ModelPart.class)
 public abstract class ModelPartWorldOutlineMixins {
 
-    @Inject(method = "compile", at = @At("HEAD"))
+    @Inject(method = "compile", at = @At("HEAD"), order = 900)
     private void radiance$emitMergedWorldOutline(
             PoseStack.Pose pose,
             VertexConsumer consumer,

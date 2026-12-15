@@ -61,6 +61,12 @@ int main() {
     });
     recording.wait();
     require(execution.workerRecordingSlot() == nullptr);
+    execution.setProducerRecordingSlot(&otherSlot);
+    execution.setDeferredProducerPreparation(+[] {});
+    require(execution.producerOverlayDeferred());
+    execution.checkAccess("owned producer overlay", &otherSlot);
+    // The producer can record its own overlay while the preceding worker is
+    // held at a deterministic latch. Its submitted slot remains inaccessible.
     bool rejected = false;
     try {
         execution.checkAccess("sealed frame", &currentSlot);
@@ -79,6 +85,8 @@ int main() {
     require(handoffTimings[1] > 0 && handoffTimings[1] <= handoffTimings[2]);
     require(handoffTimings[3] > 0);
     require(producer.get() == 7);
+    execution.setDeferredProducerPreparation(nullptr);
+    execution.setProducerRecordingSlot(nullptr);
     require(!execution.consume());
     execution.checkAccess("reclaimed frame", &currentSlot);
     mcvr::profile::beginFrame(0, 0);

@@ -18,11 +18,4 @@ uint eyeOverlayTextureForQuery(uint packedTexture, uint baseFaces, bool hardware
     if (directImage && (packedTexture & hidden) != 0u) return 0u;
     return packedTexture & EYE_TEXTURE_MASK;
 }
-bool decodeSurfaceGeometryTag(float tag, uint recordCount, out uint geometryIndex) {
-    geometryIndex = 0u;
-    if (isnan(tag) || isinf(tag) || tag < 1.0 || tag > 16777216.0
-        || tag != floor(tag) || tag > float(recordCount)) return false;
-    geometryIndex = uint(tag) - 1u;
-    return geometryIndex < recordCount;
-}
 #endif

@@ -128,7 +128,9 @@ set(PACK_CONFIGS
     "${MCVR_SOURCE_DIR}/src/shader/world/ray_tracing/internal/default/configs.json"
 )
 foreach(CONFIG_PATH IN LISTS PACK_CONFIGS)
-    file(READ "${CONFIG_PATH}" CONFIG_TEXT)
+    file(READ "${MCVR_SOURCE_DIR}/src/core/world_pipeline/primary_hit_stage.cpp" CONFIG_TEXT)
+    file(READ "${MCVR_SOURCE_DIR}/src/core/render/hit_groups.hpp" CANONICAL_TEXT)
+    string(APPEND CONFIG_TEXT "\n${CANONICAL_TEXT}")
     foreach(GROUP_NAME IN ITEMS entity_translucent_emissive energy_swirl dragon_rays crumbling)
         string(FIND "${CONFIG_TEXT}" "\"${GROUP_NAME}\"" GROUP_INDEX)
         if(GROUP_INDEX EQUAL -1)
@@ -146,6 +148,7 @@ foreach(CONFIG_PATH IN LISTS PACK_CONFIGS)
 endforeach()
 
 file(READ "${MCVR_SOURCE_DIR}/src/core/world_pipeline/primary_hit_stage.cpp" WORLD_PT_STAGE_TEXT)
+string(APPEND WORLD_PT_STAGE_TEXT "\n${CANONICAL_TEXT}")
 string(FIND "${WORLD_PT_STAGE_TEXT}" "\"crumbling\"" WORLD_PT_CRUMBLING_INDEX)
 if(WORLD_PT_CRUMBLING_INDEX EQUAL -1)
     message(FATAL_ERROR "PrimaryHitStage is missing explicit crumbling hit group")

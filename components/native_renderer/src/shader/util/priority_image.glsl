@@ -15,7 +15,7 @@ layout(std430,buffer_reference,buffer_reference_align=8) readonly buffer IndexBu
 #define PRIORITY_TRACE_LIGHTING(flags,mask,offset,stride,miss,origin,minimum,direction,maximum,payload) traceImagingRay(flags,mask,offset,stride,miss,origin,minimum,direction,maximum,payload)
 #else
 // The compute contract supplies the traversal primitive and payload itself.
-#define PRIORITY_TRACE_LIGHTING(flags,mask,offset,stride,miss,origin,minimum,direction,maximum,payload) traceRayEXT(topLevelAS,flags,mask,offset,stride,miss,origin,minimum,direction,maximum,payload)
+#define PRIORITY_TRACE_LIGHTING(flags,mask,offset,stride,miss,origin,minimum,direction,maximum,payload) traceRayEXT(topLevelAS,flags,mask,offset,stride,miss,sceneTracePosition(origin, worldUBO),minimum,direction,maximum,payload)
 #endif
 
 void initPriorityQuery(vec3 origin, vec3 direction, uint state, uint seed) {
@@ -55,7 +55,7 @@ vec4 tracePriorityLayer(vec3 origin, vec3 direction, uint seed, out float hitT, 
     firstSurface.normalRoughness=vec4(0,0,0,1);
     initPriorityQuery(origin, direction, rayPriorityCaptureBit, seed);
     traceRayEXT(topLevelAS, gl_RayFlagsCullBackFacingTrianglesEXT, queryMask(queryPriority, true),
-                1, 1, 2, origin, 0.0, direction, imagingTraceLimit(mainRay, 1000.0), 0);
+                1, 0, 2,sceneTracePosition(origin, worldUBO), 0.0, direction, imagingTraceLimit(mainRay, 1000.0), 0);
     hitT = mainRay.hitT;
     previous = mainRay.prevScenePos;
     hasPrevious = mainRay.hasPrevScenePos != 0u;
@@ -81,7 +81,7 @@ vec4 tracePriorityLayer(vec3 origin, vec3 direction, uint seed, out float hitT, 
         }
         vec3 tracedOrigin=mainRay.origin, tracedDirection=mainRay.direction;
         PRIORITY_TRACE_LIGHTING(queryTraversalFlags(rayQueryPurpose(mainRay), gl_RayFlagsCullBackFacingTrianglesEXT),
-                    mask, 1, 1, 1, mainRay.origin, 0.0, mainRay.direction, imagingTraceLimit(mainRay, 1000.0), 0);
+                    mask, 1, 0, 1, mainRay.origin, 0.0, mainRay.direction, imagingTraceLimit(mainRay, 1000.0), 0);
         if (priorityPending) {
             MaterialInfo material = rayLoadMaterial(mainRay);
             firstSurface.diffuse=vec4(material.albedoValue.rgb*material.albedoValue.a,material.metallic);

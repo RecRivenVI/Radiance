@@ -447,13 +447,16 @@ vk::Shader::CompileResult vk::Shader::compileGlslToSpv(std::string sourcePath,
                                                        std::unordered_map<std::string, std::string> definitions,
                                                        std::vector<std::string> includeDirectories,
                                                        std::string injectedSource,
-                                                       const std::filesystem::path &cacheDir) {
+                                                       const std::filesystem::path &cacheDir,
+                                                       std::string sourceOverride) {
     const char *diagnostic = std::getenv("MCVR_SHADER_SOURCE_DEBUG");
     const bool sourceDebug =
         diagnostic && std::string_view(diagnostic) == "1" && mcvr::diagnostics::device_loss::enabled();
     // The actual compiled module is exported by captureShader under its Aftermath hash.
     // A diagnostic cache entry must never replace the stripped performance module.
     if (sourceDebug) definitions.emplace("RADIANCE_SHADER_SOURCE_DEBUG", "1");
+    const auto cacheIdentity =
+        injectedSource + (sourceOverride.empty() ? "" : "\nsource-override-v1\n" + sourceOverride);
     std::optional<uint64_t> dependencyHash =
         vk::ShaderSpirvCache::computeDependencyHash(sourcePath, includeDirectories);
 #ifdef DEBUG
@@ -463,7 +466,7 @@ vk::Shader::CompileResult vk::Shader::compileGlslToSpv(std::string sourcePath,
 
     if (!cacheDir.empty() && dependencyHash.has_value()) {
         std::string hash = vk::ShaderSpirvCache::computeCompiledHash(sourcePath, stage, definitions, includeDirectories,
-                                                                     injectedSource, *dependencyHash);
+                                                                     cacheIdentity, *dependencyHash);
         std::error_code errorCode;
         std::filesystem::path cacheFile = cacheDir / (hash + ".spv");
 #ifdef DEBUG
@@ -492,6 +495,7 @@ vk::Shader::CompileResult vk::Shader::compileGlslToSpv(std::string sourcePath,
     std::ifstream sourceFile(sourcePath, std::ios::binary);
     if (!sourceFile.is_open()) { throw std::runtime_error("Cannot open shader source: " + sourcePath); }
     std::string sourceText{std::istreambuf_iterator<char>(sourceFile), std::istreambuf_iterator<char>()};
+    if (!sourceOverride.empty()) sourceText = std::move(sourceOverride);
     sourceText = injectSourceAfterVersion(std::move(sourceText), injectedSource);
 
     std::vector<std::filesystem::path> includePaths;
@@ -520,7 +524,7 @@ vk::Shader::CompileResult vk::Shader::compileGlslToSpv(std::string sourcePath,
 
     if (!cacheDir.empty() && dependencyHash.has_value()) {
         std::string hash = vk::ShaderSpirvCache::computeCompiledHash(sourcePath, stage, definitions, includeDirectories,
-                                                                     injectedSource, *dependencyHash);
+                                                                     cacheIdentity, *dependencyHash);
         vk::ShaderSpirvCache::writeCachedSpirv(cacheDir / (hash + ".spv"), spirv);
     }
 

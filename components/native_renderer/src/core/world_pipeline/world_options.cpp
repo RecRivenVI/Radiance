@@ -121,10 +121,6 @@ BuiltInWorldOptions BuiltInWorldOptions::fromPackPath(const std::filesystem::pat
         options.staticAttributes[attributeKVs[i]] = attributeKVs[i + 1];
     }
 
-    // full PT always enables optical reconstruction guides on the built-in path.
-    options.staticAttributes[std::string(kAttrPrefix) + "optical_guides"] = "render_pipeline.true";
-    options.staticAttributes[std::string(kAttrPrefix) + "staged_optical_guides"] = "render_pipeline.true";
-
     auto getAttr = [&](std::string_view suffix, std::string_view fallback = "") -> std::string_view {
         const auto iter = options.staticAttributes.find(std::string(kAttrPrefix) + std::string(suffix));
         if (iter == options.staticAttributes.end()) return fallback;

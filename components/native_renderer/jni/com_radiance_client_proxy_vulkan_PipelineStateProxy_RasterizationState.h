@@ -9,14 +9,6 @@ extern "C" {
 #endif
 /*
  * Class:     com_radiance_client_proxy_vulkan_PipelineStateProxy_RasterizationState
- * Method:    setLineWidth
- * Signature: (F)V
- */
-JNIEXPORT void JNICALL Java_com_radiance_client_proxy_vulkan_PipelineStateProxy_00024RasterizationState_setLineWidth
-  (JNIEnv *, jclass, jfloat);
-
-/*
- * Class:     com_radiance_client_proxy_vulkan_PipelineStateProxy_RasterizationState
  * Method:    vkSetPolygonMode
  * Signature: (I)V
  */

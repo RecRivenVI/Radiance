@@ -63,6 +63,7 @@ vk::DeviceLocalImage::imageByteSize(uint32_t width, uint32_t height, uint32_t de
 vk::SwapchainImage::SwapchainImage(
     std::shared_ptr<Device> device, VkImage image, uint32_t width, uint32_t height, VkFormat format)
     : device_(device), width_(width), height_(height), layer_(1), format_(format), image_(image) {
+    shaderStages(device_->imageShaderStages());
     VkImageViewCreateInfo createInfo = {};
     createInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
     createInfo.image = image_;
@@ -420,6 +421,7 @@ vk::DeviceLocalImage::DeviceLocalImage(std::shared_ptr<Device> device,
       debugName(debugName)
 #endif
 {
+    shaderStages(device_->imageShaderStages());
     if (depth_ == 0) {
         imageCerr() << "image depth must be at least 1" << std::endl;
         mcvr::failure::invariant("DeviceLocalImage::DeviceLocalImage", "image depth must be at least one");

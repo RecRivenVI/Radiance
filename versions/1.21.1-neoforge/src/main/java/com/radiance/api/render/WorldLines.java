@@ -23,6 +23,21 @@ public final class WorldLines {
 
     private WorldLines() {}
 
+    /** Camera-relative debug lines, with optional orientation for the extrusion axes. */
+    public static void debug(
+            String source,
+            org.joml.Quaternionf orientation,
+            java.util.function.Consumer<VertexConsumer> draw) {
+        var storage = new StorageVertexConsumerProvider(4096, 1);
+        try {
+            draw.accept(storage.getBuffer(RenderType.lines()));
+            com.radiance.client.proxy.world.EntityProxy.queueCameraDebugLines(
+                    storage, source, orientation);
+        } finally {
+            storage.close();
+        }
+    }
+
     public static VertexConsumer getBuffer(Object owner, RenderType layer) {
         var stage = WorldScene.currentStage();
         if (stage == null

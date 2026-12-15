@@ -7,15 +7,18 @@ import static com.mojang.blaze3d.vertex.VertexFormat.Mode.LINE_STRIP;
 import static com.mojang.blaze3d.vertex.VertexFormat.Mode.QUADS;
 import static com.mojang.blaze3d.vertex.VertexFormat.Mode.TRIANGLES;
 import static com.mojang.blaze3d.vertex.VertexFormat.Mode.TRIANGLE_STRIP;
+import static com.radiance.client.world.EntitySubmissionBuffers.filledAddress;
 import static org.lwjgl.system.MemoryUtil.memAddress;
 
 import com.mojang.blaze3d.vertex.BufferBuilder;
+import com.mojang.blaze3d.vertex.ByteBufferBuilder;
 import com.mojang.blaze3d.vertex.MeshData;
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.blaze3d.vertex.SheetedDecalTextureGenerator;
 import com.mojang.blaze3d.vertex.VertexConsumer;
 import com.mojang.blaze3d.vertex.VertexMultiConsumer;
 import com.radiance.adapter.vanilla.VanillaBlockReplacement;
+import com.radiance.adapter.vanilla.VanillaParticleMaterials;
 import com.radiance.api.audit.RenderAuditBridge;
 import com.radiance.api.render.BlockEntityPublications;
 import com.radiance.api.render.EntityResidentTracker;
@@ -29,17 +32,19 @@ import com.radiance.client.vertex.PBRVertexConsumer;
 import com.radiance.client.vertex.StorageOutlineVertexConsumerProvider;
 import com.radiance.client.vertex.StorageRoutingBufferSource;
 import com.radiance.client.vertex.StorageVertexConsumerProvider;
+import com.radiance.client.world.EntitySubmissionBuffers;
 import com.radiance.mixin_related.extensions.vulkan_render_integration.IHeldItemRendererExt;
 import com.radiance.mixin_related.extensions.vulkan_render_integration.IParticleExt;
 import com.radiance.mixin_related.extensions.vulkan_render_integration.IParticleManagerExt;
 import com.radiance.mixins.vulkan_render_integration.accessor.LevelGeometryInvoker;
+import com.radiance.render.contract.DrawStateSnapshot;
+import com.radiance.render.contract.SurfaceMaterial;
 import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
 import java.nio.ByteBuffer;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Deque;
-import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -69,9 +74,7 @@ import net.minecraft.client.renderer.block.BlockRenderDispatcher;
 import net.minecraft.client.renderer.blockentity.BlockEntityRenderDispatcher;
 import net.minecraft.client.renderer.debug.DebugRenderer;
 import net.minecraft.client.renderer.entity.EntityRenderDispatcher;
-import net.minecraft.client.renderer.texture.MissingTextureAtlasSprite;
 import net.minecraft.client.renderer.texture.TextureAtlas;
-import net.minecraft.client.renderer.texture.TextureManager;
 import net.minecraft.client.resources.model.ModelBakery;
 import net.minecraft.core.BlockPos;
 import net.minecraft.resources.ResourceLocation;
@@ -384,31 +387,10 @@ public class EntityProxy {
             if (publicationSource == null
                     || !BlockEntityPublications.capture(
                             publicationSource, storageVertexConsumerProvider, rigidDraws))
-                entityRenderDataList.rigidDraws.addAll(rigidDraws);
+                entityRenderDataList.addRigidDraws(rigidDraws);
             return;
         }
-        EntityRenderData entityRenderData =
-                new EntityRenderData(
-                        hashCode,
-                        entityPosX,
-                        entityPosY,
-                        entityPosZ,
-                        rayTracingFlag,
-                        postRenderFlag,
-                        prebuiltBLAS,
-                        post);
-        entityRenderData.procedural = storageVertexConsumerProvider.proceduralSource();
-        entityRenderData.setLineFrame(lineFrameCapture.get());
-        EntityRenderData waterMaskRenderData =
-                new EntityRenderData(
-                        hashCode,
-                        entityPosX,
-                        entityPosY,
-                        entityPosZ,
-                        RayTracingFlags.BOAT_WATER_MASK.getValue(),
-                        0,
-                        prebuiltBLAS,
-                        post);
+        EntityRenderData body = null, waterMask = null;
         for (Map.Entry<RenderType, VertexConsumer> layerBuffer : layerBuffers) {
             RenderType layer = layerBuffer.getKey();
             // Vanilla's blob shadow and the dragon-ray depth prepass compensate for raster
@@ -452,77 +434,107 @@ public class EntityProxy {
                     contentNameResolver == null
                             ? ""
                             : Objects.requireNonNullElse(contentNameResolver.apply(layer), "");
-            if (layer.name.contains("water_mask")) {
-                waterMaskRenderData.add(
-                        new EntityRenderLayer(
-                                layer,
-                                buffer,
-                                reflect
-                                        || rayTracingFlag
-                                                == RayTracingFlags.PRIORITY_ONLY.getValue(),
-                                contentName,
-                                vertexConsumer
-                                                instanceof
-                                                com.radiance.client.vertex
-                                                                .CapturedLineVertexConsumer
-                                                        line
-                                        ? line.origin()
-                                        : null,
-                                storageVertexConsumerProvider.drawState(vertexConsumer),
-                                storageVertexConsumerProvider.surfaceRole()));
+            var captured =
+                    new EntityRenderLayer(
+                            layer,
+                            buffer,
+                            Constants.GeometryTypes.getGeometryType(
+                                    layer,
+                                    reflect
+                                            || rayTracingFlag
+                                                    == RayTracingFlags.PRIORITY_ONLY.getValue()),
+                            contentName,
+                            vertexConsumer
+                                            instanceof
+                                            com.radiance.client.vertex.CapturedLineVertexConsumer
+                                                    line
+                                    ? line.origin()
+                                    : null,
+                            capturedState,
+                            storageVertexConsumerProvider.surfaceRole());
+            if (captured.geometryType() == Constants.GeometryTypes.BOAT_WATER_MASK) {
+                if (waterMask == null)
+                    waterMask =
+                            new EntityRenderData(
+                                    hashCode,
+                                    entityPosX,
+                                    entityPosY,
+                                    entityPosZ,
+                                    RayTracingFlags.BOAT_WATER_MASK.getValue(),
+                                    0,
+                                    prebuiltBLAS,
+                                    post);
+                waterMask.add(captured);
             } else {
-                entityRenderData.add(
-                        new EntityRenderLayer(
-                                layer,
-                                buffer,
-                                reflect
-                                        || rayTracingFlag
-                                                == RayTracingFlags.PRIORITY_ONLY.getValue(),
-                                contentName,
-                                vertexConsumer
-                                                instanceof
-                                                com.radiance.client.vertex
-                                                                .CapturedLineVertexConsumer
-                                                        line
-                                        ? line.origin()
-                                        : null,
-                                storageVertexConsumerProvider.drawState(vertexConsumer),
-                                storageVertexConsumerProvider.surfaceRole()));
+                if (body == null) {
+                    body =
+                            new EntityRenderData(
+                                    hashCode,
+                                    entityPosX,
+                                    entityPosY,
+                                    entityPosZ,
+                                    rayTracingFlag,
+                                    postRenderFlag,
+                                    prebuiltBLAS,
+                                    post);
+                    body.procedural = storageVertexConsumerProvider.proceduralSource();
+                    body.setLineFrame(lineFrameCapture.get());
+                }
+                body.add(captured);
             }
         }
-
         if (publicationSource != null
                 && BlockEntityPublications.capture(
                         publicationSource,
                         storageVertexConsumerProvider,
                         rigidDraws,
-                        entityRenderData,
-                        waterMaskRenderData)) return;
-        entityRenderDataList.rigidDraws.addAll(rigidDraws);
-        if (!entityRenderData.isEmpty()) {
-            entityRenderDataList.add(entityRenderData);
-        }
-        if (!waterMaskRenderData.isEmpty()) {
-            entityRenderDataList.add(waterMaskRenderData);
-        }
+                        body,
+                        waterMask)) return;
+        entityRenderDataList.addRigidDraws(rigidDraws);
+        if (body != null) entityRenderDataList.add(body);
+        if (waterMask != null) entityRenderDataList.add(waterMask);
     }
 
-    private static final class EntityAuxiliaryLayers {
+    private static final class EntityAuxiliaryLayers
+            implements com.radiance.adapter.vanilla.VanillaEntityReplacement.NameOutput {
+        private static final int IDENTITY_NAME_EVENT = 0x1f57a204;
         private final Entity owner;
-        private final boolean eager;
-        private StorageVertexConsumerProvider cameraRelative, visibleName, discardedName;
+        private final StorageVertexConsumerProvider body;
+        private final boolean separateNames;
+        private StorageVertexConsumerProvider cameraRelative,
+                visibleName,
+                discardedName,
+                eventGeometry;
 
-        EntityAuxiliaryLayers(Entity owner, boolean eager) {
+        EntityAuxiliaryLayers(
+                Entity owner, StorageVertexConsumerProvider body, boolean separateNames) {
             this.owner = owner;
-            this.eager = eager;
-            if (eager) cameraRelative();
+            this.body = body;
+            this.separateNames = separateNames;
         }
 
-        void prepareNames() {
-            if (eager) {
-                visibleName();
-                discardedName();
-            }
+        @Override
+        public VertexConsumer getBuffer(RenderType layer) {
+            if (SourceHooks.cameraRelative(layer)) return cameraRelative().getBuffer(layer);
+            return body == null ? eventBuffer(layer) : body.getBuffer(layer);
+        }
+
+        @Override
+        public MultiBufferSource eventBuffers() {
+            // A listener can submit arbitrary live geometry in addition to changing the glyphs.
+            return separateNames && body != null ? this::eventBuffer : this;
+        }
+
+        private VertexConsumer eventBuffer(RenderType layer) {
+            if (SourceHooks.cameraRelative(layer)) return cameraRelative().getBuffer(layer);
+            if (eventGeometry == null) eventGeometry = new StorageVertexConsumerProvider(16384);
+            return eventGeometry.getBuffer(layer);
+        }
+
+        void failed() {
+            if (visibleName != null) visibleName.close();
+            if (cameraRelative != null) cameraRelative.close();
+            if (eventGeometry != null) eventGeometry.close();
         }
 
         private StorageVertexConsumerProvider cameraRelative() {
@@ -559,6 +571,79 @@ public class EntityProxy {
                 return discardedName().getBuffer(layer);
             return visibleName().getBuffer(layer);
         }
+
+        int submit(
+                Camera camera,
+                double x,
+                double y,
+                double z,
+                RayTracingFlags world,
+                RayTracingFlags priority,
+                List<StorageVertexConsumerProvider> storage,
+                EntityRenderDataList data) {
+            if (cameraRelative != null) {
+                if (cameraRelative.hasBatches()) {
+                    storage.add(cameraRelative);
+                    var position = camera.getPosition();
+                    processWorldEntityRenderData(
+                            cameraRelative,
+                            SourceHooks.cameraRelativeIdentity(owner),
+                            position.x,
+                            position.y,
+                            position.z,
+                            world,
+                            true,
+                            data);
+                } else cameraRelative.close();
+            }
+            if (visibleName != null) {
+                if (visibleName.hasBatches() || visibleName.hasCapturedRigidModels()) {
+                    storage.add(visibleName);
+                    processWorldEntityRenderData(
+                            visibleName,
+                            semanticIdentity(owner, IDENTITY_NAME_TAG_PRIORITY),
+                            x,
+                            y,
+                            z,
+                            priority,
+                            true,
+                            NAME_TAG_DEFAULT_CONTENT,
+                            data);
+                } else visibleName.close();
+            }
+            if (eventGeometry != null) {
+                if (eventGeometry.hasBatches()) {
+                    storage.add(eventGeometry);
+                    processWorldEntityRenderData(
+                            eventGeometry,
+                            semanticIdentity(owner, IDENTITY_NAME_EVENT),
+                            x,
+                            y,
+                            z,
+                            world,
+                            true,
+                            data);
+                } else eventGeometry.close();
+            }
+            return (cameraRelative == null ? 1 : 0)
+                    + (visibleName == null ? 1 : 0)
+                    + (discardedName == null ? 1 : 0);
+        }
+
+        void renderResidentName(EntityRenderDispatcher dispatcher, float partial, PoseStack pose) {
+            var previous = postTextVertexConsumerProvider;
+            try (var names = StorageRoutingBufferSource.ofConsumers(this::nameBuffer)) {
+                postTextVertexConsumerProvider = names;
+                com.radiance.adapter.vanilla.VanillaEntityReplacement.residentName(
+                        dispatcher, owner, partial, pose, this);
+            } catch (RuntimeException | Error failure) {
+                failed();
+                throw failure;
+            } finally {
+                postTextVertexConsumerProvider = previous;
+                if (discardedName != null) discardedName.close();
+            }
+        }
     }
 
     public static void queueEntitiesBuild(
@@ -571,10 +656,12 @@ public class EntityProxy {
         TickRateManager tickManager = Objects.requireNonNull(client.level).tickRateManager();
         PoseStack reusablePose = new PoseStack();
         int reusedPoses = 0, skippedCaptureBuffers = 0;
+        var hitboxes =
+                entityRenderDispatcher.shouldRenderHitBoxes()
+                        ? new WorldHitboxes(camera.getPosition())
+                        : null;
         var residents =
-                !entityRenderDispatcher.shouldRenderHitBoxes()
-                                && !com.radiance.client.render.RasterPreviewScope.active()
-                                && !EntityResidentTracker.nameTagsCanUseRendererEvents()
+                hitboxes == null && !com.radiance.api.render.RasterPreviewScope.active()
                         ? new EntityResidentTracker()
                         : null;
 
@@ -603,6 +690,9 @@ public class EntityProxy {
             com.radiance.api.render.SourceIntegration.EntityTransform subLevelTransform =
                     SourceHooks.entityTransform(
                             entity, tickDelta, entityPosX, entityPosY, entityPosZ);
+            var sourceDescription =
+                    com.radiance.adapter.vanilla.VanillaLayerAdapter.describeSource(
+                            entity, renderer);
             var residentInputs =
                     residents != null
                                     && subLevelTransform == null
@@ -617,15 +707,32 @@ public class EntityProxy {
                                                     && !entity.hasCustomOutlineRendering(
                                                             client.player))
                             ? residents.describe(
-                                    client,
-                                    entity,
-                                    renderer,
-                                    tickDelta,
-                                    () ->
-                                            entityRenderDispatcher.getPackedLightCoords(
-                                                    entity, tickDelta))
+                                    client, entity, renderer, sourceDescription, tickDelta)
                             : null;
-            if (residentInputs != null && residents.select(entity, residentInputs)) continue;
+            boolean liveNames = residentInputs != null && residents.liveNames();
+            if (residentInputs != null && residents.select(entity, residentInputs)) {
+                if (liveNames) {
+                    var auxiliary = new EntityAuxiliaryLayers(entity, null, true);
+                    PoseStack pose;
+                    if (reusablePose.clear()) {
+                        reusablePose.setIdentity();
+                        pose = reusablePose;
+                        reusedPoses++;
+                    } else pose = new PoseStack();
+                    auxiliary.renderResidentName(entityRenderDispatcher, tickDelta, pose);
+                    skippedCaptureBuffers +=
+                            auxiliary.submit(
+                                    camera,
+                                    entityPosX,
+                                    entityPosY,
+                                    entityPosZ,
+                                    RayTracingFlags.WORLD,
+                                    RayTracingFlags.PRIORITY_ONLY,
+                                    entityStorageVertexConsumerProviders,
+                                    entityRenderDataList);
+                }
+                continue;
+            }
             int rigidStart = entityRenderDataList.rigidDraws.size();
             int geometryStart = entityRenderDataList.size();
 
@@ -636,26 +743,6 @@ public class EntityProxy {
             // Same-surface coatings need the complete owner, including partial model layers.
             if (renderer instanceof net.minecraft.client.renderer.entity.LightningBoltRenderer)
                 entityStorageVertexConsumerProvider.procedural("LIGHTNING", renderer.getClass());
-            java.util.List<?> rendererLayers =
-                    renderer
-                                    instanceof
-                                    net.minecraft.client.renderer.entity.LivingEntityRenderer<?, ?>
-                                            living
-                            ? ((com.radiance.mixins.vulkan_render_integration.accessor
-                                                    .LivingRendererLayersAccessor)
-                                            (Object) living)
-                                    .radiance$getLayers()
-                            : java.util.List.of();
-            var sourceDescription =
-                    com.radiance.adapter.vanilla.VanillaLayerAdapter.describeSource(
-                            entity,
-                            rendererLayers,
-                            entity instanceof LivingEntity equipped
-                                    && com.radiance.adapter.vanilla.VanillaEmissionAdapter
-                                            .hasRenderedArmor(equipped::getItemBySlot),
-                            renderer
-                                    instanceof
-                                    net.minecraft.client.renderer.entity.EnderDragonRenderer);
             var sourceLayers = sourceDescription.layers();
             boolean surfaceLayers = sourceLayers.surfaceOwner();
             boolean eyeComposition = sourceLayers.eyeOwner();
@@ -666,7 +753,7 @@ public class EntityProxy {
                 entityStorageVertexConsumerProvider.enableRigidModels(entity.getId());
             boolean sourceLayersEligible = sourceDescription.compatible();
             boolean unlitWorldInput =
-                    !com.radiance.client.render.RasterPreviewScope.active()
+                    !com.radiance.api.render.RasterPreviewScope.active()
                             && sourceLayersEligible
                             && !sourceDescription.hasIndependentLayers()
                             && com.radiance.mixin_related.SourceCompatibility.producer(
@@ -675,16 +762,11 @@ public class EntityProxy {
                 entityStorageVertexConsumerProvider.enablePartModels(entity, renderer, false);
             entityStorageVertexConsumerProvider.takeoverItemFrame(
                     entity instanceof net.minecraft.world.entity.decoration.ItemFrame);
-            entityStorageVertexConsumerProvider.takeoverStaticState(
-                    entity instanceof net.minecraft.world.entity.decoration.ItemFrame
-                            || entity instanceof net.minecraft.world.entity.decoration.Painting);
-            var auxiliary = new EntityAuxiliaryLayers(entity, false);
 
-            MultiBufferSource baseVertexConsumerProvider =
-                    renderLayer ->
-                            SourceHooks.cameraRelative(renderLayer)
-                                    ? auxiliary.cameraRelative().getBuffer(renderLayer)
-                                    : entityStorageVertexConsumerProvider.getBuffer(renderLayer);
+            var auxiliary =
+                    new EntityAuxiliaryLayers(
+                            entity, entityStorageVertexConsumerProvider, liveNames);
+            MultiBufferSource baseVertexConsumerProvider = auxiliary;
             boolean cameraEntity = entity == camera.getEntity();
             boolean sleepingCameraEntity =
                     cameraEntity
@@ -712,7 +794,7 @@ public class EntityProxy {
                                         com.radiance.render.contract.SourceEmission.Role
                                                 .PRIORITY_OUTLINE)
                                 .lineSource(
-                                        com.radiance.client.render.LineSources.DEBUG,
+                                        com.radiance.api.render.LineSources.DEBUG,
                                         com.radiance.render.contract.LineContract.WidthPolicy
                                                 .DEBUG);
                 StorageOutlineVertexConsumerProvider outlineVertexConsumerProvider =
@@ -756,20 +838,20 @@ public class EntityProxy {
                             ? lineFrameFromOrientation(subLevelTransform.orientation())
                             : null;
             int light =
-                    unlitWorldInput
+                    unlitWorldInput && !liveNames
                             ? 0
-                            : residentInputs != null
-                                    ? residentInputs.light()
-                                    : entityRenderDispatcher.getPackedLightCoords(
-                                            entity, tickDelta);
-            StorageVertexConsumerProvider debugLineStorage =
-                    entityRenderDispatcher.shouldRenderHitBoxes()
-                            ? new StorageVertexConsumerProvider(4096, 1.0F)
-                                    .lineSource(
-                                            com.radiance.client.render.LineSources.DEBUG,
-                                            com.radiance.render.contract.LineContract.WidthPolicy
-                                                    .DEBUG)
-                            : null;
+                            : entityRenderDispatcher.getPackedLightCoords(entity, tickDelta);
+            HitboxCapture debugLineStorage =
+                    hitboxes == null
+                            ? null
+                            : subLevelTransform == null
+                                            && entityWorldVisibility == RayTracingFlags.WORLD
+                                    ? hitboxes.at(entity, entityPosX, entityPosY, entityPosZ)
+                                    : new HitboxCapture(4096);
+            if (debugLineStorage != null) {
+                debugLineStorage.setOrigin(
+                        camera.getPosition(), entityPosX, entityPosY, entityPosZ);
+            }
 
             if (entity instanceof Display.TextDisplay) {
                 // Text displays use two vanilla RenderType families. Normal glyphs remain
@@ -927,7 +1009,6 @@ public class EntityProxy {
                 continue;
             }
 
-            auxiliary.prepareNames();
             StorageRoutingBufferSource postTextRoutingBufferSource =
                     StorageRoutingBufferSource.ofConsumers(auxiliary::nameBuffer);
             var previousPostText = postTextVertexConsumerProvider;
@@ -938,11 +1019,8 @@ public class EntityProxy {
             try {
                 if (!customEntityOutline
                         && com.radiance.adapter.vanilla.VanillaLivingReplacement.eligible(
-                                entityRenderDispatcher,
-                                entity,
-                                entityStorageVertexConsumerProvider,
-                                entityStorageVertexConsumerProvider)) {
-                    entityStorageVertexConsumerProvider.takeoverStaticState(true);
+                                entity, renderer, sourceDescription)) {
+
                     entityStorageVertexConsumerProvider.declaredParts(
                             entity.getId(), renderer.getClass().getName());
                     com.radiance.adapter.vanilla.VanillaLivingReplacement.render(
@@ -965,7 +1043,7 @@ public class EntityProxy {
                                 entity,
                                 entityStorageVertexConsumerProvider,
                                 entityStorageVertexConsumerProvider)) {
-                    entityStorageVertexConsumerProvider.takeoverStaticState(true);
+
                     entityStorageVertexConsumerProvider.declaredParts(
                             entity.getId(), renderer.getClass().getName());
                     com.radiance.adapter.vanilla.VanillaEntityReplacement.render(
@@ -983,6 +1061,8 @@ public class EntityProxy {
                             matrixStack,
                             vertexConsumerProvider);
                 } else {
+                    // An opaque renderer callback may own other frame-dependent output.
+                    residentInputs = null;
                     int savedRotationSuppression =
                             enterHostDispatcherRotationSuppression(
                                     subLevelTransform != null && subLevelTransform.rotatesModel());
@@ -1001,8 +1081,7 @@ public class EntityProxy {
                     }
                 }
             } catch (RuntimeException | Error failure) {
-                if (auxiliary.visibleName != null) auxiliary.visibleName.close();
-                if (auxiliary.cameraRelative != null) auxiliary.cameraRelative.close();
+                auxiliary.failed();
                 throw failure;
             } finally {
                 debugLineCapture.remove();
@@ -1022,44 +1101,16 @@ public class EntityProxy {
                     entityWorldVisibility,
                     lineFrame);
 
-            var cameraRelativeStorageVertexConsumerProvider = auxiliary.cameraRelative;
-            if (cameraRelativeStorageVertexConsumerProvider != null
-                    && cameraRelativeStorageVertexConsumerProvider.hasBatches()) {
-                entityStorageVertexConsumerProviders.add(
-                        cameraRelativeStorageVertexConsumerProvider);
-                Vec3 cameraPosition = camera.getPosition();
-                processWorldEntityRenderData(
-                        cameraRelativeStorageVertexConsumerProvider,
-                        SourceHooks.cameraRelativeIdentity(entity),
-                        cameraPosition.x,
-                        cameraPosition.y,
-                        cameraPosition.z,
-                        entityWorldVisibility,
-                        true,
-                        entityRenderDataList);
-            } else if (cameraRelativeStorageVertexConsumerProvider != null) {
-                cameraRelativeStorageVertexConsumerProvider.close();
-            } else skippedCaptureBuffers++;
-
-            var priorityNameTagStorageVertexConsumerProvider = auxiliary.visibleName;
-            if (priorityNameTagStorageVertexConsumerProvider != null
-                    && priorityNameTagStorageVertexConsumerProvider.hasBatches()) {
-                entityStorageVertexConsumerProviders.add(
-                        priorityNameTagStorageVertexConsumerProvider);
-                processWorldEntityRenderData(
-                        priorityNameTagStorageVertexConsumerProvider,
-                        semanticIdentity(entity, IDENTITY_NAME_TAG_PRIORITY),
-                        entityPosX,
-                        entityPosY,
-                        entityPosZ,
-                        entityPriorityOnlyVisibility,
-                        true,
-                        NAME_TAG_DEFAULT_CONTENT,
-                        entityRenderDataList);
-            } else if (priorityNameTagStorageVertexConsumerProvider != null) {
-                priorityNameTagStorageVertexConsumerProvider.close();
-            } else skippedCaptureBuffers++;
-            if (auxiliary.discardedName == null) skippedCaptureBuffers++;
+            skippedCaptureBuffers +=
+                    auxiliary.submit(
+                            camera,
+                            entityPosX,
+                            entityPosY,
+                            entityPosZ,
+                            entityWorldVisibility,
+                            entityPriorityOnlyVisibility,
+                            entityStorageVertexConsumerProviders,
+                            entityRenderDataList);
 
             if (outlineStorageVertexConsumerProvider != null) {
                 addWorldLines(
@@ -1076,6 +1127,10 @@ public class EntityProxy {
                         entityRenderDataList);
             }
 
+            // Only the body belongs to the stable publication. Names, listener output and
+            // camera-relative geometry have already been submitted for this frame.
+            rigidStart = entityRenderDataList.rigidDraws.size();
+            geometryStart = entityRenderDataList.size();
             if (cameraEntity) {
                 processWorldEntityRenderData(
                         entityStorageVertexConsumerProvider,
@@ -1124,6 +1179,19 @@ public class EntityProxy {
             residents.confirm(entityRenderDataList.rigidDraws);
             residents.submitSelections();
         }
+        if (hitboxes != null)
+            addWorldLines(
+                    hitboxes,
+                    hitboxes.layout,
+                    hitboxes.origin.x,
+                    hitboxes.origin.y,
+                    hitboxes.origin.z,
+                    RayTracingFlags.WORLD,
+                    true,
+                    worldDebugLineContent("entity_hitbox"),
+                    null,
+                    debugLineStorageVertexConsumerProviders,
+                    debugLineRenderDataList);
         queueBuild(
                 debugLineStorageVertexConsumerProviders,
                 debugLineRenderDataList,
@@ -1170,7 +1238,16 @@ public class EntityProxy {
     public static VertexConsumer captureDebugLineConsumer(
             MultiBufferSource original, RenderType renderType) {
         StorageVertexConsumerProvider capture = debugLineCapture.get();
-        return capture == null ? original.getBuffer(renderType) : capture.getBuffer(renderType);
+        return capture == null
+                        || capture instanceof WorldHitboxes && renderType != RenderType.lines()
+                ? original.getBuffer(renderType)
+                : capture.getBuffer(renderType);
+    }
+
+    public static PoseStack captureHitboxPose(PoseStack entityPose) {
+        return debugLineCapture.get() instanceof HitboxCapture capture
+                ? capture.poseFor(entityPose)
+                : entityPose;
     }
 
     /** Builds the line-extrusion frame (axisX, axisY, axisZ) for a rotated owner. */
@@ -1222,6 +1299,78 @@ public class EntityProxy {
         return capture == null ? original : capture;
     }
 
+    static class HitboxCapture extends StorageVertexConsumerProvider {
+        private final PoseStack poses = new PoseStack();
+        private final PoseStack.Pose cameraPose = poses.last();
+
+        HitboxCapture(int size) {
+            super(size, 1.0F);
+            lineSource(
+                    com.radiance.api.render.LineSources.DEBUG,
+                    com.radiance.render.contract.LineContract.WidthPolicy.DEBUG);
+            poses.pushPose();
+        }
+
+        // A renderer may pop back to camera space to emit world-aligned debug boxes.
+        // The capture adds the entity origin later, even for a rotated host.
+        void setOrigin(Vec3 camera, double x, double y, double z) {
+            cameraPose
+                    .pose()
+                    .translation(
+                            (float) (camera.x - x), (float) (camera.y - y), (float) (camera.z - z));
+        }
+
+        private PoseStack poseFor(PoseStack entityPose) {
+            // Never let a debug renderer replace the caller's model pose on pop/push.
+            poses.setIdentity();
+            poses.mulPose(entityPose.last().pose());
+            return poses;
+        }
+    }
+
+    // The dispatcher emits local hitboxes. Share only world-visible lists in the same
+    // space. The player mask and host-transformed frames remain independent.
+    private static final class WorldHitboxes extends HitboxCapture {
+        // Native turns every two endpoints into a prism. Bound the expanded working set
+        // between emitters, without splitting an owner's line list.
+        private static final int ENDPOINT_BUDGET = 400;
+        private final Vec3 origin;
+        private int source, layout = 0x524c494e;
+        private double dx, dy, dz;
+
+        WorldHitboxes(Vec3 origin) {
+            super(32 * 1024);
+            this.origin =
+                    new Vec3(Math.floor(origin.x), Math.floor(origin.y), Math.floor(origin.z));
+        }
+
+        WorldHitboxes at(Entity entity, double x, double y, double z) {
+            source = System.identityHashCode(entity);
+            dx = x - origin.x;
+            dy = y - origin.y;
+            dz = z - origin.z;
+            return this;
+        }
+
+        @Override
+        public VertexConsumer getBuffer(RenderType layer) {
+            var lines =
+                    (com.radiance.client.vertex.CapturedLineVertexConsumer) super.getBuffer(layer);
+            int first = lines.beginSource(dx, dy, dz);
+            // An incomplete line may not acquire its second endpoint from another owner.
+            if ((first & 1) != 0 || first >= ENDPOINT_BUDGET) {
+                endBatch(layer);
+                lines =
+                        (com.radiance.client.vertex.CapturedLineVertexConsumer)
+                                super.getBuffer(layer);
+                first = lines.beginSource(dx, dy, dz);
+            }
+            // Previous-frame vertices are usable only for the same ordered emitters.
+            layout = (layout * 31 + source) * 31 + first;
+            return lines;
+        }
+    }
+
     private static void finishDebugLineCapture(
             StorageVertexConsumerProvider storage,
             Entity entity,
@@ -1232,7 +1381,7 @@ public class EntityProxy {
             EntityRenderDataList renderData,
             RayTracingFlags visibility,
             float[] lineFrame) {
-        if (storage == null) {
+        if (storage == null || storage instanceof WorldHitboxes) {
             return;
         }
         if (!storage.hasBatches()) {
@@ -1366,7 +1515,7 @@ public class EntityProxy {
             String source,
             Constants.Coordinates coordinate,
             float[] lineFrame) {
-        storage.debugLines(com.radiance.client.render.LineSources.DEBUG);
+        storage.debugLines(com.radiance.api.render.LineSources.DEBUG);
         EntityRenderDataList renderData = new EntityRenderDataList();
         List<StorageVertexConsumerProvider> storages = new ArrayList<>(1);
         addWorldLines(
@@ -1387,16 +1536,17 @@ public class EntityProxy {
     }
 
     /** Submits an ordinary vanilla {@code lines()/lineStrip()} family at its fixed PT width. */
-    public static void queueDefaultWorldDebugLines(
-            StorageVertexConsumerProvider storage,
-            double x,
-            double y,
-            double z,
-            String source,
-            Constants.Coordinates coordinate,
-            float[] lineFrame) {
+    public static void queueCameraDebugLines(
+            StorageVertexConsumerProvider storage, String source, Quaternionf orientation) {
         queueWorldDebugLines(
-                storage, x, y, z, DEFAULT_WORLD_LINE_WIDTH, source, coordinate, lineFrame);
+                storage,
+                0,
+                0,
+                0,
+                DEFAULT_WORLD_LINE_WIDTH,
+                source,
+                Constants.Coordinates.CAMERA_SHIFT,
+                lineFrameFromOrientation(orientation));
     }
 
     public static synchronized Tuple<List<StorageVertexConsumerProvider>, EntityRenderDataList>
@@ -1456,7 +1606,7 @@ public class EntityProxy {
                     StorageVertexConsumerProvider entityStorageVertexConsumerProvider =
                             new StorageVertexConsumerProvider(16384)
                                     .lineSource(
-                                            com.radiance.client.render.LineSources.BLOCK_ENTITY,
+                                            com.radiance.api.render.LineSources.BLOCK_ENTITY,
                                             com.radiance.render.contract.LineContract.WidthPolicy
                                                     .ORDINARY);
                     entityStorageVertexConsumerProviders.add(entityStorageVertexConsumerProvider);
@@ -1475,7 +1625,7 @@ public class EntityProxy {
                                                 com.radiance.render.contract.SourceEmission.Role
                                                         .PRIORITY_OUTLINE)
                                         .lineSource(
-                                                com.radiance.client.render.LineSources.DEBUG,
+                                                com.radiance.api.render.LineSources.DEBUG,
                                                 com.radiance.render.contract.LineContract
                                                         .WidthPolicy.DEBUG);
                         StorageOutlineVertexConsumerProvider outlineVertexConsumerProvider =
@@ -1528,7 +1678,7 @@ public class EntityProxy {
                     }
 
                     if (worldVertexConsumerProvider == entityStorageVertexConsumerProvider
-                            && VanillaBlockReplacement.eligible(renderer, blockEntity))
+                            && VanillaBlockReplacement.eligible(renderer))
                         VanillaBlockReplacement.render(
                                 blockEntity,
                                 tickDelta,
@@ -1604,7 +1754,7 @@ public class EntityProxy {
             StorageVertexConsumerProvider entityStorageVertexConsumerProvider =
                     new StorageVertexConsumerProvider(16384)
                             .lineSource(
-                                    com.radiance.client.render.LineSources.BLOCK_ENTITY,
+                                    com.radiance.api.render.LineSources.BLOCK_ENTITY,
                                     com.radiance.render.contract.LineContract.WidthPolicy.ORDINARY);
             entityStorageVertexConsumerProviders.add(entityStorageVertexConsumerProvider);
             entityStorageVertexConsumerProvider.enablePartModels(blockEntity, renderer, true);
@@ -1618,7 +1768,7 @@ public class EntityProxy {
                                         com.radiance.render.contract.SourceEmission.Role
                                                 .PRIORITY_OUTLINE)
                                 .lineSource(
-                                        com.radiance.client.render.LineSources.DEBUG,
+                                        com.radiance.api.render.LineSources.DEBUG,
                                         com.radiance.render.contract.LineContract.WidthPolicy
                                                 .DEBUG);
                 StorageOutlineVertexConsumerProvider outlineVertexConsumerProvider =
@@ -1639,7 +1789,7 @@ public class EntityProxy {
 
             matrixStack.pushPose();
             if (worldVertexConsumerProvider == entityStorageVertexConsumerProvider
-                    && VanillaBlockReplacement.eligible(renderer, blockEntity))
+                    && VanillaBlockReplacement.eligible(renderer))
                 VanillaBlockReplacement.render(
                         blockEntity, tickDelta, matrixStack, entityStorageVertexConsumerProvider);
             else
@@ -1701,18 +1851,6 @@ public class EntityProxy {
                 identitySalt,
                 lineSource,
                 null);
-    }
-
-    public static synchronized void queueSpatialBlockEntities(
-            Collection<BlockEntity> members,
-            BlockEntityRenderDispatcher dispatcher,
-            float partialTick,
-            com.radiance.api.render.RenderSpace space,
-            Vector3dc anchor,
-            int identitySalt,
-            com.radiance.render.contract.LineContract.SourceKey lineSource) {
-        queueSpatialBlockEntities(
-                members, dispatcher, partialTick, space, anchor, identitySalt, lineSource, null);
     }
 
     public static synchronized void queueSpatialBlockEntities(
@@ -1847,7 +1985,7 @@ public class EntityProxy {
                                         com.radiance.render.contract.SourceEmission.Role
                                                 .PRIORITY_OUTLINE)
                                 .lineSource(
-                                        com.radiance.client.render.LineSources.DEBUG,
+                                        com.radiance.api.render.LineSources.DEBUG,
                                         com.radiance.render.contract.LineContract.WidthPolicy
                                                 .DEBUG);
                 StorageOutlineVertexConsumerProvider outlineVertexConsumerProvider =
@@ -1896,7 +2034,7 @@ public class EntityProxy {
             transformedBlockEntityRenderDepth.set(transformedBlockEntityRenderDepth.get() + 1);
             try {
                 if (worldVertexConsumerProvider == storage
-                        && VanillaBlockReplacement.eligible(renderer, blockEntity)) {
+                        && VanillaBlockReplacement.eligible(renderer)) {
                     VanillaBlockReplacement.render(
                             blockEntity, tickDelta, poseStack, storage, sourceCamera);
                 } else {
@@ -2156,17 +2294,14 @@ public class EntityProxy {
                 && !client.options.hideGui
                 && client.gameMode.getPlayerMode() != GameType.SPECTATOR) {
             matrixStack.scale(handProjectionScale, handProjectionScale, 1.0F);
-            try (var evaluation =
-                    com.radiance.adapter.vanilla.VanillaModelPose.source(client.player)) {
-                ((IHeldItemRendererExt) firstPersonRenderer)
-                        .radiance$renderItem(
-                                tickDelta,
-                                matrixStack,
-                                storageVertexConsumerProvider,
-                                client.player,
-                                client.getEntityRenderDispatcher()
-                                        .getPackedLightCoords(client.player, tickDelta));
-            }
+            ((IHeldItemRendererExt) firstPersonRenderer)
+                    .radiance$renderItem(
+                            tickDelta,
+                            matrixStack,
+                            storageVertexConsumerProvider,
+                            client.player,
+                            client.getEntityRenderDispatcher()
+                                    .getPackedLightCoords(client.player, tickDelta));
         }
 
         matrixStack.popPose();
@@ -2226,87 +2361,51 @@ public class EntityProxy {
                         debugLineRenderDataList);
                 continue;
             }
-            java.util.Set<StorageVertexConsumerProvider> sheetProviders =
-                    java.util.Collections.newSetFromMap(new IdentityHashMap<>());
-            if (particleQueue != null && !particleQueue.isEmpty()) {
-                boolean instanceQuads =
-                        PARTICLE_INSTANCE_SHEET_LIMIT == Integer.MAX_VALUE
-                                || particleQueue.size() <= PARTICLE_INSTANCE_SHEET_LIMIT;
-                for (Particle particle : particleQueue) {
-                    String contentName =
-                            normalizeParticleContentName(
-                                    ((IParticleExt) particle).radiance$getContentName());
-                    int emissionStep = radiance$particleEmissionStep(particle, tickDelta);
-                    ParticleMaterialKey materialKey =
-                            new ParticleMaterialKey(
-                                    contentName, particleTextureSheet, emissionStep);
-                    StorageVertexConsumerProvider worldStorageVertexConsumerProvider =
-                            worldStorageVertexConsumerProviders.computeIfAbsent(
-                                    materialKey,
-                                    key -> {
-                                        StorageVertexConsumerProvider provider =
-                                                new StorageVertexConsumerProvider(
-                                                        0, key.emissionStep() / 15.0F) {
-                                                    @Override
-                                                    protected com.radiance.render.contract
-                                                                    .DrawStateSnapshot
-                                                            captureDrawState(RenderType layer) {
-                                                        return com.radiance.adapter.vanilla
-                                                                .VanillaParticleMaterials
-                                                                .captureState(layer);
-                                                    }
-
-                                                    @Override
-                                                    protected VertexConsumer createQuadConsumer(
-                                                            com.mojang.blaze3d.vertex
-                                                                            .ByteBufferBuilder
-                                                                    allocator,
-                                                            RenderType layer) {
-                                                        return PBRVertexConsumer.dynamicMaterial(
-                                                                allocator,
-                                                                layer,
-                                                                false,
-                                                                com.radiance.render.contract
-                                                                        .SurfaceMaterial
-                                                                        .ordinaryPolicy(
-                                                                                com.radiance.adapter
-                                                                                        .vanilla
-                                                                                        .VanillaParticleMaterials
-                                                                                        .alphaMode(
-                                                                                                key
-                                                                                                        .renderType())));
-                                                    }
-                                                };
-                                        if (instanceQuads)
-                                            provider.particleModels(camera.getPosition());
-                                        provider.procedural("PARTICLE", particle.getClass());
-                                        storageVertexConsumerProviders.add(provider);
-                                        return provider;
-                                    });
-
-                    sheetProviders.add(worldStorageVertexConsumerProvider);
-                    VertexConsumer vertexConsumer =
-                            worldStorageVertexConsumerProvider.getBuffer(
-                                    radiance$particleRenderType(contentName, particleTextureSheet));
-
-                    try {
-                        if (com.radiance.client.vertex.ParticleQuadTakeover.replacementEligible(
-                                particle, vertexConsumer))
-                            com.radiance.client.vertex.ParticleQuadTakeover.request(
-                                    particle, vertexConsumer, camera, tickDelta);
-                        else particle.render(vertexConsumer, camera, tickDelta);
-                    } catch (Throwable var11) {
-                        CrashReport crashReport =
-                                CrashReport.forThrowable(var11, "Rendering Particle");
-                        CrashReportCategory crashReportSection =
-                                crashReport.addCategory("Particle being rendered");
-                        crashReportSection.setDetail("Particle", particle);
-                        crashReportSection.setDetail("Particle Type", particleTextureSheet);
-                        throw new ReportedException(crashReport);
+            if (particleQueue == null || particleQueue.isEmpty()) continue;
+            boolean instanceQuads =
+                    PARTICLE_INSTANCE_SHEET_LIMIT == Integer.MAX_VALUE
+                            || particleQueue.size() <= PARTICLE_INSTANCE_SHEET_LIMIT;
+            int sheetStart = storageVertexConsumerProviders.size();
+            var layer = radiance$particleRenderType(particleTextureSheet);
+            ParticleMaterialKey current = null;
+            StorageVertexConsumerProvider storage = null;
+            for (Particle particle : particleQueue) {
+                String content =
+                        normalizeParticleContentName(
+                                ((IParticleExt) particle).radiance$getContentName());
+                int emission = radiance$particleEmissionStep(particle, tickDelta);
+                if (current == null
+                        || emission != current.emissionStep()
+                        || !current.contentName().equals(content)) {
+                    current = new ParticleMaterialKey(content, particleTextureSheet, emission);
+                    storage = worldStorageVertexConsumerProviders.get(current);
+                    if (storage == null) {
+                        storage = particleStorage(current);
+                        if (instanceQuads) storage.particleModels(camera.getPosition());
+                        storage.procedural("PARTICLE", particle.getClass());
+                        storageVertexConsumerProviders.add(storage);
+                        worldStorageVertexConsumerProviders.put(current, storage);
                     }
                 }
+                VertexConsumer vertexConsumer = storage.getBuffer(layer);
+                try {
+                    if (com.radiance.client.vertex.ParticleQuadTakeover.replacementEligible(
+                            particle, vertexConsumer))
+                        com.radiance.client.vertex.ParticleQuadTakeover.request(
+                                particle, vertexConsumer, camera, tickDelta);
+                    else particle.render(vertexConsumer, camera, tickDelta);
+                } catch (Throwable var11) {
+                    CrashReport crashReport = CrashReport.forThrowable(var11, "Rendering Particle");
+                    CrashReportCategory crashReportSection =
+                            crashReport.addCategory("Particle being rendered");
+                    crashReportSection.setDetail("Particle", particle);
+                    crashReportSection.setDetail("Particle Type", particleTextureSheet);
+                    throw new ReportedException(crashReport);
+                }
             }
-            for (var provider : sheetProviders) provider.endBatch();
+            // Each registered sheet occurs once in the engine map and is part of its material key.
+            for (int i = sheetStart; i < storageVertexConsumerProviders.size(); ++i)
+                storageVertexConsumerProviders.get(i).endBatch();
         }
 
         for (Map.Entry<ParticleMaterialKey, StorageVertexConsumerProvider> entry :
@@ -2372,7 +2471,7 @@ public class EntityProxy {
                 StorageVertexConsumerProvider debugLineStorage =
                         new StorageVertexConsumerProvider(4096, 1.0F)
                                 .lineSource(
-                                        com.radiance.client.render.LineSources.DEBUG,
+                                        com.radiance.api.render.LineSources.DEBUG,
                                         com.radiance.render.contract.LineContract.WidthPolicy
                                                 .DEBUG);
                 Deque<StorageVertexConsumerProvider> captureStack = customParticleCapture.get();
@@ -2460,7 +2559,7 @@ public class EntityProxy {
                                     key ->
                                             new StorageVertexConsumerProvider(0, 1.0F)
                                                     .lineSource(
-                                                            com.radiance.client.render.LineSources
+                                                            com.radiance.api.render.LineSources
                                                                     .DEBUG,
                                                             com.radiance.render.contract
                                                                     .LineContract.WidthPolicy
@@ -2538,7 +2637,7 @@ public class EntityProxy {
         StorageVertexConsumerProvider eventStorage =
                 new StorageVertexConsumerProvider(0, 1.0F)
                         .lineSource(
-                                com.radiance.client.render.LineSources.NEOFORGE_EVENT,
+                                com.radiance.api.render.LineSources.NEOFORGE_EVENT,
                                 com.radiance.render.contract.LineContract.WidthPolicy.DEBUG);
         PoseStack eventPoseStack = new PoseStack();
         Vec3 cameraPosition = camera.getPosition();
@@ -2593,7 +2692,7 @@ public class EntityProxy {
         StorageVertexConsumerProvider storageVertexConsumerProvider =
                 new StorageVertexConsumerProvider(0, 1.0F)
                         .lineSource(
-                                com.radiance.client.render.LineSources.DEBUG,
+                                com.radiance.api.render.LineSources.DEBUG,
                                 com.radiance.render.contract.LineContract.WidthPolicy.DEBUG);
         PoseStack matrixStack = new PoseStack();
 
@@ -3316,38 +3415,15 @@ public class EntityProxy {
             Constants.Coordinates coordinate,
             boolean normalOffset,
             boolean closeAfterBuild) {
-        // Native queueBuild copies names before returning. Reuse equal strings only within
-        // this submission; a later frame/reload or nested call owns a separate table.
-        SubmissionStrings submissionStrings = new SubmissionStrings();
-        ByteBuffer entityHashCodeBB = null;
-        ByteBuffer entityPosXBB = null;
-        ByteBuffer entityPosYBB = null;
-        ByteBuffer entityPosZBB = null;
-        ByteBuffer entityRayTracingFlagBB = null;
-        ByteBuffer entityPostRenderFlagBB = null;
-        ByteBuffer entityPrebuiltBLASBB = null;
-        ByteBuffer entityPostBB = null;
-        ByteBuffer entityLayerCountBB = null;
-        ByteBuffer geometryTypeBB = null;
-        ByteBuffer geometryGroupNameBB = null;
-        ByteBuffer geometryContentNameBB = null;
-        ByteBuffer geometryTextureBB = null;
-        ByteBuffer vertexFormatBB = null;
-        ByteBuffer indexFormatBB = null;
-        ByteBuffer vertexCountBB = null;
-        ByteBuffer verticesBB = null;
-        ByteBuffer vertexByteCountsBB = null;
-        ByteBuffer lineStylesBB = null;
-        ByteBuffer drawColoursBB = null;
-        final boolean directEntityInput = closeAfterBuild && DIRECT_ENTITY_INPUT_ENABLED;
-
-        com.radiance.client.world.EntitySubmissionBuffers scratch = null;
         try (var requests = new com.radiance.api.audit.DrawingAudit.Tickets()) {
             // One real setup/clear callback pair per RenderType and submission, as the original
             // batched BufferSource does per flush; results are never reused by another submission.
             com.radiance.client.vertex.RigidModelCapture.submitAll(entityRenderDataList.rigidDraws);
             if (entityRenderDataList.isEmpty()) return;
-            TextureManager textureManager = Minecraft.getInstance().getTextureManager();
+            var textureManager = Minecraft.getInstance().getTextureManager();
+            final boolean directEntityInput = closeAfterBuild && DIRECT_ENTITY_INPUT_ENABLED;
+            int entities = entityRenderDataList.getTotalEntityCount();
+            int layers = entityRenderDataList.getTotalLayersCount();
 
             int entityBytes = 6 * Integer.BYTES + 3 * Double.BYTES;
             int layerBytes =
@@ -3358,368 +3434,202 @@ public class EntityProxy {
             // Each metadata column may need up to seven alignment bytes.
             int bytes =
                     java.lang.Math.toIntExact(
-                            (long) entityBytes * entityRenderDataList.getTotalEntityCount()
-                                    + (long) layerBytes * entityRenderDataList.getTotalLayersCount()
-                                    + 160);
-            scratch = new com.radiance.client.world.EntitySubmissionBuffers(bytes);
+                            (long) entityBytes * entities + (long) layerBytes * layers + 160);
+            try (var scratch = new EntitySubmissionBuffers(bytes);
+                    var submissionStrings = new SubmissionStrings()) {
+                var entityHashCodeBB = scratch.allocate(entities * Integer.BYTES);
+                var entityPosXBB = scratch.allocate(entities * Double.BYTES);
+                var entityPosYBB = scratch.allocate(entities * Double.BYTES);
+                var entityPosZBB = scratch.allocate(entities * Double.BYTES);
+                var entityRayTracingFlagBB = scratch.allocate(entities * Integer.BYTES);
+                var entityPostRenderFlagBB = scratch.allocate(entities * Integer.BYTES);
+                var entityPrebuiltBLASBB = scratch.allocate(entities * Integer.BYTES);
+                var entityPostBB = scratch.allocate(entities * Integer.BYTES);
+                var entityLayerCountBB = scratch.allocate(entities * Integer.BYTES);
+                var geometryTypeBB = scratch.allocate(layers * Integer.BYTES);
+                var geometryGroupNameBB = scratch.allocate(layers * Long.BYTES);
+                var geometryContentNameBB = scratch.allocate(layers * Long.BYTES);
+                var geometryTextureBB = scratch.allocate(layers * Integer.BYTES);
+                var vertexFormatBB = scratch.allocate(layers * Integer.BYTES);
+                var indexFormatBB = scratch.allocate(layers * Integer.BYTES);
+                var vertexCountBB = scratch.allocate(layers * Integer.BYTES);
+                var verticesBB = scratch.allocate(layers * Long.BYTES);
+                var vertexByteCountsBB = scratch.allocate(layers * Long.BYTES);
+                var drawColoursBB = scratch.allocate(layers * 16);
+                ByteBuffer lineStylesBB = null;
+                int drawColourOffset = 0;
+                int lineStyleOffset = 0;
+                for (EntityRenderData entityRenderData : entityRenderDataList) {
+                    entityHashCodeBB.putInt(entityRenderData.hashCode);
+                    entityPosXBB.putDouble(entityRenderData.x);
+                    entityPosYBB.putDouble(entityRenderData.y);
+                    entityPosZBB.putDouble(entityRenderData.z);
+                    entityRayTracingFlagBB.putInt(entityRenderData.rayTracingFlag);
+                    entityPostRenderFlagBB.putInt(entityRenderData.postRenderFlag);
+                    entityPrebuiltBLASBB.putInt(entityRenderData.prebuiltBLAS);
+                    entityPostBB.putInt(entityRenderData.post ? 1 : 0);
+                    entityLayerCountBB.putInt(entityRenderData.size());
 
-            java.util.function.IntFunction<ByteBuffer> allocate =
-                    scratch == null ? MemoryUtil::memAlloc : scratch::allocate;
-            int entityHashCodeSize = entityRenderDataList.getTotalEntityCount() * Integer.BYTES;
-            entityHashCodeBB = allocate.apply(entityHashCodeSize);
-            long entityHashCodeAddr = memAddress(entityHashCodeBB);
-            int entityHashCodeBaseAddr = 0;
-
-            int entityPosXSize = entityRenderDataList.getTotalEntityCount() * Double.BYTES;
-            entityPosXBB = allocate.apply(entityPosXSize);
-            long entityPosXAddr = memAddress(entityPosXBB);
-            int entityPosXBaseAddr = 0;
-
-            int entityPosYSize = entityRenderDataList.getTotalEntityCount() * Double.BYTES;
-            entityPosYBB = allocate.apply(entityPosYSize);
-            long entityPosYAddr = memAddress(entityPosYBB);
-            int entityPosYBaseAddr = 0;
-
-            int entityPosZSize = entityRenderDataList.getTotalEntityCount() * Double.BYTES;
-            entityPosZBB = allocate.apply(entityPosZSize);
-            long entityPosZAddr = memAddress(entityPosZBB);
-            int entityPosZBaseAddr = 0;
-
-            int entityRayTracingFlagSize =
-                    entityRenderDataList.getTotalEntityCount() * Integer.BYTES;
-            entityRayTracingFlagBB = allocate.apply(entityRayTracingFlagSize);
-            long entityRayTracingFlagAddr = memAddress(entityRayTracingFlagBB);
-            int entityRayTracingFlagBaseAddr = 0;
-
-            int entityPostRenderFlagSize =
-                    entityRenderDataList.getTotalEntityCount() * Integer.BYTES;
-            entityPostRenderFlagBB = allocate.apply(entityPostRenderFlagSize);
-            long entityPostRenderFlagAddr = memAddress(entityPostRenderFlagBB);
-            int entityPostRenderFlagBaseAddr = 0;
-
-            int entityPrebuiltBLASSize = entityRenderDataList.getTotalEntityCount() * Integer.BYTES;
-            entityPrebuiltBLASBB = allocate.apply(entityPrebuiltBLASSize);
-            long entityPrebuiltBLASAddr = memAddress(entityPrebuiltBLASBB);
-            int entityPrebuiltBLASBaseAddr = 0;
-
-            int entityPostSize = entityRenderDataList.getTotalEntityCount() * Integer.BYTES;
-            entityPostBB = allocate.apply(entityPostSize);
-            long entityPostAddr = memAddress(entityPostBB);
-            int entityPostBaseAddr = 0;
-
-            int entityLayerCountSize = entityRenderDataList.getTotalEntityCount() * Integer.BYTES;
-            entityLayerCountBB = allocate.apply(entityLayerCountSize);
-            long entityLayerCountAddr = memAddress(entityLayerCountBB);
-            int entityLayerCountBaseAddr = 0;
-
-            int geometryTypeSize = entityRenderDataList.getTotalLayersCount() * Integer.BYTES;
-            geometryTypeBB = allocate.apply(geometryTypeSize);
-            long geometryTypeAddr = memAddress(geometryTypeBB);
-            int geometryTypeBaseAddr = 0;
-
-            int geometryGroupNameSize = entityRenderDataList.getTotalLayersCount() * Long.BYTES;
-            geometryGroupNameBB = allocate.apply(geometryGroupNameSize);
-            long geometryGroupNameAddr = memAddress(geometryGroupNameBB);
-            int geometryGroupNameBaseAddr = 0;
-
-            int geometryContentNameSize = entityRenderDataList.getTotalLayersCount() * Long.BYTES;
-            geometryContentNameBB = allocate.apply(geometryContentNameSize);
-            long geometryContentNameAddr = memAddress(geometryContentNameBB);
-            int geometryContentNameBaseAddr = 0;
-
-            int geometryTextureSize = entityRenderDataList.getTotalLayersCount() * Integer.BYTES;
-            geometryTextureBB = allocate.apply(geometryTextureSize);
-            long geometryTextureAddr = memAddress(geometryTextureBB);
-            int geometryTextureBaseAddr = 0;
-
-            int vertexFormatSize = entityRenderDataList.getTotalLayersCount() * Integer.BYTES;
-            vertexFormatBB = allocate.apply(vertexFormatSize);
-            long vertexFormatAddr = memAddress(vertexFormatBB);
-            int vertexFormatBaseAddr = 0;
-
-            int indexFormatSize = entityRenderDataList.getTotalLayersCount() * Integer.BYTES;
-            indexFormatBB = allocate.apply(indexFormatSize);
-            long indexFormatAddr = memAddress(indexFormatBB);
-            int indexFormatBaseAddr = 0;
-
-            int vertexCountSize = entityRenderDataList.getTotalLayersCount() * Integer.BYTES;
-            vertexCountBB = allocate.apply(vertexCountSize);
-            long vertexCountAddr = memAddress(vertexCountBB);
-            int vertexCountBaseAddr = 0;
-
-            int verticesSize = entityRenderDataList.getTotalLayersCount() * Long.BYTES;
-            verticesBB = allocate.apply(verticesSize);
-            long verticesAddr = memAddress(verticesBB);
-            int verticesBaseAddr = 0;
-
-            long vertexByteCountsAddr = 0;
-            int vertexByteCountsBaseAddr = 0;
-            {
-                int geometryByteCountSize =
-                        Math.multiplyExact(entityRenderDataList.getTotalLayersCount(), Long.BYTES);
-                if (geometryByteCountSize != 0) {
-                    vertexByteCountsBB = allocate.apply(geometryByteCountSize);
-                    vertexByteCountsAddr = memAddress(vertexByteCountsBB);
-                }
-            }
-
-            drawColoursBB =
-                    allocate.apply(
-                            Math.multiplyExact(entityRenderDataList.getTotalLayersCount(), 16));
-            int drawColourOffset = 0;
-            int lineStyleOffset = 0;
-            for (EntityRenderData entityRenderData : entityRenderDataList) {
-                entityHashCodeBB.putInt(entityHashCodeBaseAddr, entityRenderData.hashCode);
-                entityHashCodeBaseAddr += Integer.BYTES;
-
-                entityPosXBB.putDouble(entityPosXBaseAddr, entityRenderData.x);
-                entityPosXBaseAddr += Double.BYTES;
-
-                entityPosYBB.putDouble(entityPosYBaseAddr, entityRenderData.y);
-                entityPosYBaseAddr += Double.BYTES;
-
-                entityPosZBB.putDouble(entityPosZBaseAddr, entityRenderData.z);
-                entityPosZBaseAddr += Double.BYTES;
-
-                entityRayTracingFlagBB.putInt(
-                        entityRayTracingFlagBaseAddr, entityRenderData.rayTracingFlag);
-                entityRayTracingFlagBaseAddr += Integer.BYTES;
-
-                entityPostRenderFlagBB.putInt(
-                        entityPostRenderFlagBaseAddr, entityRenderData.postRenderFlag);
-                entityPostRenderFlagBaseAddr += Integer.BYTES;
-
-                entityPrebuiltBLASBB.putInt(
-                        entityPrebuiltBLASBaseAddr, entityRenderData.prebuiltBLAS);
-                entityPrebuiltBLASBaseAddr += Integer.BYTES;
-
-                entityPostBB.putInt(entityPostBaseAddr, entityRenderData.post ? 1 : 0);
-                entityPostBaseAddr += Integer.BYTES;
-
-                entityLayerCountBB.putInt(entityLayerCountBaseAddr, entityRenderData.size());
-                entityLayerCountBaseAddr += Integer.BYTES;
-
-                for (EntityRenderLayer entityRenderLayer : entityRenderData) {
-                    var source = entityRenderData.procedural;
-                    boolean line = entityRenderLayer.lineOrigin() != null;
-                    requests.add(
-                            line
-                                    ? "LINE"
-                                    : source == null
-                                            ? entityRenderDataList.family
-                                            : source.family(),
-                            line
-                                    ? entityRenderLayer.lineOrigin().source().label()
-                                    : source == null
-                                            ? "EntityProxy.queueBuildSourcesV3"
-                                            : source.producer(),
-                            (line || (source != null && source.direct())) ? "DIRECT" : "CAPTURE",
-                            "WORLD");
-                    RenderType renderLayer = entityRenderLayer.renderLayer;
-                    var captured = entityRenderLayer.drawState();
-                    if (captured == null)
+                    for (EntityRenderLayer entityRenderLayer : entityRenderData) {
+                        var source = entityRenderData.procedural;
+                        boolean line = entityRenderLayer.lineOrigin() != null;
+                        requests.add(
+                                line
+                                        ? "LINE"
+                                        : source == null
+                                                ? entityRenderDataList.family
+                                                : source.family(),
+                                line
+                                        ? entityRenderLayer.lineOrigin().source().label()
+                                        : source == null
+                                                ? "EntityProxy.queueBuildSourcesV3"
+                                                : source.producer(),
+                                (line || (source != null && source.direct()))
+                                        ? "DIRECT"
+                                        : "CAPTURE",
+                                "WORLD");
+                        RenderType renderLayer = entityRenderLayer.renderLayer;
+                        var captured = entityRenderLayer.drawState();
+                        if (captured == null)
+                            captured =
+                                    com.radiance.client.render.MaterialFaces.drawState(renderLayer);
                         captured =
-                                com.radiance.client.render.MaterialFaces.captureSnapshot(
-                                        renderLayer);
-                    captured =
-                            com.radiance.adapter.vanilla.VanillaMaterialAdapter.sourceColour(
-                                    renderLayer, captured);
-                    com.radiance.client.vertex.CapturedTextureUv.apply(
-                            entityRenderLayer.builtBuffer, captured);
-                    captured = captured.withoutUvTransform();
-                    captured.writeColour(drawColoursBB, drawColourOffset);
-                    drawColourOffset += 16;
-                    MeshData vertexBuffer = entityRenderLayer.builtBuffer;
+                                com.radiance.adapter.vanilla.VanillaMaterialAdapter.sourceColour(
+                                        renderLayer, captured);
+                        com.radiance.client.vertex.CapturedTextureUv.apply(
+                                entityRenderLayer.builtBuffer, captured);
+                        captured = captured.withoutUvTransform();
+                        captured.writeColour(drawColoursBB, drawColourOffset);
+                        drawColourOffset += 16;
+                        MeshData vertexBuffer = entityRenderLayer.builtBuffer;
 
-                    if (com.radiance.client.render.LineDrawAdapter.isLine(
-                            vertexBuffer.drawState().mode())) {
-                        if (lineStylesBB == null) {
-                            int styleBytes =
-                                    Math.multiplyExact(
-                                            entityRenderDataList.getTotalLayersCount(),
-                                            com.radiance.render.contract.LineContract.STYLE_BYTES);
-                            if (scratch == null) lineStylesBB = MemoryUtil.memCalloc(styleBytes);
-                            else {
+                        if (com.radiance.client.render.LineDrawAdapter.isLine(
+                                vertexBuffer.drawState().mode())) {
+                            if (lineStylesBB == null) {
+                                int styleBytes =
+                                        Math.multiplyExact(
+                                                entityRenderDataList.getTotalLayersCount(),
+                                                com.radiance.render.contract.LineContract
+                                                        .STYLE_BYTES);
                                 lineStylesBB = scratch.allocate(styleBytes);
                                 MemoryUtil.memSet(memAddress(lineStylesBB), 0, styleBytes);
                             }
+                            var origin = entityRenderLayer.lineOrigin();
+                            if (origin == null) {
+                                com.radiance.client.render.RenderCaptureContract.reportDiscard(
+                                        "line request", "missing explicit provenance");
+                            } else
+                                com.radiance.client.render.LineDrawAdapter.write(
+                                        lineStylesBB,
+                                        lineStyleOffset,
+                                        renderLayer,
+                                        origin.source(),
+                                        origin.widthPolicy(),
+                                        origin.emission(),
+                                        entityRenderData.rayTracingFlag,
+                                        entityRenderData.getLineFrame(),
+                                        lineWidth,
+                                        captured);
+                            if (origin != null
+                                    && vertexBuffer.drawState().format()
+                                            == com.radiance.client.vertex.CapturedLineVertexConsumer
+                                                    .FORMAT)
+                                com.radiance.client.render.LineAudit.vertices(
+                                        origin.source(),
+                                        vertexBuffer.vertexBuffer(),
+                                        vertexBuffer.drawState().vertexCount());
                         }
-                        var origin = entityRenderLayer.lineOrigin();
-                        if (origin == null) {
-                            com.radiance.client.render.RenderCaptureContract.reportDiscard(
-                                    "line request", "missing explicit provenance");
-                        } else
-                            com.radiance.client.render.LineDrawAdapter.write(
-                                    lineStylesBB,
-                                    lineStyleOffset,
-                                    renderLayer,
-                                    origin.source(),
-                                    origin.widthPolicy(),
-                                    origin.emission(),
-                                    entityRenderData.rayTracingFlag,
-                                    entityRenderData.getLineFrame(),
-                                    lineWidth,
-                                    captured);
-                        if (origin != null
-                                && vertexBuffer.drawState().format()
-                                        == com.radiance.client.vertex.CapturedLineVertexConsumer
-                                                .FORMAT)
-                            com.radiance.client.render.LineAudit.vertices(
-                                    origin.source(),
-                                    vertexBuffer.vertexBuffer(),
-                                    vertexBuffer.drawState().vertexCount());
-                    }
-                    lineStyleOffset += com.radiance.render.contract.LineContract.STYLE_BYTES;
+                        lineStyleOffset += com.radiance.render.contract.LineContract.STYLE_BYTES;
 
-                    ResourceLocation identifier =
-                            ((RenderType.CompositeRenderType) renderLayer)
-                                    .state
-                                    .textureState
-                                    .cutoutTexture()
-                                    .orElse(MissingTextureAtlasSprite.getLocation());
-                    int geometryTypeID =
-                            Constants.GeometryTypes.getGeometryType(
-                                            renderLayer, entityRenderLayer.reflect)
-                                    .getValue();
-                    int geometryTextureID = textureManager.getTexture(identifier).getId();
-                    int vertexFormatID =
-                            Constants.VertexFormats.getValue(vertexBuffer.drawState().format());
-                    int indexFormatID =
-                            Constants.DrawModes.getValue(vertexBuffer.drawState().mode());
+                        ResourceLocation identifier =
+                                com.radiance.adapter.vanilla.VanillaMaterialAdapter.textureId(
+                                        renderLayer);
+                        int geometryTypeID = entityRenderLayer.geometryType().getValue();
+                        int geometryTextureID = textureManager.getTexture(identifier).getId();
+                        int vertexFormatID =
+                                Constants.VertexFormats.getValue(vertexBuffer.drawState().format());
+                        int indexFormatID =
+                                Constants.DrawModes.getValue(vertexBuffer.drawState().mode());
 
-                    BufferProxy.BufferInfo vertexBufferInfo =
-                            BufferProxy.getBufferInfo(vertexBuffer.vertexBuffer());
-                    int faces = captured.faces();
-                    int sourceGeometry =
-                            com.radiance.render.contract.SourceEmission.encode(
-                                    com.radiance.client.render.MaterialFaces.encode(
-                                            geometryTypeID, faces),
-                                    com.radiance.adapter.vanilla.VanillaEmissionAdapter.policy(
-                                                    renderLayer,
-                                                    entityRenderLayer.sourceRole(),
-                                                    false)
-                                            .bits());
-                    if (entityRenderLayer.sourceRole()
-                                    == com.radiance.render.contract.SourceEmission.Role
-                                            .SURFACE_LAYER_OWNER
-                            && com.radiance.adapter.vanilla.VanillaMaterialAdapter
-                                    .supportsSurfaceLayers(renderLayer))
-                        sourceGeometry |=
-                                com.radiance.render.contract.RenderAbi.SOURCE_SURFACE_LAYER_BIT;
-                    var input =
-                            new com.radiance.render.contract.MeshSubmission(
-                                    Integer.toUnsignedLong(entityRenderData.hashCode),
-                                    sourceGeometry,
-                                    geometryTextureID,
-                                    vertexFormatID,
-                                    indexFormatID,
-                                    vertexBuffer.drawState().format().getVertexSize(),
-                                    vertexBuffer.drawState().vertexCount(),
-                                    vertexBufferInfo.addr(),
-                                    vertexBufferInfo.size(),
-                                    com.radiance.client.render.StaticDrawStates.program(
-                                            renderLayer),
-                                    captured);
-                    geometryTypeBB.putInt(geometryTypeBaseAddr, input.geometry());
-                    geometryTypeBaseAddr += Integer.BYTES;
+                        BufferProxy.BufferInfo vertexBufferInfo =
+                                BufferProxy.getBufferInfo(vertexBuffer.vertexBuffer());
+                        int faces = captured.faces();
+                        int sourceGeometry =
+                                com.radiance.render.contract.SourceEmission.encode(
+                                        com.radiance.client.render.MaterialFaces.encode(
+                                                geometryTypeID, faces),
+                                        com.radiance.adapter.vanilla.VanillaEmissionAdapter.policy(
+                                                        renderLayer,
+                                                        entityRenderLayer.sourceRole(),
+                                                        false)
+                                                .bits());
+                        if (entityRenderLayer.sourceRole()
+                                        == com.radiance.render.contract.SourceEmission.Role
+                                                .SURFACE_LAYER_OWNER
+                                && com.radiance.adapter.vanilla.VanillaMaterialAdapter
+                                        .supportsSurfaceLayers(renderLayer))
+                            sourceGeometry |=
+                                    com.radiance.render.contract.RenderAbi.SOURCE_SURFACE_LAYER_BIT;
+                        int vertexCount = vertexBuffer.drawState().vertexCount();
+                        int vertexStride = vertexBuffer.drawState().format().getVertexSize();
+                        if (vertexCount < 0
+                                || vertexStride <= 0
+                                || vertexBufferInfo.size() < (long) vertexStride * vertexCount
+                                || (vertexCount > 0 && vertexBufferInfo.addr() == 0))
+                            throw new IllegalArgumentException(
+                                    "Mesh input does not cover its declared vertices");
+                        geometryTypeBB.putInt(sourceGeometry);
 
-                    String normalizedLayerName =
-                            PBRVertexConsumer.normalizeTextLayerName(renderLayer.name);
-                    String geometryGroupName =
-                            geometryGroupName(entityRenderLayer.contentName(), normalizedLayerName);
-                    geometryGroupNameBB.putLong(
-                            geometryGroupNameBaseAddr,
-                            submissionStrings.address(geometryGroupName));
-                    geometryGroupNameBaseAddr += Long.BYTES;
-
-                    geometryContentNameBB.putLong(
-                            geometryContentNameBaseAddr,
-                            submissionStrings.address(entityRenderLayer.contentName()));
-                    geometryContentNameBaseAddr += Long.BYTES;
-
-                    geometryTextureBB.putInt(geometryTextureBaseAddr, input.texture());
-                    geometryTextureBaseAddr += Integer.BYTES;
-
-                    vertexFormatBB.putInt(vertexFormatBaseAddr, input.format());
-                    vertexFormatBaseAddr += Integer.BYTES;
-
-                    indexFormatBB.putInt(indexFormatBaseAddr, input.topology());
-                    indexFormatBaseAddr += Integer.BYTES;
-
-                    vertexCountBB.putInt(vertexCountBaseAddr, input.vertexCount());
-                    vertexCountBaseAddr += Integer.BYTES;
-
-                    verticesBB.putLong(verticesBaseAddr, input.address());
-                    verticesBaseAddr += Long.BYTES;
-                    {
-                        vertexByteCountsBB.putLong(vertexByteCountsBaseAddr, input.bytes());
-                        vertexByteCountsBaseAddr += Long.BYTES;
+                        String normalizedLayerName =
+                                PBRVertexConsumer.normalizeTextLayerName(renderLayer.name);
+                        String geometryGroupName =
+                                geometryGroupName(
+                                        entityRenderLayer.contentName(), normalizedLayerName);
+                        geometryGroupNameBB.putLong(submissionStrings.address(geometryGroupName));
+                        geometryContentNameBB.putLong(
+                                submissionStrings.address(entityRenderLayer.contentName()));
+                        geometryTextureBB.putInt(geometryTextureID);
+                        vertexFormatBB.putInt(vertexFormatID);
+                        indexFormatBB.putInt(indexFormatID);
+                        vertexCountBB.putInt(vertexCount);
+                        verticesBB.putLong(vertexBufferInfo.addr());
+                        vertexByteCountsBB.putLong(vertexBufferInfo.size());
                     }
                 }
+
+                queueBuildSourcesV3(
+                        com.radiance.render.contract.RenderAbi.ENTITY_INPUT_VERSION,
+                        directEntityInput,
+                        coordinate.getValue(),
+                        normalOffset,
+                        entities,
+                        filledAddress(entityHashCodeBB),
+                        filledAddress(entityPosXBB),
+                        filledAddress(entityPosYBB),
+                        filledAddress(entityPosZBB),
+                        filledAddress(entityRayTracingFlagBB),
+                        filledAddress(entityPostRenderFlagBB),
+                        filledAddress(entityPrebuiltBLASBB),
+                        filledAddress(entityPostBB),
+                        filledAddress(entityLayerCountBB),
+                        filledAddress(geometryTypeBB),
+                        filledAddress(geometryGroupNameBB),
+                        filledAddress(geometryContentNameBB),
+                        filledAddress(geometryTextureBB),
+                        filledAddress(vertexFormatBB),
+                        filledAddress(indexFormatBB),
+                        filledAddress(vertexCountBB),
+                        filledAddress(verticesBB),
+                        layers == 0 ? 0L : filledAddress(vertexByteCountsBB),
+                        MemoryUtil.memAddressSafe(lineStylesBB),
+                        memAddress(drawColoursBB));
+                requests.consumed("native.entity.sources.v3");
             }
-
-            queueBuildSourcesV3(
-                    com.radiance.render.contract.RenderAbi.ENTITY_INPUT_VERSION,
-                    directEntityInput,
-                    coordinate.getValue(),
-                    normalOffset,
-                    entityRenderDataList.getTotalEntityCount(),
-                    entityHashCodeAddr,
-                    entityPosXAddr,
-                    entityPosYAddr,
-                    entityPosZAddr,
-                    entityRayTracingFlagAddr,
-                    entityPostRenderFlagAddr,
-                    entityPrebuiltBLASAddr,
-                    entityPostAddr,
-                    entityLayerCountAddr,
-                    geometryTypeAddr,
-                    geometryGroupNameAddr,
-                    geometryContentNameAddr,
-                    geometryTextureAddr,
-                    vertexFormatAddr,
-                    indexFormatAddr,
-                    vertexCountAddr,
-                    verticesAddr,
-                    vertexByteCountsAddr,
-                    MemoryUtil.memAddressSafe(lineStylesBB),
-                    MemoryUtil.memAddressSafe(drawColoursBB));
-            requests.consumed("native.entity.sources.v3");
         } finally {
-            if (scratch == null) {
-                freeDirectBuffer(entityHashCodeBB);
-                freeDirectBuffer(entityPosXBB);
-                freeDirectBuffer(entityPosYBB);
-                freeDirectBuffer(entityPosZBB);
-                freeDirectBuffer(entityRayTracingFlagBB);
-                freeDirectBuffer(entityPostRenderFlagBB);
-                freeDirectBuffer(entityPrebuiltBLASBB);
-                freeDirectBuffer(entityPostBB);
-                freeDirectBuffer(entityLayerCountBB);
-                freeDirectBuffer(geometryTypeBB);
-                freeDirectBuffer(geometryGroupNameBB);
-                freeDirectBuffer(geometryContentNameBB);
-                freeDirectBuffer(geometryTextureBB);
-                freeDirectBuffer(vertexFormatBB);
-                freeDirectBuffer(indexFormatBB);
-                freeDirectBuffer(vertexCountBB);
-                freeDirectBuffer(verticesBB);
-                freeDirectBuffer(vertexByteCountsBB);
-                freeDirectBuffer(lineStylesBB);
-                freeDirectBuffer(drawColoursBB);
-            } else scratch.close();
-            submissionStrings.close();
-
             if (closeAfterBuild) {
                 closeBuiltBuffers(entityRenderDataList);
                 closeStorageVertexConsumerProviders(storageVertexConsumerProviders);
             }
-        }
-    }
-
-    private static void freeDirectBuffer(ByteBuffer buffer) {
-        if (buffer != null) {
-            MemoryUtil.memFree(buffer);
         }
     }
 
@@ -4037,8 +3947,27 @@ public class EntityProxy {
 
     private record OutlinePaletteColor(int rgb, String suffix) {}
 
-    private static RenderType radiance$particleRenderType(
-            String contentName, ParticleRenderType particleRenderType) {
+    private static StorageVertexConsumerProvider particleStorage(ParticleMaterialKey key) {
+        return new StorageVertexConsumerProvider(0, key.emissionStep() / 15.0F) {
+            @Override
+            protected DrawStateSnapshot captureDrawState(RenderType layer) {
+                return VanillaParticleMaterials.captureState(layer);
+            }
+
+            @Override
+            protected VertexConsumer createQuadConsumer(
+                    ByteBufferBuilder allocator, RenderType layer) {
+                return PBRVertexConsumer.dynamicMaterial(
+                        allocator,
+                        layer,
+                        false,
+                        SurfaceMaterial.ordinaryPolicy(
+                                VanillaParticleMaterials.alphaMode(key.renderType())));
+            }
+        };
+    }
+
+    private static RenderType radiance$particleRenderType(ParticleRenderType particleRenderType) {
         if (particleRenderType == ParticleRenderType.TERRAIN_SHEET) {
             return RenderType.entityCutout(TextureAtlas.LOCATION_BLOCKS);
         }
@@ -4050,7 +3979,8 @@ public class EntityProxy {
     }
 
     private static String resolveWeatherContentName(RenderType renderLayer) {
-        ResourceLocation identifier = getTextureId(renderLayer);
+        ResourceLocation identifier =
+                com.radiance.adapter.vanilla.VanillaMaterialAdapter.textureId(renderLayer);
         if (WEATHER_RAIN_TEXTURE.equals(identifier)) {
             return WEATHER_RAIN_CONTENT;
         }
@@ -4060,21 +3990,10 @@ public class EntityProxy {
         return WEATHER_DEFAULT_CONTENT;
     }
 
-    private static ResourceLocation getTextureId(RenderType renderLayer) {
-        if (renderLayer instanceof RenderType.CompositeRenderType multiPhase) {
-            return multiPhase
-                    .state
-                    .textureState
-                    .cutoutTexture()
-                    .orElse(MissingTextureAtlasSprite.getLocation());
-        }
-        return MissingTextureAtlasSprite.getLocation();
-    }
-
     public record EntityRenderLayer(
             RenderType renderLayer,
             MeshData builtBuffer,
-            boolean reflect,
+            Constants.GeometryTypes geometryType,
             String contentName,
             com.radiance.render.contract.LineContract.LineOrigin lineOrigin,
             com.radiance.render.contract.DrawStateSnapshot drawState,
@@ -4094,7 +4013,7 @@ public class EntityProxy {
             this(
                     layer,
                     buffer,
-                    reflect,
+                    Constants.GeometryTypes.getGeometryType(layer, reflect),
                     content,
                     origin,
                     state,
@@ -4220,7 +4139,7 @@ public class EntityProxy {
 
         public void addRigidDraws(
                 java.util.Collection<com.radiance.client.vertex.RigidModelCapture.Draw> draws) {
-            rigidDraws.addAll(draws);
+            for (var draw : draws) rigidDraws.add(draw);
         }
 
         private int totalLayersCount;
@@ -4244,25 +4163,4 @@ public class EntityProxy {
      * {@code records}: {@code count} native {@code mcvr::rigid::SubmissionRecord}s; {@code groups}:
      * UTF-8 name pointers.
      */
-    public static native void queueRigidModelsV2(
-            int abiVersion,
-            int recordStride,
-            int byteCount,
-            long records,
-            int count,
-            long groups,
-            int groupCount);
-
-    public static native void queueRigidModelsV3(
-            int abiVersion,
-            int recordStride,
-            int byteCount,
-            long records,
-            int count,
-            long groups,
-            int groupCount,
-            int bindingVersion,
-            int bindingBytes,
-            long bindings,
-            int bindingCount);
 }

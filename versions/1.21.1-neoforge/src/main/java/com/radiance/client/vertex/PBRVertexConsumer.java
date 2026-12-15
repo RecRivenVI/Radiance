@@ -31,6 +31,7 @@ import com.radiance.render.contract.RenderAbi;
 import com.radiance.render.contract.SurfaceMaterial.ColorSemantics;
 import com.radiance.render.contract.SurfaceMaterial.MaterialPolicy;
 import com.radiance.render.contract.SurfaceMaterial.NormalSemantics;
+import com.radiance.render.contract.TextureHandle;
 import java.nio.ByteOrder;
 import java.util.stream.Collectors;
 import net.minecraft.client.Minecraft;
@@ -47,6 +48,7 @@ import org.lwjgl.system.MemoryUtil;
 
 public class PBRVertexConsumer implements VertexConsumer {
     StorageVertexConsumerProvider allocatorOwner;
+    com.radiance.render.contract.DrawStateSnapshot sealedState;
     StorageVertexConsumerProvider particleOwner;
     StorageVertexConsumerProvider rigidOwner;
     RenderType rigidLayer;
@@ -147,16 +149,6 @@ public class PBRVertexConsumer implements VertexConsumer {
                 PBRVertexFormats.PBR_TRIANGLE,
                 renderLayer,
                 ordinaryPolicy(getAlphaMode(renderLayer)));
-    }
-
-    protected PBRVertexConsumer(
-            ByteBufferBuilder allocator, RenderType renderLayer, int alphaMode) {
-        this(
-                allocator,
-                VertexFormat.Mode.QUADS,
-                PBRVertexFormats.PBR_TRIANGLE,
-                renderLayer,
-                ordinaryPolicy(alphaMode));
     }
 
     /**
@@ -642,7 +634,7 @@ public class PBRVertexConsumer implements VertexConsumer {
 
     @Override
     public VertexConsumer setUv2(int u, int v) {
-        if (!com.radiance.client.render.RasterPreviewScope.active()) u = v = 0;
+        if (!com.radiance.api.render.RasterPreviewScope.active()) u = v = 0;
         writeMode(PBR_USE_LIGHT, 1, RenderAbi.COMPACT_LIGHT_SHIFT, 1);
 
         long p = beginElement(PBR_LIGHT_UV);
@@ -698,7 +690,7 @@ public class PBRVertexConsumer implements VertexConsumer {
         private final int glintMode;
         private int glintTextureID;
         private final RenderType sourceLayer;
-        private final com.radiance.client.texture.TextureTasks.Owner textureOwner;
+        private final TextureHandle textureOwner;
 
         public PBRVertexConsumer delegate() {
             return delegate;
@@ -708,7 +700,7 @@ public class PBRVertexConsumer implements VertexConsumer {
             return sourceLayer;
         }
 
-        public com.radiance.client.texture.TextureTasks.Owner textureOwner() {
+        public TextureHandle textureOwner() {
             return textureOwner;
         }
 

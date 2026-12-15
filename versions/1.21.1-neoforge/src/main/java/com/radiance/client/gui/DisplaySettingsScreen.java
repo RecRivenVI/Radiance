@@ -26,7 +26,7 @@ public final class DisplaySettingsScreen extends Screen {
                 Options.displayPeakNits,
                 Options.bloomEnabled,
                 Options.bloomStrength,
-                true);
+                false);
     }
 
     private void slider(String key, int min, int max, int value, int y, IntConsumer accept) {
@@ -121,6 +121,12 @@ public final class DisplaySettingsScreen extends Screen {
                 Button.builder(Component.translatable("gui.done"), button -> onClose())
                         .bounds(width / 2 - 100, height - 28, 200, 20)
                         .build());
+    }
+
+    @Override
+    public void removed() {
+        Options.overwriteConfig();
+        super.removed();
     }
 
     @Override

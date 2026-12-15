@@ -98,8 +98,7 @@ void SecondaryPathStage::record(const StageFrameContext &frame, const WorldResou
 
     const uint32_t slot = frame.frameIndex;
     const auto &sbt = pass_.sbts.at(slot);
-    scene->setupHitGroupSbt(pass_.hitGroupNameToIndex, pass_.fallbackHitGroupIndex, pass_.shadowHitGroupIndex,
-                            pass_.hitGroupLayouts.at(slot), cmd, nullptr, sbt, "secondary_path");
+    scene->observeStaticHitSbt();
     cmd->bindDescriptorTable(frame.descriptorTable, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR)
         ->bindRTPipeline(pass_.pipeline);
     const auto outputWriteMask = resources.outputWriteMask();
@@ -108,9 +107,7 @@ void SecondaryPathStage::record(const StageFrameContext &frame, const WorldResou
     cmd->raytracingIndirect(*sbt, resources.secondaryWorkBuffer()->bufferAddress() + sizeof(uint32_t));
 }
 
-void SecondaryPathStage::releaseWorldScene() {
-    for (auto &layout : pass_.hitGroupLayouts) layout.reset();
-}
+void SecondaryPathStage::releaseWorldScene() {}
 
 void SecondaryPathStage::preClose() {
     pass_ = {};

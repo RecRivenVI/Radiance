@@ -98,12 +98,12 @@ void main() {
     loadTriangle(geometryBufferIndex, gl_PrimitiveID, i0, i1, i2, p0, p1, p2, m0, m1, m2);
     if (!selectMainSurfaceLayer(mainRay,geometryBufferIndex,gl_PrimitiveID,
         vec3(1.0-attribs.x-attribs.y,attribs),gl_HitKindEXT==gl_HitKindFrontFacingTriangleEXT,
-        gl_WorldRayOriginEXT,gl_WorldRayDirectionEXT,worldUBO.seed,gl_HitTEXT,
-        mat3(gl_ObjectToWorldEXT),p0,p1,p2,m0,m1,m2)) { raySetStop(mainRay, true); return; }
+        sceneCameraPosition(gl_WorldRayOriginEXT, worldUBO),gl_WorldRayDirectionEXT,worldUBO.seed,gl_HitTEXT,
+        mat3(sceneCameraPose(gl_ObjectToWorldEXT, worldUBO)),p0,p1,p2,m0,m1,m2)) { raySetStop(mainRay, true); return; }
 
 
     vec3 baryCoords = vec3(1.0 - (attribs.x + attribs.y), attribs.x, attribs.y);
-    vec3 worldPos = gl_WorldRayOriginEXT + gl_WorldRayDirectionEXT * gl_HitTEXT;
+    vec3 worldPos = sceneCameraPosition(gl_WorldRayOriginEXT, worldUBO) + gl_WorldRayDirectionEXT * gl_HitTEXT;
     uint coordinate = getCoordinate(m0.packedData);
     vec3 normal = baryCoords.x * m0.norm + baryCoords.y * m1.norm + baryCoords.z * m2.norm;
     if (coordinate == 1) {
@@ -143,7 +143,7 @@ void main() {
         float coneRadiusWorld = mainRay.coneWidth + gl_HitTEXT * mainRay.coneSpread;
         vec3 dposdu, dposdv;
         computedposduDv(p0.pos, p1.pos, p2.pos, m0.textureUV, m1.textureUV, m2.textureUV, dposdu, dposdv);
-        lod = lodWithObjectCone(textures[nonuniformEXT(textureID)], coneRadiusWorld, mat3(gl_ObjectToWorldEXT),
+        lod = lodWithObjectCone(textures[nonuniformEXT(textureID)], coneRadiusWorld, mat3(sceneCameraPose(gl_ObjectToWorldEXT, worldUBO)),
             p0.pos, p1.pos, p2.pos, m0.textureUV, m1.textureUV, m2.textureUV);
         albedoValue = sampleMaterialTexture(m0, textures[nonuniformEXT(textureID)], textureUV, lod, false);
         float surfaceAlpha = colorLayerMix ? albedoValue.a : albedoValue.a * colorLayerValue.a;

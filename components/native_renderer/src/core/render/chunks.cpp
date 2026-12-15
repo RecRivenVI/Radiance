@@ -9,6 +9,7 @@
 #include "core/render/compact_material.hpp"
 #include "core/render/material_palette.hpp"
 #include "core/render/chunks.hpp"
+#include "core/render/geometry_partitions.hpp"
 #include "core/diagnostics/scene_replay.hpp"
 #include "core/render/medium_contact_mesh.hpp"
 #include "core/render/chunk_build_submission.hpp"
@@ -20,6 +21,7 @@
 #include "core/render/render_framework.hpp"
 #include "core/render/renderer.hpp"
 #include "core/vulkan/buffer_arena.hpp"
+#include "core/vulkan/staging_ring.hpp"
 #include "core/vulkan/vertex.hpp"
 
 #include <algorithm>
@@ -128,8 +130,15 @@ uint64_t elapsedNs(std::chrono::steady_clock::time_point start) {
 // Diagnostics only (RADIANCE_CHUNK_CENSUS=1): weak references to every device buffer a chunk batch
 // creates, with the section and version it was built for, so the census can find memory that
 // outlives both its published slot and its build batch.
+template <class Chunk>
+std::array<vk::DeviceBufferArena::Slice, 4> chunkStorage(const Chunk &chunk) {
+    return {chunk.indexBuffer, chunk.positionBuffer, chunk.materialBuffer,
+            vk::DeviceBufferArena::Slice{chunk.lightBuffer, 0, chunk.lightBuffer ? chunk.lightBuffer->size() : 0}};
+}
+
 struct TrackedChunkBuffer {
     std::weak_ptr<vk::DeviceLocalBuffer> buffer;
+    VkDeviceSize offset, size;
     int64_t id, version;
 };
 const bool chunkCensusEnabled = [] {
@@ -139,10 +148,10 @@ const bool chunkCensusEnabled = [] {
 std::mutex trackedChunkBuffersMutex;
 std::vector<TrackedChunkBuffer> trackedChunkBuffers;
 
-void trackChunkBuffer(const std::shared_ptr<vk::DeviceLocalBuffer> &buffer, int64_t id, int64_t version) {
-    if (!chunkCensusEnabled || !buffer) return;
+void trackChunkBuffer(const vk::DeviceBufferArena::Slice &slice, int64_t id, int64_t version) {
+    if (!chunkCensusEnabled || !slice) return;
     std::lock_guard lock(trackedChunkBuffersMutex);
-    trackedChunkBuffers.push_back({buffer, id, version});
+    trackedChunkBuffers.push_back({slice.buffer, slice.offset, slice.size, id, version});
 }
 } // namespace
 
@@ -220,9 +229,9 @@ static void clipUvTriangleToRect(const std::array<glm::vec2, 3> &triangle,
 }
 
 static void releaseChunkBuildDataStaging(const std::shared_ptr<ChunkBuildData> &chunkBuildData) {
-    if (chunkBuildData->indexBuffer != nullptr) { chunkBuildData->indexBuffer->releaseStaging(); }
-    if (chunkBuildData->positionBuffer != nullptr) { chunkBuildData->positionBuffer->releaseStaging(); }
-    if (chunkBuildData->materialBuffer != nullptr) { chunkBuildData->materialBuffer->releaseStaging(); }
+    if (chunkBuildData->indexBuffer.buffer != nullptr) { chunkBuildData->indexBuffer->releaseStaging(); }
+    if (chunkBuildData->positionBuffer.buffer != nullptr) { chunkBuildData->positionBuffer->releaseStaging(); }
+    if (chunkBuildData->materialBuffer.buffer != nullptr) { chunkBuildData->materialBuffer->releaseStaging(); }
     if (chunkBuildData->lightBuffer != nullptr) { chunkBuildData->lightBuffer->releaseStaging(); }
 }
 
@@ -402,9 +411,9 @@ ChunkBuildData::ChunkBuildData(int64_t id,
       indexBufferAddresses(),
       positionBufferAddresses(),
       materialBufferAddresses(),
-      indexBuffer(nullptr),
-      positionBuffer(nullptr),
-      materialBuffer(nullptr),
+      indexBuffer(),
+      positionBuffer(),
+      materialBuffer(),
       blas(nullptr),
       lightInfos(),
       lightBuffer(nullptr),
@@ -441,6 +450,10 @@ ChunkBuildData::ChunkBuildData(int64_t id,
     };
     const bool splitStatic = staticBlas && slotGeneration == 0;
     if (!splitStatic) {
+        blasPartitions.clear();
+        for (const auto &part : mcvr::modelPartitions(geometryGroupNames, mcvr::hitgroups::builtinRole))
+            blasPartitions.push_back({nullptr, part.firstGeometry, part.geometryCount,
+                                      uint8_t(mcvr::chunkGeometry::ChunkTraversalBucket::nonOpaque)});
         prepareMediumMesh(mediumSheetPairs);
         return;
     }
@@ -544,24 +557,11 @@ ChunkBuildData::ChunkBuildData(int64_t id,
         reorderedSheetPairs.push_back(std::move(expandedSheetPairs[g]));
     };
 
-    if (needsSplit) {
-        for (uint8_t b = 0; b < 4; ++b) {
-            const uint32_t first = static_cast<uint32_t>(reorderedVertices.size());
-            for (size_t g = 0; g < totalGeometries; ++g) {
-                if (expandedBuckets[g] == b) appendExpanded(g);
-            }
-            const uint32_t count = static_cast<uint32_t>(reorderedVertices.size()) - first;
-            if (count > 0) blasPartitions.push_back({nullptr, first, count, b});
-        }
-    } else if (totalGeometries > 0) {
-        for (size_t g = 0; g < totalGeometries; ++g) appendExpanded(g);
-        bool singleOpaqueBucket = mcvr::chunkGeometry::isOpaqueBucket(
-            static_cast<mcvr::chunkGeometry::ChunkTraversalBucket>(expandedBuckets[0]));
-        for (size_t g = 1; singleOpaqueBucket && g < totalGeometries; ++g)
-            singleOpaqueBucket = expandedBuckets[g] == expandedBuckets[0];
-        const uint8_t singleBucket =
-            singleOpaqueBucket ? expandedBuckets[0] : uint8_t(mcvr::chunkGeometry::ChunkTraversalBucket::nonOpaque);
-        blasPartitions.push_back({nullptr, 0u, static_cast<uint32_t>(totalGeometries), singleBucket});
+    const auto partitions =
+        mcvr::chunkGeometry::partition(expandedBuckets, expandedNames, needsSplit, mcvr::hitgroups::builtinRole);
+    for (const auto &part : partitions.ranges) {
+        for (uint32_t i = part.first; i < part.first + part.count; ++i) appendExpanded(partitions.order[i]);
+        blasPartitions.push_back({nullptr, part.first, part.count, part.bucket});
     }
 
     this->geometryCount = static_cast<uint32_t>(reorderedVertices.size());
@@ -791,7 +791,7 @@ void ChunkBuildDataBatch::build(bool compact, mcvr::ChunkBufferArenas *arenas) {
 
     for (auto &data : batchData) {
         if (data == nullptr) { continue; }
-        data->buildLightBuffer(vma, device, true);
+        data->buildLightBuffer(vma, device, false);
     }
 
     std::vector<std::vector<mcvr::chunkGeometry::Geometry>> geometryCounts(batchData.size());
@@ -813,9 +813,9 @@ void ChunkBuildDataBatch::build(bool compact, mcvr::ChunkBufferArenas *arenas) {
             data->indexBufferAddresses.clear();
             data->positionBufferAddresses.clear();
             data->materialBufferAddresses.clear();
-            data->indexBuffer = nullptr;
-            data->positionBuffer = nullptr;
-            data->materialBuffer = nullptr;
+            data->indexBuffer = {};
+            data->positionBuffer = {};
+            data->materialBuffer = {};
             data->blas = nullptr;
             data->blasPartitions.clear();
         }
@@ -849,9 +849,8 @@ void ChunkBuildDataBatch::build(bool compact, mcvr::ChunkBufferArenas *arenas) {
         chunkPerformance.materialPackCpuNs.fetch_add(elapsedNs(materialPackStarted), std::memory_order_relaxed);
     }
 
-    // One staging allocation per batch, released with the batch after its fence completes.
-    geometryStaging = vk::HostVisibleBuffer::create(
-        vma, device, mcvr::chunkGeometry::allocationBytes(layout.stagingBytes), VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+    geometryStaging = vma->allocateStaging(mcvr::chunkGeometry::allocationBytes(layout.stagingBytes),
+                                           vk::StagingQueueScope::secondary());
     auto *staging = static_cast<std::byte *>(geometryStaging->mappedPtr());
     auto stage = [&](uint64_t offset, const void *source, uint64_t bytes) {
         if (bytes != 0) { std::memcpy(staging + offset, source, bytes); }
@@ -888,7 +887,7 @@ void ChunkBuildDataBatch::build(bool compact, mcvr::ChunkBufferArenas *arenas) {
             }
         }
     }
-    geometryStaging->flush();
+    geometryStaging->flush(geometryStaging->size());
 
     blasBatchBuilder = vk::BLASBatchBuilder::create();
     struct BuiltPartitionRef {
@@ -911,9 +910,9 @@ void ChunkBuildDataBatch::build(bool compact, mcvr::ChunkBufferArenas *arenas) {
         data->materialBufferAddresses.reserve(data->geometryCount);
 
         if (data->geometryCount == 0) {
-            data->indexBuffer = nullptr;
-            data->positionBuffer = nullptr;
-            data->materialBuffer = nullptr;
+            data->indexBuffer = {};
+            data->positionBuffer = {};
+            data->materialBuffer = {};
             data->blas = nullptr;
             data->blasPartitions.clear();
             continue;
@@ -922,10 +921,9 @@ void ChunkBuildDataBatch::build(bool compact, mcvr::ChunkBufferArenas *arenas) {
         auto createStream = [&](const mcvr::chunkGeometry::Copy &copy, VkBufferUsageFlags usage,
                                 vk::DeviceBufferArena *arena) {
             const auto length = mcvr::chunkGeometry::allocationBytes(copy.bytes);
-            auto slice =
-                arena ?
-                    arena->allocate(length) :
-                    vk::DeviceBufferArena::Slice{vk::DeviceLocalBuffer::create(vma, device, false, length, usage), 0};
+            auto slice = arena ? arena->allocate(length) :
+                                 vk::DeviceBufferArena::Slice{
+                                     vk::DeviceLocalBuffer::create(vma, device, false, length, usage), 0, length};
             if (copy.bytes != 0) {
                 geometryUploads.push_back({slice.buffer, copy.stagingOffset, copy.bytes, slice.offset});
             }
@@ -937,9 +935,9 @@ void ChunkBuildDataBatch::build(bool compact, mcvr::ChunkBufferArenas *arenas) {
                                             arenas ? &arenas->positions : nullptr);
         const auto materials = createStream(chunk.materials, mcvr::ChunkBufferArenas::materialUsage,
                                             arenas ? &arenas->materials : nullptr);
-        data->indexBuffer = indices.buffer;
-        data->positionBuffer = positions.buffer;
-        data->materialBuffer = materials.buffer;
+        data->indexBuffer = indices;
+        data->positionBuffer = positions;
+        data->materialBuffer = materials;
 
         if (data->blasPartitions.empty() && data->geometryCount > 0)
             data->blasPartitions.push_back(
@@ -1010,11 +1008,11 @@ void ChunkBuildDataBatch::build(bool compact, mcvr::ChunkBufferArenas *arenas) {
     if (chunkCensusEnabled) {
         for (const auto &data : batchData) {
             if (data == nullptr) continue;
-            for (const auto &buffer :
-                 {data->indexBuffer, data->positionBuffer, data->materialBuffer, data->lightBuffer})
-                trackChunkBuffer(buffer, data->id, data->version);
+            for (const auto &buffer : chunkStorage(*data)) trackChunkBuffer(buffer, data->id, data->version);
             for (const auto &part : data->blasPartitions)
-                if (part.blas) trackChunkBuffer(part.blas->blasBuffer(), data->id, data->version);
+                if (part.blas)
+                    trackChunkBuffer({part.blas->blasBuffer(), part.blas->storageOffset(), part.blas->storageBytes()},
+                                     data->id, data->version);
         }
     }
     // After staging and AS descriptors exist, no GPU command references these
@@ -1112,8 +1110,13 @@ ChunkBuildScheduler::ChunkBuildScheduler(mcvr::chunkInput::Queue &queuedIndex,
 
     bufferArenas_ = std::make_unique<mcvr::ChunkBufferArenas>(framework->vma(), device, true);
 
-    useSecondaryQueue_ = physicalDevice->hasSecondaryQueue() &&
+    const auto *singleQueue = std::getenv("RADIANCE_CHUNK_SINGLE_QUEUE");
+    const bool forceSingleQueue = singleQueue && std::string_view(singleQueue) == "1";
+    useSecondaryQueue_ = !forceSingleQueue && physicalDevice->hasSecondaryQueue() &&
                          physicalDevice->mainQueueIndex() == physicalDevice->secondaryQueueIndex();
+    mcvr::log::info("ChunkBuildScheduler")
+        << "secondary=" << useSecondaryQueue_ << " forced-single=" << forceSingleQueue << "; timeline completion"
+        << std::endl;
     const auto family = useSecondaryQueue_ ? physicalDevice->secondaryQueueIndex() : physicalDevice->mainQueueIndex();
     commandPool_ = vk::CommandPool::create(physicalDevice, device, family);
     const auto *budgetOption = std::getenv("RADIANCE_GPU_BUILD_BUDGET");
@@ -1150,20 +1153,30 @@ void ChunkBuildScheduler::notifyWork() {
     worker_.notify();
 }
 
+mcvr::ChunkBuildWorker::Pause ChunkBuildScheduler::pauseWorker() {
+    return worker_.pause();
+}
+
 VkResult ChunkBuildScheduler::compactBatch(ChunkBuildDataBatch &batch,
                                            const std::shared_ptr<vk::CommandBuffer> &commands,
-                                           const std::shared_ptr<vk::Fence> &fence) {
+                                           const std::shared_ptr<vk::Fence> &fence,
+                                           uint32_t maximum) {
     mcvr::diag::AllocTraceTagScope allocationTag("Chunk BLAS compaction");
     auto framework = Renderer::instance().framework();
     auto device = framework->device();
-    uint32_t count = 0;
-    for (const auto &data : batch.batchData) {
-        if (data->slotGeneration != 0) continue;
-        for (const auto &part : data->blasPartitions)
-            if (part.blas) ++count;
+    if (batch.compactionQueries) {
+        uint32_t count = 0;
+        for (const auto &data : batch.batchData) {
+            if (data->slotGeneration != 0) continue;
+            for (const auto &part : data->blasPartitions)
+                if (part.blas) ++count;
+        }
+        batch.compactionSizes = batch.compactionQueries->read(count);
+        batch.compactionQueries.reset();
     }
-    const auto sizes = batch.compactionQueries->read(count);
-    batch.compactionQueries.reset();
+    const auto &sizes = batch.compactionSizes;
+    batch.compactionUnits = 0;
+    batch.profileCollected = false;
     // The build fence has completed. Hold only resources read by the copy.
     batch.blasBatchBuilder.reset();
     batch.geometryStaging.reset();
@@ -1179,47 +1192,52 @@ VkResult ChunkBuildScheduler::compactBatch(ChunkBuildDataBatch &batch,
     auto *arena = bufferArenas_ ? &bufferArenas_->compactedStructures : nullptr;
     size_t index = 0;
     uint64_t savedBytes = 0;
+    const auto previousCompacted = batch.compactionSources.size();
     batch.compactionSources.reserve(sizes.size());
     for (const auto &data : batch.batchData) {
         if (data->slotGeneration != 0) continue;
         for (auto &part : data->blasPartitions) {
             if (!part.blas) continue;
-            const auto size = sizes[index++];
+            const auto current = index++;
+            if (current < batch.compactionCursor || batch.compactionUnits >= maximum) continue;
+            batch.compactionCursor = current + 1;
+            ++batch.compactionUnits;
+            const auto size = sizes[current];
             const auto originalBytes = part.blas->storageBytes();
             if (!size || size >= originalBytes) continue;
             auto compacted = part.blas->recordCompaction(framework->vma(), commands, size, arena);
             batch.compactionSources.push_back(std::exchange(part.blas, std::move(compacted)));
             part.blasAddress = part.blas ? part.blas->blasDeviceAddress() : 0;
             savedBytes += originalBytes - size;
-            if (chunkCensusEnabled) trackChunkBuffer(part.blas->blasBuffer(), data->id, data->version);
+            if (chunkCensusEnabled)
+                trackChunkBuffer({part.blas->blasBuffer(), part.blas->storageOffset(), part.blas->storageBytes()},
+                                 data->id, data->version);
         }
         if (!data->blasPartitions.empty()) data->blas = data->blasPartitions.front().blas;
     }
     device->checkpoint(commands->vkCommandBuffer(), "chunk.BLAS.compact");
     if (buildTimestamps_) buildTimestamps_->end(commands->vkCommandBuffer(), fence->vkFence());
     commands->end();
-    // Only the final queue submission signals publication. The primary queue
-    // never sees the uncompacted address or races the copy.
-    batch.readySemaphore = vk::Semaphore::create(device);
+    // Each prefix completes on the queue timeline. Publication remains held
+    // until every partition has completed its final copy.
     VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     submit.commandBufferCount = 1;
     submit.pCommandBuffers = &commands->vkCommandBuffer();
-    submit.signalSemaphoreCount = 1;
-    submit.pSignalSemaphores = &batch.readySemaphore->vkSemaphore();
     auto result = vkResetFences(device->vkDevice(), 1, &fence->vkFence());
     if (result != VK_SUCCESS) return result;
-    std::lock_guard queue(device->secondaryQueueMutex());
-    result = vkQueueSubmit(device->secondaryQueue(), 1, &submit, fence->vkFence());
+    const auto queue = useSecondaryQueue_ ? device->secondaryQueue() : device->mainVkQueue();
+    result = device->submit(queue, 1, &submit, fence->vkFence(), &batch.completionValue);
     profileBatch(batch, "chunk.batch.compaction-submit", mcvr::profile::enabled() ? mcvr::profile::now() : 0);
-    profileBatch(batch, "chunk.batch.signal-binary", (uint64_t)batch.readySemaphore->vkSemaphore());
+    profileBatch(batch, "chunk.batch.signal-timeline", batch.completionValue);
     if (result == VK_SUCCESS && chunkPerformanceEnabled) {
-        chunkPerformance.compactedSections.fetch_add(batch.compactionSources.size(), std::memory_order_relaxed);
+        chunkPerformance.compactedSections.fetch_add(batch.compactionSources.size() - previousCompacted,
+                                                     std::memory_order_relaxed);
         chunkPerformance.compactedBytes.fetch_add(savedBytes, std::memory_order_relaxed);
     }
     return result;
 }
 
-void ChunkBuildScheduler::pollBatches(bool wait) {
+void ChunkBuildScheduler::pollBatches(bool wait, bool allowCompaction) {
     auto framework = Renderer::instance().framework();
     auto device = framework->device();
     std::lock_guard pipeline(pipelineMutex_);
@@ -1227,8 +1245,8 @@ void ChunkBuildScheduler::pollBatches(bool wait) {
     auto commands = buildingCommandBuffers_.begin();
     auto batch = buildingBatches_.begin();
     while (fence != buildingFences_.end()) {
-        const VkResult result =
-            vkWaitForFences(device->vkDevice(), 1, &(*fence)->vkFence(), true, wait ? UINT64_MAX : 0);
+        const auto queue = useSecondaryQueue_ ? device->secondaryQueue() : device->mainVkQueue();
+        const VkResult result = device->waitSubmission(queue, (*batch)->completionValue, wait ? UINT64_MAX : 0);
         if (result == VK_TIMEOUT || result == VK_NOT_READY) {
             ++fence;
             ++commands;
@@ -1239,19 +1257,54 @@ void ChunkBuildScheduler::pollBatches(bool wait) {
             framework->recordFailure(result, "vkWaitForFences(chunk worker)");
             return;
         }
+        // Timeline completion covers every command. The pool fence may finish signaling
+        // just after that signal operation, so settle it before resetting/reusing the fence.
+        const auto fenceResult = vkWaitForFences(device->vkDevice(), 1, &(*fence)->vkFence(), VK_TRUE, UINT64_MAX);
+        if (fenceResult != VK_SUCCESS) {
+            framework->recordFailure(fenceResult, "settle chunk pool fence after timeline");
+            return;
+        }
         mcvr::diagnostics::device_loss::note("chunk-fence-completed", result, 0, 0,
                                              (uint64_t)(*commands)->vkCommandBuffer(), (uint64_t)(*fence)->vkFence());
-        if ((*batch)->compactionQueries) {
+        const bool copying = !(*batch)->compactionSizes.empty();
+        using Work = mcvr::chunkScheduling::FrameGpuBudget::Work;
+        if (!(*batch)->profileCollected) {
             if (buildTimestamps_) {
-                if (const auto built = buildTimestamps_->collect((*fence)->vkFence(), (*batch)->profileBatchId)) {
-                    (*batch)->buildGpuNs = static_cast<int64_t>(*built);
+                const auto elapsed = buildTimestamps_->collect((*fence)->vkFence(), (*batch)->profileBatchId, copying);
+                if (!elapsed) {
+                    ++fence;
+                    ++commands;
+                    ++batch;
+                    continue;
+                }
+                if ((*batch)->reservedGpuNs) {
+                    gpuBudget_.beginFrame(gpuBudgetFrame_.load(std::memory_order_relaxed));
+                    gpuBudget_.complete((*batch)->reservedGpuNs, *elapsed,
+                                        copying ? (*batch)->compactionUnits : (*batch)->batchData.size(),
+                                        copying ? Work::compaction : Work::build);
                 }
             }
-            const auto compact = compactBatch(**batch, *commands, *fence);
+            (*batch)->reservedGpuNs = 0;
+            (*batch)->profileCollected = true;
+        }
+        if ((*batch)->compactionQueries || (copying && (*batch)->compactionCursor < (*batch)->compactionSizes.size())) {
+            const bool budgeted = !wait && !useSecondaryQueue_ && gpuBudgetFrame_.load(std::memory_order_relaxed);
+            const auto maximum =
+                budgeted ? gpuBudget_.admissionLimit(UINT32_MAX, (*batch)->interactive, Work::compaction) : UINT32_MAX;
+            if (!allowCompaction || maximum == 0) {
+                ++fence;
+                ++commands;
+                ++batch;
+                continue;
+            }
+            const auto compact = compactBatch(**batch, *commands, *fence, maximum);
             if (compact != VK_SUCCESS) {
-                framework->recordFailure(compact, "submit compacted chunk BLAS");
+                framework->recordFailure(compact, "submit compacted chunk BLAS prefix");
                 return;
             }
+            if (budgeted)
+                (*batch)->reservedGpuNs =
+                    gpuBudget_.charge((*batch)->compactionUnits, (*batch)->interactive, Work::compaction);
             if (!wait) {
                 ++fence;
                 ++commands;
@@ -1263,15 +1316,6 @@ void ChunkBuildScheduler::pollBatches(bool wait) {
             ++chunkPerformance.batchCompleteCount;
             if ((*batch)->submittedAt.time_since_epoch().count())
                 chunkPerformance.batchQueueGpuWallNs += elapsedNs((*batch)->submittedAt);
-        }
-        if (buildTimestamps_) {
-            const auto elapsed =
-                buildTimestamps_->collect((*fence)->vkFence(), (*batch)->profileBatchId, (*batch)->buildGpuNs > 0);
-            const int64_t totalGpuNs = (*batch)->buildGpuNs + (elapsed ? static_cast<int64_t>(*elapsed) : 0);
-            if ((elapsed || (*batch)->buildGpuNs > 0) && (*batch)->reservedGpuNs) {
-                gpuBudget_.beginFrame(gpuBudgetFrame_.load(std::memory_order_relaxed));
-                gpuBudget_.complete((*batch)->reservedGpuNs, totalGpuNs, (*batch)->batchData.size());
-            }
         }
         for (const auto &data : (*batch)->batchData) {
             noteFlow(Flow::complete);
@@ -1338,32 +1382,35 @@ void ChunkBuildScheduler::publishCompleted(FrameworkContext *context, bool drain
     if (ready.empty()) return;
     auto framework = Renderer::instance().framework();
     auto device = framework->device();
-    std::vector<VkSemaphore> semaphores;
+    uint64_t completedValue = 0;
     for (const auto &entry : ready) {
         profileBatch(*entry.batch, "chunk.batch.publish", mcvr::profile::enabled() ? mcvr::profile::now() : 0);
-        if (entry.batch->readySemaphore)
-            profileBatch(*entry.batch, "chunk.batch.publish-binary",
-                         (uint64_t)entry.batch->readySemaphore->vkSemaphore());
+        profileBatch(*entry.batch, "chunk.batch.publish-timeline", entry.batch->completionValue);
         framework->frameResourceRetainer().retainAsync(entry.batch);
-        if (entry.batch->readySemaphore) {
-            if (context != nullptr) {
-                context->pendingChunkSemaphores.push_back(entry.batch->readySemaphore);
-            } else {
-                semaphores.push_back(entry.batch->readySemaphore->vkSemaphore());
-            }
-        }
+        completedValue = std::max(completedValue, entry.batch->completionValue);
     }
-    if (!semaphores.empty()) {
-        // Drain/shutdown path without an active recording context consumes the semaphore directly.
-        std::vector<VkPipelineStageFlags> stages(semaphores.size(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
-        VkSubmitInfo wait{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-        wait.waitSemaphoreCount = uint32_t(semaphores.size());
-        wait.pWaitSemaphores = semaphores.data();
-        wait.pWaitDstStageMask = stages.data();
-        auto result = vkQueueSubmit(device->mainVkQueue(), 1, &wait, VK_NULL_HANDLE);
-        if (result != VK_SUCCESS) {
-            framework->recordFailure(result, "vkQueueSubmit(chunk publication wait)");
-            return;
+    if (completedValue) {
+        const auto buildQueue = useSecondaryQueue_ ? device->secondaryQueue() : device->mainVkQueue();
+        const auto semaphore = device->submissionTimeline(buildQueue);
+        if (context) {
+            context->pendingChunkWaits.push_back({semaphore, completedValue});
+        } else {
+            constexpr VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
+                                                   VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
+                                                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+            const VkTimelineSemaphoreSubmitInfo value{.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+                                                      .waitSemaphoreValueCount = 1,
+                                                      .pWaitSemaphoreValues = &completedValue};
+            const VkSubmitInfo wait{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                                    .pNext = &value,
+                                    .waitSemaphoreCount = 1,
+                                    .pWaitSemaphores = &semaphore,
+                                    .pWaitDstStageMask = &stage};
+            const auto result = device->submit(device->mainVkQueue(), 1, &wait, VK_NULL_HANDLE);
+            if (result != VK_SUCCESS) {
+                framework->recordFailure(result, "submit chunk publication timeline wait");
+                return;
+            }
         }
     }
     std::unique_lock<std::recursive_mutex> lock(mutex_);
@@ -1383,7 +1430,7 @@ void ChunkBuildScheduler::publishCompleted(FrameworkContext *context, bool drain
 }
 
 void ChunkBuildScheduler::tryCheckBatchesFinish(FrameworkContext *context) {
-    if (!useSecondaryQueue_) pollBatches(false);
+    if (!useSecondaryQueue_) pollBatches(false, false);
     publishCompleted(context, false);
 }
 
@@ -1431,9 +1478,9 @@ void ChunkBuildScheduler::tryScheduleBatches(uint32_t maxBatchSize, uint64_t rec
             auto &data = chunkBuildDatas_[id];
             if (!data || !chunk->hasCustomTransform) continue;
             const auto *pose = chunk->space ?
-                                   (chunk->retiredSpace                    ? &*chunk->retiredSpace :
-                                    world->spaces().contains(chunk->space) ? &world->spaces().at(chunk->space) :
-                                                                             nullptr) :
+                                   (chunk->retiredSpace                        ? &*chunk->retiredSpace :
+                                    world->spaceState().contains(chunk->space) ? &world->spaceState().at(chunk->space) :
+                                                                                 nullptr) :
                                    nullptr;
             if (chunk->space && !pose) {
                 data->schedulingPosition.reset();
@@ -1455,23 +1502,36 @@ void ChunkBuildScheduler::tryScheduleBatches(uint32_t maxBatchSize, uint64_t rec
                                 queuedIndex_.size());
         wakeWorker = moved && !queuedIndex_.empty();
     }
-    if (!useSecondaryQueue_) {
-        scheduleBatches(maxBatchSize);
-        return;
-    }
+    if (!useSecondaryQueue_) return;
     auto framework = Renderer::instance().framework();
     if (!worker_.running())
         worker_.start(
-            [this, framework](std::stop_token stop) {
+            [this, framework](std::stop_token stop) -> mcvr::ChunkBuildWorker::Result {
                 if (!framework->isRunning()) return mcvr::ChunkBuildWorker::State::stop;
                 mcvr::failure::throwIfFatal();
                 pollBatches(false);
                 if (stop.stop_requested()) return mcvr::ChunkBuildWorker::State::stop;
                 mcvr::failure::throwIfFatal();
                 scheduleBatches(chunkBuildingBatchSize_);
+                uint64_t submitted = 0;
+                {
+                    std::lock_guard pipeline(pipelineMutex_);
+                    if (!buildingBatches_.empty()) submitted = buildingBatches_.front()->completionValue;
+                }
+                if (submitted) {
+                    const auto result =
+                        framework->device()->waitSubmission(framework->device()->secondaryQueue(), submitted);
+                    if (result != VK_SUCCESS) {
+                        framework->recordFailure(result, "wait background chunk timeline");
+                        return mcvr::ChunkBuildWorker::State::stop;
+                    }
+                    return mcvr::ChunkBuildWorker::State::busy;
+                }
                 std::lock_guard lock(mutex_);
-                return selectedCount_.load() || !queuedIndex_.empty() ? mcvr::ChunkBuildWorker::State::busy :
-                                                                        mcvr::ChunkBuildWorker::State::idle;
+                if (!queuedIndex_.empty())
+                    return {mcvr::ChunkBuildWorker::State::idle,
+                            mcvr::chunkScheduling::Clock::now() + mcvr::chunkScheduling::backgroundWait};
+                return mcvr::ChunkBuildWorker::State::idle;
             },
             [framework](std::exception_ptr failure) noexcept {
                 try {
@@ -1488,7 +1548,17 @@ void ChunkBuildScheduler::tryScheduleBatches(uint32_t maxBatchSize, uint64_t rec
                     framework->recordFailure(VK_ERROR_UNKNOWN, "chunk worker");
                 }
             });
-    if (wakeWorker) notifyWork();
+    if (wakeWorker || recordingFrame) notifyWork();
+}
+
+void ChunkBuildScheduler::finishFrame(uint64_t frame) {
+    if (useSecondaryQueue_) return;
+    if (gpuBudgetEnabled_ && buildTimestamps_) {
+        gpuBudgetFrame_.store(frame, std::memory_order_relaxed);
+        gpuBudget_.beginFrame(frame);
+    }
+    pollBatches(false, true);
+    scheduleBatches(chunkBuildingBatchSize_);
 }
 
 void ChunkBuildScheduler::scheduleBatches(uint32_t maxBatchSize) {
@@ -1506,10 +1576,6 @@ void ChunkBuildScheduler::scheduleBatches(uint32_t maxBatchSize) {
             std::unique_lock pipeline(pipelineMutex_);
             auto remaining = mcvr::chunkScheduling::remainingSections(selectedCount_.load(), maxBatchSize);
             const auto budgetFrame = gpuBudgetFrame_.load(std::memory_order_relaxed);
-            if (budgetFrame) {
-                gpuBudget_.beginFrame(budgetFrame);
-                remaining = std::min(remaining, gpuBudget_.availableSections());
-            }
             if (freeFences_.empty() || freeCommandBuffers_.empty() || remaining == 0) return;
             // Reject stale work before packing or reserving GPU storage. A slot generation and
             // its latest requested mesh revision must both still match.
@@ -1530,6 +1596,11 @@ void ChunkBuildScheduler::scheduleBatches(uint32_t maxBatchSize) {
             for (auto id : queuedIndex_.slots()) {
                 interactive |= chunkBuildDatas_[id]->priority > 0;
                 oldest = std::min(oldest, chunkBuildDatas_[id]->queuedAt);
+            }
+            if (budgetFrame) {
+                gpuBudget_.beginFrame(budgetFrame);
+                remaining = gpuBudget_.admissionLimit(remaining, interactive);
+                if (!remaining) return;
             }
             if (!mcvr::chunkScheduling::ready(interactive, uint32_t(queuedIndex_.size()), maxBatchSize,
                                               mcvr::chunkScheduling::Clock::now() - oldest))
@@ -1552,7 +1623,8 @@ void ChunkBuildScheduler::scheduleBatches(uint32_t maxBatchSize) {
             noteFlow(Flow::admitted, chunkBuildDataBatch->batchData.size());
             chunkBuildDataBatch->reservedInputBytes = submittedBytes - previousBytes;
             if (budgetFrame)
-                chunkBuildDataBatch->reservedGpuNs = gpuBudget_.charge(chunkBuildDataBatch->batchData.size());
+                chunkBuildDataBatch->reservedGpuNs =
+                    gpuBudget_.charge(chunkBuildDataBatch->batchData.size(), interactive);
             selectedBytes_ += chunkBuildDataBatch->reservedInputBytes;
             ++preparingBatches_;
             fence = freeFences_.front();
@@ -1567,7 +1639,8 @@ void ChunkBuildScheduler::scheduleBatches(uint32_t maxBatchSize) {
         submittedThisFrame++;
         for (const auto &data : chunkBuildDataBatch->batchData)
             mcvr::chunkTrace::note("build-prepare", data->id, data->version, 0, data->slotGeneration);
-        const bool compact = useSecondaryQueue_ && staticBlas;
+        const bool compact = staticBlas;
+        vk::StagingQueueScope stagingQueue(useSecondaryQueue_);
         chunkBuildDataBatch->build(compact, bufferArenas_.get());
         mcvr::failure::throwIfFatal();
         if (chunkPerformanceEnabled) {
@@ -1625,9 +1698,12 @@ void ChunkBuildScheduler::scheduleBatches(uint32_t maxBatchSize) {
         commandBuffer->begin();
         if (buildTimestamps_) buildTimestamps_->begin(commandBuffer->vkCommandBuffer(), fence->vkFence());
         // Every chunk's geometry streams are filled from the batch staging buffer.
+        if (!chunkBuildDataBatch->geometryUploads.empty())
+            chunkBuildDataBatch->geometryStaging->record(commandBuffer->vkCommandBuffer());
         for (const auto &upload : chunkBuildDataBatch->geometryUploads) {
-            const VkBufferCopy region{upload.stagingOffset, upload.destinationOffset, upload.bytes};
-            vkCmdCopyBuffer(commandBuffer->vkCommandBuffer(), chunkBuildDataBatch->geometryStaging->vkBuffer(),
+            const VkBufferCopy region{chunkBuildDataBatch->geometryStaging->offset() + upload.stagingOffset,
+                                      upload.destinationOffset, upload.bytes};
+            vkCmdCopyBuffer(commandBuffer->vkCommandBuffer(), chunkBuildDataBatch->geometryStaging->buffer(),
                             upload.buffer->vkBuffer(), 1, &region);
         }
         for (const auto &chunkBuildData : chunkBuildDataBatch->batchData) {
@@ -1688,25 +1764,15 @@ void ChunkBuildScheduler::scheduleBatches(uint32_t maxBatchSize) {
         vkSubmitInfo.commandBufferCount = 1;
         vkSubmitInfo.pCommandBuffers = &commandBuffer->vkCommandBuffer();
 
-        if (useSecondaryQueue_ && !chunkBuildDataBatch->compactionQueries) {
-            chunkBuildDataBatch->readySemaphore = vk::Semaphore::create(device);
-            vkSubmitInfo.signalSemaphoreCount = 1;
-            vkSubmitInfo.pSignalSemaphores = &chunkBuildDataBatch->readySemaphore->vkSemaphore();
-        }
         const auto submitStart = std::chrono::steady_clock::now();
-        std::unique_lock queueLock(device->secondaryQueueMutex(), std::defer_lock);
-        if (useSecondaryQueue_) queueLock.lock();
         mcvr::failure::throwIfFatal();
         if (!framework->isRunning()) return;
-        const VkResult submitResult = useSecondaryQueue_ ?
-                                          vkQueueSubmit(device->secondaryQueue(), 1, &vkSubmitInfo, fence->vkFence()) :
-                                          vkQueueSubmit(device->mainVkQueue(), 1, &vkSubmitInfo, fence->vkFence());
-        if (queueLock.owns_lock()) queueLock.unlock();
+        const auto queue = useSecondaryQueue_ ? device->secondaryQueue() : device->mainVkQueue();
+        const VkResult submitResult =
+            device->submit(queue, 1, &vkSubmitInfo, fence->vkFence(), &chunkBuildDataBatch->completionValue);
         profileBatch(*chunkBuildDataBatch, "chunk.batch.build-submit",
                      mcvr::profile::enabled() ? mcvr::profile::now() : 0);
-        if (chunkBuildDataBatch->readySemaphore)
-            profileBatch(*chunkBuildDataBatch, "chunk.batch.signal-binary",
-                         (uint64_t)chunkBuildDataBatch->readySemaphore->vkSemaphore());
+        profileBatch(*chunkBuildDataBatch, "chunk.batch.signal-timeline", chunkBuildDataBatch->completionValue);
         mcvr::diagnostics::device_loss::note(
             "chunk-queue-submit", submitResult, static_cast<uint32_t>(chunkBuildDataBatch->batchData.size()), 0,
             (uint64_t)commandBuffer->vkCommandBuffer(), (uint64_t)fence->vkFence(), 0,
@@ -1771,16 +1837,18 @@ std::pair<uint64_t, uint64_t> ChunkBuildScheduler::pendingInput() const {
     return {selectedCount_.load(), selectedBytes_.load()};
 }
 
-void ChunkBuildScheduler::collectInFlightBuffers(std::unordered_set<const void *> &buffers) const {
+void ChunkBuildScheduler::collectInFlightBuffers(
+    std::set<std::weak_ptr<vk::DeviceLocalBuffer>, std::owner_less<std::weak_ptr<vk::DeviceLocalBuffer>>> &buffers)
+    const {
     std::lock_guard pipeline(pipelineMutex_);
     auto collect = [&](const auto &batch) {
-        for (const auto &source : batch->compactionSources) buffers.insert(source->blasBuffer().get());
+        for (const auto &source : batch->compactionSources) buffers.insert(source->blasBuffer());
         for (const auto &data : batch->batchData) {
             for (const auto &buffer : {data->indexBuffer, data->positionBuffer, data->materialBuffer})
-                if (buffer) buffers.insert(buffer.get());
-            if (data->lightBuffer) buffers.insert(data->lightBuffer.get());
+                if (buffer) buffers.insert(buffer.buffer);
+            if (data->lightBuffer) buffers.insert(data->lightBuffer);
             for (const auto &part : data->blasPartitions)
-                if (part.blas) buffers.insert(part.blas->blasBuffer().get());
+                if (part.blas) buffers.insert(part.blas->blasBuffer());
         }
     };
     for (const auto &batch : buildingBatches_) collect(batch);
@@ -1791,14 +1859,13 @@ void ChunkBuildScheduler::collectInFlightBuffers(std::unordered_set<const void *
 std::string Chunks::orphanCensus() {
     if (!chunkCensusEnabled) return {};
     std::unique_lock<std::recursive_mutex> lock(mutex_);
-    std::unordered_set<const void *> owned;
+    std::set<std::weak_ptr<vk::DeviceLocalBuffer>, std::owner_less<std::weak_ptr<vk::DeviceLocalBuffer>>> owned;
     for (const auto &chunk : chunks_) {
         if (chunk == nullptr) continue;
-        for (const auto &buffer :
-             {chunk->indexBuffer, chunk->positionBuffer, chunk->materialBuffer, chunk->lightBuffer})
-            if (buffer) owned.insert(buffer.get());
+        for (const auto &buffer : chunkStorage(*chunk))
+            if (buffer) owned.insert(buffer.buffer);
         for (const auto &part : chunk->blasPartitions)
-            if (part.blas) owned.insert(part.blas->blasBuffer().get());
+            if (part.blas) owned.insert(part.blas->blasBuffer());
     }
     if (chunkBuildScheduler_ != nullptr) chunkBuildScheduler_->collectInFlightBuffers(owned);
     std::lock_guard trackedLock(trackedChunkBuffersMutex);
@@ -1810,11 +1877,11 @@ std::string Chunks::orphanCensus() {
         auto buffer = tracked.buffer.lock();
         if (!buffer) return true;
         ++alive;
-        aliveBytes += buffer->size();
-        if (!owned.contains(buffer.get())) {
+        aliveBytes += tracked.size;
+        if (!owned.contains(tracked.buffer)) {
             const long others = buffer.use_count() - 1;
             ++orphans;
-            orphanBytes += buffer->size();
+            orphanBytes += tracked.size;
             ++owners[others];
             if (sampled < 4 && tracked.id >= 0 && tracked.id < static_cast<int64_t>(chunks_.size())) {
                 const auto &chunk = chunks_[tracked.id];
@@ -1841,13 +1908,12 @@ ChunkBuildScheduler::Census ChunkBuildScheduler::census() const {
     auto collect = [&](const auto &batch) {
         ++result.batches;
         result.chunks += batch->batchData.size();
-        for (const auto &source : batch->compactionSources) result.bytes += source->blasBuffer()->size();
+        for (const auto &source : batch->compactionSources) result.bytes += source->storageBytes();
         for (const auto &data : batch->batchData) {
-            for (const auto &buffer :
-                 {data->indexBuffer, data->positionBuffer, data->materialBuffer, data->lightBuffer})
-                if (buffer) result.bytes += buffer->size();
+            for (const auto &buffer : chunkStorage(*data))
+                if (buffer) result.bytes += buffer.size;
             for (const auto &part : data->blasPartitions)
-                if (part.blas) result.bytes += part.blas->blasBuffer()->size();
+                if (part.blas) result.bytes += part.blas->storageBytes();
         }
     };
     for (const auto &batch : buildingBatches_) collect(batch);
@@ -1920,13 +1986,13 @@ bool Chunk1::enqueue(std::shared_ptr<ChunkBuildData> chunkBuildData) {
         materialBufferAddresses =
             std::make_shared<std::vector<VkDeviceAddress>>(std::move(chunkBuildData->materialBufferAddresses));
 
-        frr.retainAsync(indexBuffer);
+        frr.retainAsync(indexBuffer.buffer);
         indexBuffer = chunkBuildData->indexBuffer;
 
-        frr.retainAsync(positionBuffer);
+        frr.retainAsync(positionBuffer.buffer);
         positionBuffer = chunkBuildData->positionBuffer;
 
-        frr.retainAsync(materialBuffer);
+        frr.retainAsync(materialBuffer.buffer);
         materialBuffer = chunkBuildData->materialBuffer;
 
         frr.retainAsync(lightInfos);
@@ -1950,9 +2016,9 @@ bool Chunk1::enqueue(std::shared_ptr<ChunkBuildData> chunkBuildData) {
         noteFlow(Flow::stale);
         frr.retainAsync(chunkBuildData->blas);
         for (auto &part : chunkBuildData->blasPartitions) frr.retainAsync(part.blas);
-        frr.retainAsync(chunkBuildData->indexBuffer);
-        frr.retainAsync(chunkBuildData->positionBuffer);
-        frr.retainAsync(chunkBuildData->materialBuffer);
+        frr.retainAsync(chunkBuildData->indexBuffer.buffer);
+        frr.retainAsync(chunkBuildData->positionBuffer.buffer);
+        frr.retainAsync(chunkBuildData->materialBuffer.buffer);
         frr.retainAsync(chunkBuildData->lightBuffer);
         return false;
     }
@@ -2012,14 +2078,14 @@ void Chunk1::clearPublication() {
     frr.retainAsync(materialBufferAddresses);
     materialBufferAddresses = nullptr;
 
-    frr.retainAsync(indexBuffer);
-    indexBuffer = nullptr;
+    frr.retainAsync(indexBuffer.buffer);
+    indexBuffer = {};
 
-    frr.retainAsync(positionBuffer);
-    positionBuffer = nullptr;
+    frr.retainAsync(positionBuffer.buffer);
+    positionBuffer = {};
 
-    frr.retainAsync(materialBuffer);
-    materialBuffer = nullptr;
+    frr.retainAsync(materialBuffer.buffer);
+    materialBuffer = {};
 
     frr.retainAsync(lightInfos);
     lightInfos = nullptr;
@@ -2044,9 +2110,9 @@ void Chunk1::retainResources(FrameResourceRetainer &frr) {
     frr.retain(indexBufferAddresses);
     frr.retain(positionBufferAddresses);
     frr.retain(materialBufferAddresses);
-    frr.retain(indexBuffer);
-    frr.retain(positionBuffer);
-    frr.retain(materialBuffer);
+    frr.retain(indexBuffer.buffer);
+    frr.retain(positionBuffer.buffer);
+    frr.retain(materialBuffer.buffer);
     frr.retain(lightInfos);
     frr.retain(lightBuffer);
 }
@@ -2096,11 +2162,7 @@ const std::shared_ptr<mcvr::ChunkSceneMetadata> &Chunk1::sceneMetadata() {
                             {blas.get(), indexBufferAddresses.get(), positionBufferAddresses.get(),
                              materialBufferAddresses.get(), indexBuffer.get(), positionBuffer.get(),
                              materialBuffer.get(), lightInfos.get(), lightBuffer.get(), geometryGroupNames.get(),
-                             geometryMaterialFlags.get(),
-                             blasPartitions.size() > 1 ? blasPartitions[1].blas.get() : nullptr,
-                             blasPartitions.size() > 2 ? blasPartitions[2].blas.get() : nullptr,
-                             blasPartitions.size() > 3 ? blasPartitions[3].blas.get() : nullptr},
-                            static_cast<uint32_t>(blasPartitions.size())};
+                             geometryMaterialFlags.get()}};
     return sceneMetadataCache.get(key, [&] {
         auto snapshot = tryGetValid();
         if (!snapshot->indexBufferAddresses || !snapshot->positionBufferAddresses ||
@@ -2112,19 +2174,16 @@ const std::shared_ptr<mcvr::ChunkSceneMetadata> &Chunk1::sceneMetadata() {
             snapshot, snapshot->geometryCount, *snapshot->indexBufferAddresses, *snapshot->positionBufferAddresses,
             *snapshot->materialBufferAddresses, names, *snapshot->geometryMaterialFlags, snapshot->blasPartitions);
         metadata->mediumMesh = snapshot->mediumMesh;
-        size_t memoryIndex = 0;
-        for (const auto &buffer :
-             {snapshot->indexBuffer, snapshot->positionBuffer, snapshot->materialBuffer, snapshot->lightBuffer})
+        metadata->memoryFootprint.reserve(chunkStorage(*snapshot).size() + snapshot->blasPartitions.size());
+        for (const auto &buffer : chunkStorage(*snapshot))
             if (buffer) {
-                metadata->retainedBytes += buffer->size();
-                metadata->memoryFootprint[memoryIndex++] = {buffer.get(), buffer->size()};
+                metadata->retainedBytes += buffer.size;
+                metadata->memoryFootprint.emplace_back(buffer.identity(), buffer.size);
             }
         for (const auto &part : snapshot->blasPartitions) {
             if (!part.blas) continue;
-            metadata->retainedBytes += part.blas->blasBuffer()->size();
-            if (memoryIndex < metadata->memoryFootprint.size())
-                metadata->memoryFootprint[memoryIndex++] = {part.blas->blasBuffer().get(),
-                                                            part.blas->blasBuffer()->size()};
+            metadata->retainedBytes += part.blas->storageBytes();
+            metadata->memoryFootprint.emplace_back(part.blas.get(), part.blas->storageBytes());
         }
         return metadata;
     });

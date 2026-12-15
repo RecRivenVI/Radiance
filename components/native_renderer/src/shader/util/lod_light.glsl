@@ -57,7 +57,7 @@ vec3 sampleLodLight(LabPBRMat mat, vec3 point, vec3 normal, vec3 viewDir) {
     float bsdfPdf;vec3 brdf=DisneyEval(mat,viewDir,normal,direction,bsdfPdf);
     shadowRay.radiance=vec3(0);shadowRay.throughput=vec3(1);shadowRay.queryPadding=0u;shadowRay.pad0=1u;
     traceRayEXT(topLevelAS,gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT,receiverQueryMask(queryTransport,worldUBO.isFirstPerson>0,rayReceiveOnlyReceiver(mainRay)),
-        0,0,0,offsetQueryOrigin(point,normal,direction),.0001,direction,max(distance-.001,.0001),1);
+        0,0,0,sceneTracePosition(offsetQueryOrigin(point,normal,direction), worldUBO),.0001,direction,max(distance-.001,.0001),1);
     float scale=max(lightPdf,bsdfPdf);
     float a=lightPdf/scale,b=bsdfPdf/scale;
     float mis=a*a/max(a*a+b*b,1e-20);

@@ -10,10 +10,10 @@ extern "C" {
 /*
  * Class:     com_radiance_client_pipeline_Pipeline
  * Method:    buildNative
- * Signature: (J)V
+ * Signature: (JZ)Z
  */
-JNIEXPORT void JNICALL Java_com_radiance_client_pipeline_Pipeline_buildNative
-  (JNIEnv *, jclass, jlong);
+JNIEXPORT jboolean JNICALL Java_com_radiance_client_pipeline_Pipeline_buildNative
+  (JNIEnv *, jclass, jlong, jboolean);
 
 /*
  * Class:     com_radiance_client_pipeline_Pipeline

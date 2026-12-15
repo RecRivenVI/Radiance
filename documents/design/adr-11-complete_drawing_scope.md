@@ -2,7 +2,7 @@
 
 ## 状态
 
-已接受
+已被 adr-16 取代
 
 使用者于 2026-10-20 修订范围措辞。本决定取代 [adr-8](adr-8-rendering_semantic_takeover.md) 的范围与完成判据；其余来源语义、完整世界 PT、GUI／呈现分离、生命周期和不依赖 Flywheel 的原则继续沿用。公共合同与自动退回按 [adr-9](adr-9-portable_takeover_contracts.md)，原版优先与阶段顺序按 [adr-10](adr-10-vanilla_first_takeover.md)。当前 Goal 及阶段 3 的实施边界不变。
 

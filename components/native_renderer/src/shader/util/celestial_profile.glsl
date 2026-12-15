@@ -3,13 +3,8 @@
 #extension GL_EXT_nonuniform_qualifier : require
 #include "util/random.glsl"
 #include "util/weather_optics.glsl"
-#if defined(VPT_SUN_RADIANCE)
 #define CELESTIAL_SUN_ENERGY VPT_SUN_RADIANCE
 #define CELESTIAL_MOON_ENERGY VPT_MOON_RADIANCE
-#else
-#define CELESTIAL_SUN_ENERGY ADV_SUN_RADIANCE
-#define CELESTIAL_MOON_ENERGY ADV_MOON_RADIANCE
-#endif
 // SUN/MOON_RADIANCE are reference beam irradiance, not texture radiance.
 // Profile integration is source-owned and refreshed on texture reload.
 const uint CELESTIAL_SHADOW_SUN = 2u;

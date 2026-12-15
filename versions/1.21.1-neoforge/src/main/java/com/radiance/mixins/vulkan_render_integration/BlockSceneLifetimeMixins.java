@@ -42,7 +42,6 @@ public abstract class BlockSceneLifetimeMixins
 
     @org.spongepowered.asm.mixin.Unique
     private void radiance$wake() {
-        if (!com.radiance.api.render.BlockEntityPublications.resting()) return;
         var source = (BlockEntity) (Object) this;
         var level = source.getLevel();
         if (com.radiance.client.render.ClientWorldBoundary.isParticipatingClientLevel(level))

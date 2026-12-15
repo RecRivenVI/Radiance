@@ -73,7 +73,8 @@ public final class PersistentInstances {
     private static final class State {
         Owner owner;
         String group;
-        boolean defaultSurface, whiteColour;
+        LocalSurface matchedSurface;
+        DrawStateSnapshot matchedColour;
         final byte[] bytes = new byte[RenderAbi.RIGID_RECORD_BYTES];
         final ByteBuffer values = ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.nativeOrder());
 
@@ -221,12 +222,16 @@ public final class PersistentInstances {
                 || Float.floatToRawIntBits(transform.m31()) != data.getInt(100)
                 || Float.floatToRawIntBits(transform.m32()) != data.getInt(104)
                 || Float.floatToRawIntBits(transform.m33()) != data.getInt(108)) return false;
-        return (surface == LocalSurface.NONE
-                        ? old.defaultSurface
-                        : surface.matches(data, RenderAbi.RIGID_SURFACE_OFFSET))
-                && (colour == DrawStateSnapshot.IDENTITY
-                        ? old.whiteColour
-                        : colourMatches(data, colour));
+        // Both records are immutable. Reuse a comparison only for the accepted byte image.
+        if (old.matchedSurface != Objects.requireNonNull(surface)) {
+            if (!surface.matches(data, RenderAbi.RIGID_SURFACE_OFFSET)) return false;
+            old.matchedSurface = surface;
+        }
+        if (old.matchedColour != Objects.requireNonNull(colour)) {
+            if (!colourMatches(data, colour)) return false;
+            old.matchedColour = colour;
+        }
+        return true;
     }
 
     private static boolean colourMatches(ByteBuffer data, DrawStateSnapshot colour) {
@@ -254,9 +259,8 @@ public final class PersistentInstances {
         }
         State state = old == null ? new State(owner, group) : old;
         data.get(offset, state.bytes);
-        state.defaultSurface =
-                LocalSurface.NONE.matches(state.values, RenderAbi.RIGID_SURFACE_OFFSET);
-        state.whiteColour = colourMatches(state.values, DrawStateSnapshot.IDENTITY);
+        state.matchedSurface = null;
+        state.matchedColour = null;
         state.owner = owner;
         state.group = group;
         if (old == null) STATES.put(identity, state);
@@ -280,16 +284,6 @@ public final class PersistentInstances {
     static boolean owns(long id, Object source) {
         State state = STATES.get(id);
         return state != null && state.owner.get() == source;
-    }
-
-    public static void selectOwner(Object source) {
-        collect();
-        var owner = OWNERS.get(new Owner(source, null));
-        if (owner == null) return;
-        try (var batch = new LocalModelBatch(0)) {
-            for (long identity : owner.records) batch.select(identity, source);
-            batch.submit();
-        }
     }
 
     static int available() {

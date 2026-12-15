@@ -18,7 +18,7 @@ public abstract class VanillaDrawStateDeclarationMixins implements StaticDrawSta
     @Unique private UvTransform radiance$sourceState;
 
     public void radiance$declareState(UvTransform uv) {
-        radiance$sourceState = uv;
+        if (radiance$sourceState != uv) radiance$sourceState = uv;
     }
 
     public UvTransform radiance$declaredState() {
@@ -27,6 +27,26 @@ public abstract class VanillaDrawStateDeclarationMixins implements StaticDrawSta
 
     @Inject(
             method = {
+                "solid",
+                "cutoutMipped",
+                "cutout",
+                "translucent",
+                "translucentMovingBlock",
+                "createArmorDecalCutoutNoCull",
+                "beaconBeam",
+                "entityShadow",
+                "dragonExplosionAlpha",
+                "waterMask",
+                "lightning",
+                "crumbling",
+                "text",
+                "textBackground",
+                "textIntensity",
+                "textPolygonOffset",
+                "textIntensityPolygonOffset",
+                "textSeeThrough",
+                "textBackgroundSeeThrough",
+                "textIntensitySeeThrough",
                 "armorCutoutNoCull",
                 "entitySolid",
                 "entityCutout",

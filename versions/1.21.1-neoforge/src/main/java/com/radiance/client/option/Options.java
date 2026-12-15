@@ -3,8 +3,6 @@ package com.radiance.client.option;
 import com.radiance.client.RadianceClient;
 import com.radiance.client.pipeline.Pipeline;
 import java.io.IOException;
-import java.io.InputStream;
-import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Properties;
@@ -17,29 +15,9 @@ public class Options {
     public static final String CATEGORY_GAMEPLAY = "options.video.category.gameplay";
     public static final String CATEGORY_WINDOW = "options.video.category.window";
     public static final String CATEGORY_DLSS = "options.video.category.dlss";
-    public static final String CATEGORY_RAY_TRACING = "options.video.category.ray_tracing";
-    public static final String CATEGORY_UPSCALER = "options.video.category.upscaler";
     public static final String CATEGORY_TERRAIN = "options.video.category.terrain";
     public static final String CATEGORY_PIPELINE = "options.video.category.pipeline";
 
-    public static final String DLSS_MODE_PERFORMANCE_TOOLTIP =
-            "options.video.dlss_mode.performance.tooltip";
-    public static final String DLSS_MODE_BALANCED_TOOLTIP =
-            "options.video.dlss_mode.balanced.tooltip";
-    public static final String DLSS_MODE_QUALITY_TOOLTIP =
-            "options.video.dlss_mode.quality.tooltip";
-    public static final String DLSS_MODE_DLAA_TOOLTIP = "options.video.dlss_mode.dlaa.tooltip";
-
-    public static final String DLSS_MODE_PERFORMANCE = "options.video.dlss_mode.performance";
-    public static final String DLSS_MODE_BALANCED = "options.video.dlss_mode.balanced";
-    public static final String DLSS_MODE_QUALITY = "options.video.dlss_mode.quality";
-    public static final String DLSS_MODE_DLAA = "options.video.dlss_mode.dlaa";
-
-    public static final String DLSS_MODE_KEY = "options.video.dlss_mode";
-    public static final String UPSCALER_TYPE_KEY = "options.video.upscaler_type";
-    public static final String UPSCALER_QUALITY_KEY = "options.video.upscaler_quality";
-    public static final String DENOISER_MODE_KEY = "options.video.denoiser_mode";
-    public static final String RAY_BOUNCES_KEY = "options.video.ray_bounces";
     public static final String CHUNK_BUILDING_BATCH_SIZE_KEY =
             "options.video.chunk_building_batch_size";
     public static final String CHUNK_BUILDING_TOTAL_BATCHES_KEY =
@@ -47,27 +25,11 @@ public class Options {
     public static final String CHUNK_BUILDING_THREADS_KEY = "options.video.chunk_building_threads";
     public static final String COLLECT_CHUNK_EMISSION_KEY = "options.video.collect_chunk_emission";
     public static final String BOUNDARY_FOG_KEY = "options.video.boundary_fog";
-    public static final String SHADER_PACK_SETUP_KEY = "options.video.shader_pack_setup";
     public static final String PIPELINE_SETUP_KEY = "options.video.pipeline_setup";
 
-    public static final String UPSCALER_TYPE_NATIVE = "options.video.upscaler_type.native";
-    public static final String UPSCALER_TYPE_FSR3 = "options.video.upscaler_type.fsr3";
-
-    public static final String UPSCALER_QUALITY_NATIVEAA =
-            "options.video.upscaler_quality.nativeaa";
-    public static final String UPSCALER_QUALITY_QUALITY = "options.video.upscaler_quality.quality";
-    public static final String UPSCALER_QUALITY_BALANCED =
-            "options.video.upscaler_quality.balanced";
-    public static final String UPSCALER_QUALITY_PERFORMANCE =
-            "options.video.upscaler_quality.performance";
-    public static final String DENOISER_MODE_DLSS = "options.video.denoiser_mode.dlss";
-    public static final String DENOISER_MODE_SVGF = "options.video.denoiser_mode.svgf";
-    public static final String DENOISER_MODE_NRD = "options.video.denoiser_mode.nrd";
-    public static final String DENOISER_MODE_TEMPORAL = "options.video.denoiser_mode.temporal";
     public static int maxFps = 260;
     public static int inactivityFpsLimit = 260;
     public static boolean vsync = true;
-    public static int dlssMode = 1;
     public static int dlssSrModel = 0;
     public static int dlssRrModel = 4;
     public static int dlssFgModel = 0;
@@ -117,10 +79,6 @@ public class Options {
     public static native void nativeSetDlssModels(
             int sr, int rr, int fg, boolean frameGeneration, boolean write);
 
-    public static int upscalerType = 1;
-    public static int upscalerQuality = 1;
-    public static int denoiserMode = 1;
-    public static int rayBounces = 4;
     public static int chunkBuildingBatchSize = 12;
     public static int chunkBuildingTotalBatches = 12;
     public static int chunkBuildingThreads = getDefaultChunkBuildingThreads();
@@ -208,7 +166,6 @@ public class Options {
     public static void readOptions() {
         Path path = RadianceClient.radianceDir.resolve(OPTION_PROPERTIES);
         if (!Files.exists(path)) {
-            //            System.out.println("Generating default options...");
             setDisplaySettings(
                     hdrEnabled,
                     displayWhiteNits,
@@ -221,9 +178,8 @@ public class Options {
             return;
         }
 
-        Properties props = new Properties();
-        try (InputStream in = Files.newInputStream(path)) {
-            props.load(in);
+        try {
+            Properties props = SettingsFile.readOptions(path);
             migrateDisplayDefaults(props);
             setReflexMode(readDlssModel(props, "reflexMode", 1, java.util.List.of(0, 1, 2)), false);
             setDlssModels(
@@ -239,8 +195,6 @@ public class Options {
                             props.getProperty(
                                     "inactivityFpsLimit", String.valueOf(inactivityFpsLimit))),
                     false);
-            setVsync(
-                    Boolean.parseBoolean(props.getProperty("vsync", String.valueOf(vsync))), false);
             setChunkBuildingBatchSize(
                     Integer.parseInt(
                             props.getProperty(
@@ -278,29 +232,26 @@ public class Options {
                             props.getProperty(
                                     "bloomStrength", Float.toString(DEFAULT_BLOOM_STRENGTH))),
                     false);
-            overwriteConfig();
-            //            System.out.println("Successfully read options: " + path);
         } catch (IOException e) {
-            throw new RuntimeException(e);
+            throw new java.io.UncheckedIOException("Cannot read " + path, e);
         }
+        overwriteConfig();
     }
 
     public static void overwriteConfig() {
-        Path path = RadianceClient.radianceDir.resolve(OPTION_PROPERTIES);
+        SettingsFile.writeOptions(
+                RadianceClient.radianceDir.resolve(OPTION_PROPERTIES), snapshot());
+    }
+
+    static Properties snapshot() {
         Properties props = new Properties();
         props.setProperty("maxFps", String.valueOf(maxFps));
         props.setProperty("inactivityFpsLimit", String.valueOf(inactivityFpsLimit));
-        props.setProperty("vsync", String.valueOf(vsync));
         props.setProperty("reflexMode", String.valueOf(reflexMode));
-        props.setProperty("dlssMode", String.valueOf(dlssMode));
         props.setProperty("dlssSrModel", String.valueOf(dlssSrModel));
         props.setProperty("dlssRrModel", String.valueOf(dlssRrModel));
         props.setProperty("dlssFgModel", String.valueOf(dlssFgModel));
         props.setProperty("dlssFrameGeneration", String.valueOf(dlssFrameGeneration));
-        props.setProperty("upscalerType", String.valueOf(upscalerType));
-        props.setProperty("upscalerQuality", String.valueOf(upscalerQuality));
-        props.setProperty("denoiserMode", String.valueOf(denoiserMode));
-        props.setProperty("rayBounces", String.valueOf(rayBounces));
         props.setProperty("chunkBuildingBatchSize", String.valueOf(chunkBuildingBatchSize));
         props.setProperty("chunkBuildingTotalBatches", String.valueOf(chunkBuildingTotalBatches));
         props.setProperty("chunkBuildingThreads", String.valueOf(chunkBuildingThreads));
@@ -313,19 +264,7 @@ public class Options {
         props.setProperty("bloomEnabled", String.valueOf(bloomEnabled));
         props.setProperty("bloomStrength", String.valueOf(bloomStrength));
         props.setProperty("displayDefaultsRevision", Integer.toString(DISPLAY_DEFAULTS_REVISION));
-
-        try {
-            Files.createDirectories(path.getParent());
-        } catch (IOException e) {
-            throw new RuntimeException(e);
-        }
-
-        try (OutputStream out = Files.newOutputStream(path)) {
-            props.store(out, "Options");
-            //            System.out.println("Options written to: " + path);
-        } catch (IOException e) {
-            throw new RuntimeException(e);
-        }
+        return props;
     }
 
     public static native void nativeSetMaxFps(int maxFps, boolean write);
@@ -350,12 +289,10 @@ public class Options {
 
     public static native void nativeSetVsync(boolean vsync, boolean write);
 
-    public static void setVsync(boolean vsync, boolean write) {
+    // Vanilla's enableVsync/options.txt owns persistence; Window forwards its active value here.
+    public static void setVsync(boolean vsync) {
         Options.vsync = vsync;
-        nativeSetVsync(vsync, write);
-        if (write) {
-            overwriteConfig();
-        }
+        nativeSetVsync(vsync, false);
     }
 
     public static native void nativeSetChunkBuildingBatchSize(

@@ -84,8 +84,8 @@ void main() {
 #endif
     if (!selectSurfaceLayer(geometryBufferIndex, gl_PrimitiveID,
         vec3(1.0-attribs.x-attribs.y,attribs), gl_HitKindEXT==gl_HitKindFrontFacingTriangleEXT,
-        false,gl_WorldRayOriginEXT,gl_WorldRayDirectionEXT,ubo.seed,0.0,
-        mat3(gl_ObjectToWorldEXT),p0,p1,p2,m0,m1,m2)) { ignoreIntersectionEXT; return; }
+        false,sceneCameraPosition(gl_WorldRayOriginEXT, ubo),gl_WorldRayDirectionEXT,ubo.seed,0.0,
+        mat3(sceneCameraPose(gl_ObjectToWorldEXT, ubo)),p0,p1,p2,m0,m1,m2)) { ignoreIntersectionEXT; return; }
 
     vec3 baryCoords = vec3(1.0 - (attribs.x + attribs.y), attribs.x, attribs.y);
     uint packedData = m0.packedData;
@@ -115,7 +115,7 @@ void main() {
             isWaterMaterial = useRealisticWaterSurface && (flags.r & 0x1) > 0;
         }
     }
-    if (hasTexture(packedData) && (flags.r & 0x1) > 0 && excludedWaterPosition(gl_WorldRayOriginEXT + gl_WorldRayDirectionEXT * gl_HitTEXT)) { ignoreIntersectionEXT; return; }
+    if (hasTexture(packedData) && (flags.r & 0x1) > 0 && excludedWaterPosition(sceneCameraPosition(gl_WorldRayOriginEXT, ubo) + gl_WorldRayDirectionEXT * gl_HitTEXT)) { ignoreIntersectionEXT; return; }
 
     bool textSurface = isTextMode(alphaMode);
     float alpha = resolveSourceAlpha(textSurface ? resolveTextTextureColor(albedo, hasTexture(packedData), alphaMode).a : albedo.a,
@@ -202,7 +202,7 @@ void main() {
         if (isWaterMaterial && VPT_WATER_SURFACE_MODE == 1u) {
             vec3 dposdu;
             vec3 dposdv;
-            mat3 objectToWorld = mat3(gl_ObjectToWorldEXT);
+            mat3 objectToWorld = mat3(sceneCameraPose(gl_ObjectToWorldEXT, ubo));
 #if RADIANCE_GS_DEFER_SHADOW_POSITIONS
             if (!positionAppearance)
                 loadTrianglePositions(geometryBufferIndex, i0, i1, i2, p0, p1, p2);
@@ -213,7 +213,7 @@ void main() {
             vec3 worldNormal =
                 normalize(cross(dPduWorld, dPdvWorld));
             if (abs(worldNormal.y) > 0.75) {
-                vec3 hitWorldPos = gl_WorldRayOriginEXT + gl_WorldRayDirectionEXT * gl_HitTEXT;
+                vec3 hitWorldPos = sceneCameraPosition(gl_WorldRayOriginEXT, ubo) + gl_WorldRayDirectionEXT * gl_HitTEXT;
                 vec3 absWorldPos = hitWorldPos + vec3(ubo.cameraPos.xyz);
                 vec3 waterCoordNormal = worldNormal.y >= 0.0 ? worldNormal : -worldNormal;
                 vec2 waterCoord = fftWaterSurfaceCoord(absWorldPos, dPduWorld, dPdvWorld, waterCoordNormal);

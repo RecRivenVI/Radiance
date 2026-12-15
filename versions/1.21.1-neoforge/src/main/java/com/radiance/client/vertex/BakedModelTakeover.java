@@ -2,9 +2,10 @@ package com.radiance.client.vertex;
 
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.blaze3d.vertex.VertexConsumer;
+import com.radiance.api.render.RasterPreviewScope;
 import com.radiance.client.proxy.vulkan.TextureProxy;
-import com.radiance.client.render.RasterPreviewScope;
-import com.radiance.render.contract.TakeoverSubmission;
+import com.radiance.render.contract.TextureHandle;
+import it.unimi.dsi.fastutil.objects.Reference2ObjectLinkedOpenHashMap;
 import java.util.*;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.RenderType;
@@ -22,19 +23,19 @@ public final class BakedModelTakeover {
         BakedModel radiance$overrideModel();
     }
 
-    private static final IdentityHashMap<BakedModel, Source> SOURCES = new IdentityHashMap<>();
+    private static final Reference2ObjectLinkedOpenHashMap<BakedModel, Source> SOURCES =
+            new Reference2ObjectLinkedOpenHashMap<>();
     private static volatile Set<BakedModel> publishedModels =
             Collections.newSetFromMap(new IdentityHashMap<>());
     private static volatile boolean resourcesChanged;
     private static final Map<BakedModel, Boolean> DECLARED =
             Collections.synchronizedMap(new WeakHashMap<>());
-    private static final List<Version> VERSIONS = new ArrayList<>();
+    private static final LocalGeometryCache.Index<VersionKey, RigidModelCapture.Entry<VersionKey>>
+            VERSIONS = LocalGeometryCache.WORLD.index(RigidModelCapture.Entry::close);
     private static final int CAPACITY = 512;
     private static final long BYTE_CAPACITY = 32L * 1024 * 1024;
-    private static final boolean REUSE_UNTINTED_REQUEST =
-            !"0".equals(System.getenv("RADIANCE_J2_REUSE_UNTINTED_REQUEST"));
     private static final Tint UNTINTED_REQUEST = quad -> -1;
-    private static long frame, bytes, sourceBytes, registrations, builds, draws, declines;
+    private static long frame, sourceBytes, registrations, builds, draws, declines;
 
     private BakedModelTakeover() {}
 
@@ -44,28 +45,14 @@ public final class BakedModelTakeover {
             resourcesChanged = false;
         }
         frame = value;
-        VERSIONS.removeIf(
-                v -> {
-                    if (frame - v.used <= 120) return false;
-                    v.source.versions.remove(v);
-                    bytes -= v.bytes;
-                    v.geometry.close();
-                    return true;
-                });
-        SOURCES.values()
-                .removeIf(
-                        s -> {
-                            if (frame - s.used <= 120) return false;
-                            sourceBytes -= s.bytes;
-                            return true;
-                        });
+        while (!SOURCES.isEmpty()
+                && frame - SOURCES.get(SOURCES.firstKey()).used > LocalGeometryCache.MAX_IDLE)
+            sourceBytes -= SOURCES.removeFirst().bytes;
     }
 
     static void invalidate() {
-        VERSIONS.forEach(v -> v.geometry.close());
         VERSIONS.clear();
         SOURCES.clear();
-        bytes = 0;
         sourceBytes = 0;
     }
 
@@ -75,7 +62,7 @@ public final class BakedModelTakeover {
     }
 
     public static long[] counters() {
-        return new long[] {registrations, builds, draws, declines, bytes, sourceBytes};
+        return new long[] {registrations, builds, draws, declines, VERSIONS.bytes(), sourceBytes};
     }
 
     /** ModelManager calls this after the actual NeoForge bake-result callbacks have completed. */
@@ -110,61 +97,9 @@ public final class BakedModelTakeover {
         return owns(model) && sourceCompatible();
     }
 
-    public static boolean preparedUntinted(BakedModel model) {
-        var source = SOURCES.get(model);
-        return source != null && !source.hasTintedQuads && declared(model);
-    }
-
-    public static void request(
-            BakedModel model,
-            ItemStack item,
-            int light,
-            int overlay,
-            PoseStack.Pose pose,
-            VertexConsumer consumer) {
-        Tint tint =
-                item.isEmpty()
-                        ? UNTINTED_REQUEST
-                        : quad ->
-                                quad.isTinted()
-                                        ? Minecraft.getInstance()
-                                                .getItemColors()
-                                                .getColor(item, quad.getTintIndex())
-                                        : -1;
-        if (submit(model, pose, consumer, light, overlay, true, tint, 1, 1, 1, true)) return;
-        // Unsupported affine/glint consumers still use the immutable published quad definition;
-        // no renderer or model-output callback is invoked by this execution path.
-        Source source = SOURCES.get(model);
-        if (source == null) {
-            source = new Source(model, BYTE_CAPACITY);
-            if (SOURCES.size() < CAPACITY && sourceBytes + source.bytes <= BYTE_CAPACITY) {
-                SOURCES.put(model, source);
-                sourceBytes += source.bytes;
-                ++registrations;
-            }
-        }
-        source.used = frame;
-        List<Integer> tints;
-        if (REUSE_UNTINTED_REQUEST && (item.isEmpty() || !source.hasTintedQuads)) {
-            tints = source.untinted;
-        } else {
-            var colors = new ArrayList<Integer>(source.quads.size());
-            for (var quad : source.quads)
-                colors.add(
-                        !item.isEmpty() && quad.isTinted()
-                                ? Minecraft.getInstance()
-                                        .getItemColors()
-                                        .getColor(item, quad.getTintIndex())
-                                : -1);
-            tints = List.copyOf(colors);
-        }
-        emit(source, new Appearance(light, overlay, true, 1, 1, 1, tints), consumer, pose);
-    }
-
     public static boolean item(
             BakedModel model,
             ItemStack item,
-            int light,
             int overlay,
             PoseStack.Pose pose,
             VertexConsumer consumer) {
@@ -177,7 +112,7 @@ public final class BakedModelTakeover {
                                                 .getItemColors()
                                                 .getColor(item, quad.getTintIndex())
                                         : -1;
-        return submit(model, pose, consumer, light, overlay, true, tint, 1, 1, 1, false);
+        return submit(model, pose, consumer, overlay, true, tint, 1, 1, 1);
     }
 
     public static boolean block(
@@ -185,7 +120,6 @@ public final class BakedModelTakeover {
             float red,
             float green,
             float blue,
-            int light,
             int overlay,
             PoseStack.Pose pose,
             VertexConsumer consumer) {
@@ -193,55 +127,12 @@ public final class BakedModelTakeover {
                 model,
                 pose,
                 consumer,
-                light,
                 overlay,
                 false,
                 UNTINTED_REQUEST,
                 Mth.clamp(red, 0, 1),
                 Mth.clamp(green, 0, 1),
-                Mth.clamp(blue, 0, 1),
-                false);
-    }
-
-    public static void requestBlock(
-            BakedModel model,
-            float red,
-            float green,
-            float blue,
-            int light,
-            int overlay,
-            PoseStack.Pose pose,
-            VertexConsumer consumer) {
-        red = Mth.clamp(red, 0, 1);
-        green = Mth.clamp(green, 0, 1);
-        blue = Mth.clamp(blue, 0, 1);
-        if (submit(
-                model,
-                pose,
-                consumer,
-                light,
-                overlay,
-                false,
-                UNTINTED_REQUEST,
-                red,
-                green,
-                blue,
-                true)) return;
-        Source source = SOURCES.get(model);
-        if (source == null) {
-            source = new Source(model, BYTE_CAPACITY);
-            if (SOURCES.size() < CAPACITY && sourceBytes + source.bytes <= BYTE_CAPACITY) {
-                SOURCES.put(model, source);
-                sourceBytes += source.bytes;
-                ++registrations;
-            }
-        }
-        source.used = frame;
-        emit(
-                source,
-                new Appearance(light, overlay, false, red, green, blue, source.untinted),
-                consumer,
-                pose);
+                Mth.clamp(blue, 0, 1));
     }
 
     @FunctionalInterface
@@ -253,7 +144,6 @@ public final class BakedModelTakeover {
         final List<BakedQuad> quads;
         final List<Integer> untinted;
         final boolean hasTintedQuads;
-        final List<Version> versions = new ArrayList<>(2);
         final long bytes;
         long used;
 
@@ -295,6 +185,23 @@ public final class BakedModelTakeover {
             bytes = (long) quads.size() * 256;
         }
 
+        // Only the concrete world and glint consumers run here. Published vertices already
+        // belong to this source. Colour versions differ in material, never in geometry.
+        void emit(Appearance a, VertexConsumer target, PoseStack.Pose pose) {
+            float[] brightness = {1, 1, 1, 1};
+            int[] lights = new int[4];
+            int i = 0;
+            for (var q : quads) {
+                int colour = a.tints.get(i++);
+                float r = a.existing ? ((colour >> 16) & 255) / 255f : q.isTinted() ? a.red : 1;
+                float g = a.existing ? ((colour >> 8) & 255) / 255f : q.isTinted() ? a.green : 1;
+                float b = a.existing ? (colour & 255) / 255f : q.isTinted() ? a.blue : 1;
+                float alpha = a.existing ? (colour >>> 24) / 255f : 1;
+                target.putBulkData(
+                        pose, q, brightness, r, g, b, alpha, lights, a.overlay, a.existing);
+            }
+        }
+
         private static void append(List<BakedQuad> target, List<BakedQuad> quads, long remaining) {
             long count = (long) target.size() + quads.size();
             if (count > BYTE_CAPACITY / 512 || count * 256 > remaining)
@@ -304,7 +211,6 @@ public final class BakedModelTakeover {
     }
 
     record Appearance(
-            int light,
             int overlay,
             boolean existing,
             float red,
@@ -312,29 +218,23 @@ public final class BakedModelTakeover {
             float blue,
             List<Integer> tints) {}
 
-    private static final class Version {
-        final Source source;
-        final Appearance appearance;
-        final RigidModelCapture.Entry geometry;
-        final long bytes;
-        final RenderType glint;
-        final com.radiance.client.texture.TextureTasks.Owner glintTexture;
-        final PBRMaterialContext.State material;
-        long used;
+    private record VersionKey(
+            Source source,
+            Appearance appearance,
+            RenderType layer,
+            TextureHandle texture,
+            RenderType glint,
+            TextureHandle glintTexture,
+            PBRMaterialContext.State material)
+            implements RigidModelCapture.Recipe {
+        @Override
+        public int quadCount() {
+            return source.quads.size();
+        }
 
-        Version(
-                Source source,
-                Appearance appearance,
-                RigidModelCapture.Entry geometry,
-                RenderType glint,
-                com.radiance.client.texture.TextureTasks.Owner glintTexture) {
-            this.source = source;
-            this.appearance = appearance;
-            this.geometry = geometry;
-            this.glint = glint;
-            this.glintTexture = glintTexture;
-            material = PBRMaterialContext.snapshot();
-            bytes = (long) source.quads.size() * 4 * 128;
+        @Override
+        public void emit(VertexConsumer output, PoseStack.Pose pose) {
+            source.emit(appearance, output, pose);
         }
     }
 
@@ -342,27 +242,24 @@ public final class BakedModelTakeover {
             BakedModel model,
             PoseStack.Pose pose,
             VertexConsumer consumer,
-            int light,
             int overlay,
             boolean existing,
             Tint tint,
             float red,
             float green,
-            float blue,
-            boolean declaredRequest) {
-        light = com.radiance.adapter.vanilla.VanillaMaterialAdapter.lightmap(light);
+            float blue) {
         VertexConsumer output = consumer;
         RenderType glint = null;
-        com.radiance.client.texture.TextureTasks.Owner glintTexture = null;
+        TextureHandle glintTexture = null;
         if (consumer instanceof PBRVertexConsumer.GLint decorated) {
+            if (decorated.getClass() != PBRVertexConsumer.GLint.class) return false;
             glint = decorated.sourceLayer();
             glintTexture = decorated.textureOwner();
             consumer = decorated.delegate();
         }
         if (glint != null && glintTexture == null) return false;
         if (!RigidModelCapture.ENABLED
-                || !sourceCompatible()
-                || !owns(model)
+                || !declared(model)
                 || consumer.getClass() != PBRVertexConsumer.class
                 || RasterPreviewScope.active()
                 || !RigidModelCapture.compatiblePose(pose)) return false;
@@ -371,12 +268,12 @@ public final class BakedModelTakeover {
         if (owner == null
                 || !(owner.takeoverItemFrame
                         || owner.declaredPartsEnabled
-                        || declaredRequest && owner.rigidBakedEnabled())
-                || !(declaredRequest ? pbr.declaredModelEligible() : pbr.rigidEligible())
+                        || existing && owner.rigidBakedEnabled())
+                || !(existing ? pbr.declaredModelEligible() : pbr.rigidEligible())
                 || owner.rigidOrdinal >= 1024) return false;
         var texture = TextureProxy.TASKS.owner(pbr.rigidTexture());
         if (texture == null) return false;
-        Source source = SOURCES.get(model);
+        Source source = SOURCES.getAndMoveToLast(model);
         if (source == null) {
             if (SOURCES.size() >= CAPACITY) {
                 ++declines;
@@ -395,7 +292,7 @@ public final class BakedModelTakeover {
         source.used = frame;
         if (source.quads.isEmpty()) return true;
         List<Integer> tints;
-        if (REUSE_UNTINTED_REQUEST && (tint == UNTINTED_REQUEST || !source.hasTintedQuads)) {
+        if (tint == UNTINTED_REQUEST || !source.hasTintedQuads) {
             tints = source.untinted;
         } else {
             // Preserve the count and order of callbacks supplied by item sources.
@@ -403,103 +300,39 @@ public final class BakedModelTakeover {
             for (var quad : source.quads) colours.add(tint.colour(quad));
             tints = List.copyOf(colours);
         }
-        var appearance = new Appearance(light, overlay, existing, red, green, blue, tints);
-        Version found = null;
-        var material = PBRMaterialContext.snapshot();
-        for (int i = 0, n = source.versions.size(); i < n; i++) {
-            var version = source.versions.get(i);
-            if (version.geometry.layer == pbr.rigidLayer
-                    && version.geometry.texture.equals(texture)
-                    && version.glint == glint
-                    && java.util.Objects.equals(version.glintTexture, glintTexture)
-                    && version.material.equals(material)
-                    && version.appearance.equals(appearance)) {
-                found = version;
-                break;
-            }
-        }
+        var appearance = new Appearance(overlay, existing, red, green, blue, tints);
+        var key =
+                new VersionKey(
+                        source,
+                        appearance,
+                        pbr.rigidLayer,
+                        texture,
+                        glint,
+                        glintTexture,
+                        PBRMaterialContext.snapshot());
+        var found = VERSIONS.get(key);
         if (found == null) {
             long required = (long) source.quads.size() * 4 * 128;
-            if (required > BYTE_CAPACITY) {
-                emit(source, appearance, consumer, pose);
+            if (!LocalGeometryCache.WORLD.fits(required)) {
+                key.emit(output, pose);
                 ++declines;
                 return true;
             }
-            while (VERSIONS.size() >= CAPACITY || bytes + required > BYTE_CAPACITY) {
-                var oldest =
-                        VERSIONS.stream()
-                                .filter(v -> v.used != frame)
-                                .min(Comparator.comparingLong(v -> v.used))
-                                .orElse(null);
-                if (oldest == null) {
-                    emit(source, appearance, output, pose);
-                    ++declines;
-                    return true;
-                }
-                VERSIONS.remove(oldest);
-                oldest.source.versions.remove(oldest);
-                bytes -= oldest.bytes;
-                oldest.geometry.close();
+            var geometry = new RigidModelCapture.Entry<>(key, glint, glintTexture);
+            found = VERSIONS.admit(key, geometry, required);
+            if (found == null) {
+                key.emit(output, pose);
+                ++declines;
+                return true;
             }
-            var recipe = recipe(source.quads, appearance);
-            var geometry =
-                    new RigidModelCapture.Entry(
-                            RigidModelCapture.nextResourceId(),
-                            model,
-                            pbr.rigidLayer,
-                            texture,
-                            recipe,
-                            glint,
-                            glintTexture);
-            found = new Version(source, appearance, geometry, glint, glintTexture);
-            VERSIONS.add(found);
-            source.versions.add(found);
-            bytes += required;
             ++builds;
         }
-        found.used = frame;
-        try (var ownership = TakeoverSubmission.Ownership.open()) {
-            ownership.claim(TakeoverSubmission.Executor.DIRECT);
-            owner.addRigidDraw(
-                    RigidModelCapture.draw(
-                                    found.geometry,
-                                    pose.pose(),
-                                    owner.rigidInstance,
-                                    owner.rigidOrdinal++)
-                            .capturedBy(pbr));
-        }
+        owner.addRigidDraw(
+                RigidModelCapture.draw(
+                                found, pose.pose(), owner.rigidInstance, owner.rigidOrdinal++)
+                        .capturedBy(pbr));
         ++draws;
         return true;
-    }
-
-    static List<RigidModelCapture.Quad> recipe(List<BakedQuad> quads, Appearance a) {
-        var result = new ArrayList<RigidModelCapture.Quad>(quads.size());
-        int i = 0;
-        for (var q : quads) {
-            int colour = a.tints.get(i++);
-            float r = a.existing ? ((colour >> 16) & 255) / 255f : q.isTinted() ? a.red : 1;
-            float g = a.existing ? ((colour >> 8) & 255) / 255f : q.isTinted() ? a.green : 1;
-            float b = a.existing ? (colour & 255) / 255f : q.isTinted() ? a.blue : 1;
-            float alpha = a.existing ? (colour >>> 24) / 255f : 1;
-            result.add(
-                    new RigidModelCapture.Quad(
-                            q,
-                            new float[] {1, 1, 1, 1},
-                            r,
-                            g,
-                            b,
-                            alpha,
-                            new int[] {a.light, a.light, a.light, a.light},
-                            a.overlay,
-                            a.existing,
-                            false));
-        }
-        return List.copyOf(result);
-    }
-
-    private static void emit(
-            Source source, Appearance appearance, VertexConsumer target, PoseStack.Pose pose) {
-        for (var quad : recipe(source.quads, appearance)) quad.emit(target, pose);
     }
 
     private static final class UnsupportedSource extends IllegalArgumentException {}

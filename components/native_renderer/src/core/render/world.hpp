@@ -79,6 +79,7 @@ class World : public SharedObject<World> {
     std::shared_ptr<Instancing> instancing();
     std::shared_ptr<mcvr::LodScene> lodScene();
     mcvr::scene::Spaces &spaces();
+    const mcvr::scene::SpacesState &spaceState() const;
 
     void setCameraPos(glm::dvec3 cameraPos);
     glm::dvec3 getCameraPos();

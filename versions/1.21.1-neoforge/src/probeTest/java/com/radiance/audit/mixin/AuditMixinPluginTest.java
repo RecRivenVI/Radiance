@@ -119,6 +119,26 @@ class AuditMixinPluginTest {
     }
 
     @Test
+    void accessorFixtureRequiresIsolatedAdmissionMode() {
+        var key = "radiance.audit.worldMaterials134";
+        var previous = System.getProperty(key);
+        var name = "com.radiance.audit.mixin.ModelFacesAccessor";
+        var target = "net.minecraft.client.resources.model.SimpleBakedModel";
+        try {
+            var plugin = new AuditMixinPlugin(type -> true, () -> true);
+            System.clearProperty(key);
+            assertFalse(plugin.shouldApplyMixin(target, name));
+            System.setProperty(key, "source-admission");
+            assertTrue(plugin.shouldApplyMixin(target, name));
+            assertFalse(
+                    new AuditMixinPlugin(type -> true, () -> false).shouldApplyMixin(target, name));
+        } finally {
+            if (previous == null) System.clearProperty(key);
+            else System.setProperty(key, previous);
+        }
+    }
+
+    @Test
     void sourceMutationNeverLoadsInAnOrdinaryOrPerformanceRun() {
         String key = "radiance.audit.unregisteredSource";
         String previous = System.getProperty(key);

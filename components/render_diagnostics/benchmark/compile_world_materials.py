@@ -1,6 +1,7 @@
-"""Compile configured built-in shader requests with their default attribute contracts."""
+"""Compile registered built-in hot variants or an external pack's declared shader graph."""
 from pathlib import Path
 import json
+import os
 import re
 import subprocess
 import hashlib
@@ -42,6 +43,14 @@ def requests(pack, values=None):
                 elif isinstance(value, (dict, list)): yield from walk(value, definitions)
         elif isinstance(item, list):
             for child in item: yield from walk(child, inherited)
+    if 'passes' not in configuration:
+        # The built-in executor owns its graph in C++. Reuse the offline hot-variant
+        # registry rather than preserving a second, non-executed JSON graph.
+        sys.path.insert(0, str(ROOT/'components/native_renderer/tests'))
+        from verify_hot_path_spirv import COMMON, VARIANTS
+        for shader, definitions in VARIANTS.values():
+            yield 'world/'+shader, attributes | COMMON | definitions
+        return
     configured_passes = {}
     for original in configuration['passes']:
         current = original
@@ -117,7 +126,8 @@ def main(pipeline=None,candidate=None,use_source=False,attributes=None):
                     unique[(path,tuple(sorted(selected.items())))]=selected
         for (path, _), definitions in unique.items():
             index = len(report)
-            command = ['C:/VulkanSDK/1.4.341.1/Bin/glslangValidator.exe', '-V', '--target-env', 'vulkan1.2',
+            sdk = Path(os.environ['VULKAN_SDK'])/'Bin'
+            command = [str(sdk/'glslc.exe'), '-O', '--target-env=vulkan1.4',
                        '-I' + str(pack), '-I' + str(SOURCE / 'shader'), '-I' + str(SOURCE)]
             command += ['-D' + key + '=' + str(value) for key, value in definitions.items()]
             source = pack / path
@@ -128,6 +138,9 @@ def main(pipeline=None,candidate=None,use_source=False,attributes=None):
             if result.returncode:
                 print(name, path, result.stdout + result.stderr, flush=True)
                 break
+            subprocess.run([str(sdk/'spirv-val.exe'), '--target-env', 'vulkan1.4', '--scalar-block-layout', str(OUTPUT/f'{index}.spv')], check=True)
+        if not report:
+            raise RuntimeError('No shader requests; compilation cannot pass an empty graph')
         if not report[-1]['passed']: break
     (OUTPUT / 'compile.json').write_text(json.dumps(report, indent=2) + '\n', encoding='utf8')
     print('Configured shader requests:', len(report), 'pass:', all(item['passed'] for item in report))

@@ -50,4 +50,19 @@ public abstract class ModelPartPersistentMixins implements PartModelCapture.Sour
         if (PartModelCapture.capture(this, cubes, pose, consumer, light, overlay, color))
             ci.cancel();
     }
+
+    @Mixin(PoseStack.Pose.class)
+    public abstract static class PoseCopy
+            implements com.radiance.client.vertex.BoundPartCapture.PoseCopy {
+        @Shadow boolean trustedNormals;
+
+        @Override
+        public void radiance$copyFrom(PoseStack.Pose source) {
+            var target = (PoseStack.Pose) (Object) this;
+            target.pose().set(source.pose());
+            target.normal().set(source.normal());
+            // Vanilla may normalize transformed normals after non-uniform scale.
+            trustedNormals = ((PoseCopy) (Object) source).trustedNormals;
+        }
+    }
 }

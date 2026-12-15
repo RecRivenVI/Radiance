@@ -83,9 +83,14 @@ public final class MaterialFaces {
     }
 
     public static int capture(RenderType layer, java.util.function.DoubleConsumer lineWidth) {
-        var snapshot = captureSnapshot(layer);
+        var snapshot = drawState(layer);
         if (lineWidth != null) lineWidth.accept(snapshot.lineWidth());
         return snapshot.faces();
+    }
+
+    public static com.radiance.render.contract.DrawStateSnapshot drawState(RenderType layer) {
+        var declared = StaticDrawStates.capture(layer);
+        return declared != null ? declared : captureSnapshot(layer);
     }
 
     public static com.radiance.render.contract.DrawStateSnapshot captureSnapshot(RenderType layer) {

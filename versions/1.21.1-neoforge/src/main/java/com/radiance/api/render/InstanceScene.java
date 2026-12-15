@@ -13,7 +13,7 @@ import org.lwjgl.system.MemoryUtil;
  * Model IDs are local to this scene, not Vulkan addresses. Close after source/world invalidation.
  */
 public final class InstanceScene implements AutoCloseable {
-    public static final int VERTEX_BYTES = 56;
+    private static final int VERTEX_BYTES = 56;
     private static final int BOUND_INSTANCE_BYTES =
             RenderAbi.BOUND_INSTANCE_HEADER_BYTES + RenderAbi.CANONICAL_INSTANCE_BYTES;
 

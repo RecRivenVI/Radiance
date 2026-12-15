@@ -3,6 +3,7 @@ package com.radiance.client.gui;
 import com.radiance.client.pipeline.Module;
 import com.radiance.client.pipeline.Pipeline;
 import com.radiance.client.pipeline.Presets;
+import com.radiance.client.pipeline.ShaderPackRepository;
 import com.radiance.client.pipeline.config.AttributeConfig;
 import java.util.ArrayList;
 import java.util.List;
@@ -39,6 +40,8 @@ public class RenderPipelineScreen extends Screen {
     private Button secondaryBtn;
     private CompletableFuture<Void> rebuildFuture = null;
     private boolean rebuildQueued = false;
+    private final Pipeline.Editor editor = Pipeline.edit();
+    private boolean failed;
 
     private static final String RENDER_PIPELINE_PRESET_NAME = "render_pipeline.preset.name";
 
@@ -49,7 +52,7 @@ public class RenderPipelineScreen extends Screen {
 
         registerDefaultPresets();
 
-        String presetName = Pipeline.processPresetName(Pipeline.getActivePreset());
+        String presetName = Pipeline.getActivePreset();
         if (presetName != null) {
             for (PresetEntry e : presets) {
                 if (e != null && e.name() != null && e.name().equals(presetName)) {
@@ -97,7 +100,7 @@ public class RenderPipelineScreen extends Screen {
                                 Component.translatable(RENDER_PIPELINE_SCREEN_SHADER_PACK),
                                 button ->
                                         Minecraft.getInstance()
-                                                .setScreen(new ShaderPackScreen(this)))
+                                                .setScreen(new ShaderPackScreen(this, editor)))
                         .bounds(shaderPackX, 6, shaderPackW, 20)
                         .build());
 
@@ -132,6 +135,7 @@ public class RenderPipelineScreen extends Screen {
                         Button.builder(
                                         Component.translatable(RENDER_PIPELINE_SCREEN_RELOAD),
                                         button -> {
+                                            editor.reload();
                                             applyActivePreset();
                                         })
                                 .bounds(secondaryX + secondaryW + 5, 6, 100, 20)
@@ -171,9 +175,16 @@ public class RenderPipelineScreen extends Screen {
             return;
         }
 
-        syncPresetToPipeline();
-
-        rebuildQueued = true;
+        try {
+            if (editor.applyWithoutRebuild()) {
+                minecraft.setScreen(parent);
+                return;
+            }
+            failed = false;
+            rebuildQueued = true;
+        } catch (RuntimeException error) {
+            reportFailure(error);
+        }
     }
 
     @Override
@@ -188,9 +199,14 @@ public class RenderPipelineScreen extends Screen {
             return;
         }
 
-        rebuildFuture.join();
-        rebuildFuture = null;
-        Minecraft.getInstance().setScreen(parent);
+        try {
+            rebuildFuture.join();
+            minecraft.setScreen(parent);
+        } catch (java.util.concurrent.CompletionException error) {
+            reportFailure(error);
+        } finally {
+            rebuildFuture = null;
+        }
     }
 
     @Override
@@ -200,7 +216,7 @@ public class RenderPipelineScreen extends Screen {
             renderRebuildOverlay(context);
             if (rebuildQueued) {
                 rebuildQueued = false;
-                rebuildFuture = CompletableFuture.runAsync(Pipeline::build);
+                rebuildFuture = CompletableFuture.runAsync(editor::apply);
             }
             return;
         }
@@ -215,7 +231,10 @@ public class RenderPipelineScreen extends Screen {
 
         context.drawString(
                 font,
-                Component.translatable(RENDER_PIPELINE_SCREEN_BACK_HINT),
+                Component.translatable(
+                        failed
+                                ? "options.video.features.failed"
+                                : RENDER_PIPELINE_SCREEN_BACK_HINT),
                 10,
                 headerHeight + 8,
                 0xFFEAEAEA);
@@ -345,6 +364,12 @@ public class RenderPipelineScreen extends Screen {
                 0xFFEAEAEA);
     }
 
+    private void reportFailure(RuntimeException error) {
+        if (Pipeline.isDeviceLostFailure(error)) throw error;
+        com.radiance.client.RadianceClient.LOGGER.error("Cannot apply render settings", error);
+        failed = true;
+    }
+
     private boolean isRebuilding() {
         return rebuildQueued || rebuildFuture != null;
     }
@@ -414,6 +439,10 @@ public class RenderPipelineScreen extends Screen {
         if (isRebuilding()) {
             return true;
         }
+        if (failed && keyCode == org.lwjgl.glfw.GLFW.GLFW_KEY_ESCAPE) {
+            minecraft.setScreen(parent);
+            return true;
+        }
         return super.keyPressed(keyCode, scanCode, modifiers);
     }
 
@@ -428,19 +457,8 @@ public class RenderPipelineScreen extends Screen {
     private record PresetEntry(String name) {}
 
     private void registerDefaultPresets() {
-        this.presets.clear();
-        if (Pipeline.isPresetAvailable(Presets.RT_DLSSRR.key)) {
-            this.presets.add(new PresetEntry(Presets.RT_DLSSRR.key));
-        }
-        if (Pipeline.isPresetAvailable(Presets.RT_NRD_DLSS.key)) {
-            this.presets.add(new PresetEntry(Presets.RT_NRD_DLSS.key));
-        }
-        if (Pipeline.isPresetAvailable(Presets.RT_NRD_FSR.key)) {
-            this.presets.add(new PresetEntry(Presets.RT_NRD_FSR.key));
-        }
-        if (Pipeline.isPresetAvailable(Presets.RT_NRD_XESS.key)) {
-            this.presets.add(new PresetEntry(Presets.RT_NRD_XESS.key));
-        }
+        for (Presets preset : Presets.values())
+            if (Pipeline.isPresetAvailable(preset.key)) presets.add(new PresetEntry(preset.key));
     }
 
     private void applyActivePreset() {
@@ -455,18 +473,15 @@ public class RenderPipelineScreen extends Screen {
             return;
         }
 
-        Pipeline.switchToPresetMode(activePreset.name(), false);
-
-        List<Module> modules = new ArrayList<>(Pipeline.INSTANCE.getModules());
-
-        for (Module m : modules) {
+        editor.selectPreset(activePreset.name());
+        for (Module m : editor.modules()) {
             PresetModuleBlock block = new PresetModuleBlock(m);
             presetBlocks.add(block);
             if (m.attributeConfigs == null || m.attributeConfigs.isEmpty()) {
                 continue;
             }
             for (AttributeConfig cfg : m.attributeConfigs) {
-                if (Pipeline.isRayTracingShaderPackAttribute(m, cfg)) {
+                if (ShaderPackRepository.isRayTracingShaderPackAttribute(m, cfg)) {
                     continue;
                 }
                 List<AbstractWidget> ws = buildPresetWidgets(m, cfg);
@@ -487,10 +502,6 @@ public class RenderPipelineScreen extends Screen {
                             .append(Component.literal(": "))
                             .append(activePresetText));
         }
-    }
-
-    private void syncPresetToPipeline() {
-        Pipeline.savePipeline();
     }
 
     private List<AbstractWidget> buildPresetWidgets(Module module, AttributeConfig cfg) {

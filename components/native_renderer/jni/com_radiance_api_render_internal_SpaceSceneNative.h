@@ -33,30 +33,6 @@ JNIEXPORT void JNICALL Java_com_radiance_api_render_internal_SpaceSceneNative_re
 
 /*
  * Class:     com_radiance_api_render_internal_SpaceSceneNative
- * Method:    motion
- * Signature: (JJ[D[DDDD)V
- */
-JNIEXPORT void JNICALL Java_com_radiance_api_render_internal_SpaceSceneNative_motion
-  (JNIEnv *, jclass, jlong, jlong, jdoubleArray, jdoubleArray, jdouble, jdouble, jdouble);
-
-/*
- * Class:     com_radiance_api_render_internal_SpaceSceneNative
- * Method:    sample
- * Signature: (JD)V
- */
-JNIEXPORT void JNICALL Java_com_radiance_api_render_internal_SpaceSceneNative_sample
-  (JNIEnv *, jclass, jlong, jdouble);
-
-/*
- * Class:     com_radiance_api_render_internal_SpaceSceneNative
- * Method:    lighting
- * Signature: (JIF[D)V
- */
-JNIEXPORT void JNICALL Java_com_radiance_api_render_internal_SpaceSceneNative_lighting
-  (JNIEnv *, jclass, jlong, jint, jfloat, jdoubleArray);
-
-/*
- * Class:     com_radiance_api_render_internal_SpaceSceneNative
  * Method:    sectionColour
  * Signature: (J[F[F)V
  */

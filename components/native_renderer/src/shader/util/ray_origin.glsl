@@ -1,12 +1,14 @@
 #ifndef RAY_ORIGIN_GLSL
 #define RAY_ORIGIN_GLSL
-// Move off the departing geometric interface, not through a whole material.
-// The error allowance scales with float precision in camera-relative coordinates;
-// it does not grant an exemption to another triangle or another water boundary.
-vec3 offsetQueryOrigin(vec3 position, vec3 geometricNormal, vec3 direction) {
+// A pane can be centimetres from the eye but hundreds of blocks from the
+// snapped TLAS origin. Bound rounding in both spaces, projected onto the
+// departing plane, before converting the origin for traversal.
+vec3 offsetQueryOrigin(vec3 position, vec3 geometricNormal, vec3 direction, vec3 tracePosition) {
     vec3 normal = dot(direction, geometricNormal) >= 0.0 ? geometricNormal : -geometricNormal;
     float magnitude = max(abs(position.x), max(abs(position.y), abs(position.z)));
-    float error = max(0.0000001, magnitude * 0.00000095367431640625);
+    const float epsilon = 1.1920928955078125e-7;
+    float sceneError = 4.0 * epsilon * dot(abs(normal), abs(tracePosition));
+    float error = max(sceneError, max(1e-7, 8.0 * epsilon * magnitude));
     vec3 shifted = position + normal * error;
     for (int axis = 0; axis < 3; ++axis) {
         if (normal[axis] == 0.0) continue;
@@ -19,5 +21,9 @@ vec3 offsetQueryOrigin(vec3 position, vec3 geometricNormal, vec3 direction) {
         shifted[axis] = uintBitsToFloat(bits);
     }
     return shifted;
+}
+
+vec3 offsetQueryOrigin(vec3 position, vec3 geometricNormal, vec3 direction) {
+    return offsetQueryOrigin(position, geometricNormal, direction, vec3(0));
 }
 #endif

@@ -12,6 +12,7 @@
 #include "core/render/modules/world/nrd/nrd_module.hpp"
 #include "core/render/modules/world/svgf/blue_noise.hpp"
 #include "core/render/path_tracing_scene.hpp"
+#include "core/world_pipeline/named_scene_adapter.hpp"
 #include "core/render/pipeline.hpp"
 #include "core/render/render_framework.hpp"
 #include "core/render/renderer.hpp"
@@ -176,6 +177,7 @@ class PathTracingModule::ExternalAdapter {
     void init(const std::shared_ptr<Framework> &framework, const std::shared_ptr<WorldPipeline> &worldPipeline) {
         framework_ = framework;
         worldPipeline_ = worldPipeline;
+        worldPipeline->needsNamedTraversal = true;
         const uint32_t frameCount = framework->recordingContextCount();
         for (auto &vec : outputs_) { vec.resize(frameCount); }
         coverageNoise_ = std::make_shared<BlueNoise>(framework->device(), framework->vma());
@@ -222,6 +224,8 @@ class PathTracingModule::ExternalAdapter {
         const auto vma = framework->vma();
         const uint32_t frameCount = framework->recordingContextCount();
 
+        namedScene_.clear();
+        namedScene_.palette = hitgroups::Palette{};
         shaderPack_ = std::make_shared<ShaderPack>(framework);
         std::string error;
         if (!shaderPack_->initialize(config, error, false)) {
@@ -350,6 +354,9 @@ class PathTracingModule::ExternalAdapter {
 
         std::vector<ShaderPack::ShaderCreateInfo> allRequests;
         const auto &packCfg = shaderPack_->shaderPack();
+        for (const auto &pass : packCfg.passes)
+            if (pass.type == ShaderPackLoader::PassConfig::Type::RayTracing)
+                for (const auto &group : pass.rayTracing.hitGroups) namedScene_.palette.add(group.name);
         for (const auto &passCfg : packCfg.passes) {
             if (passCfg.stage != ShaderPackLoader::Stage::RayTracing) { continue; }
             if (passCfg.type == ShaderPackLoader::PassConfig::Type::FullScreen) {
@@ -589,6 +596,7 @@ class PathTracingModule::ExternalAdapter {
                     cfg.rayGenShader = rgen;
                     cfg.defaultHitGroupName = p.config.defaultHitGroupName;
                     cfg.frameCount = frameCount;
+                    cfg.hitPalette = namedScene_.palette.names();
                     cfg.isSharcUpdate = (rgen == p.rayGenUpdateShader && p.isSharcUpdatePass);
                     for (const auto &m : p.missShaders) { cfg.missShaders.emplace_back(m.name, m.shader); }
                     for (const auto &hg : p.hitShaderGroups) {
@@ -600,7 +608,6 @@ class PathTracingModule::ExternalAdapter {
                 auto queryBuilt = buildPipelineFrom(p.rayGenQueryShader);
                 p.queryPipeline = queryBuilt.pipeline;
                 p.querySbts = queryBuilt.sbts;
-                p.hitGroupLayouts = queryBuilt.hitGroupLayouts;
                 allSbts.insert(allSbts.end(), p.querySbts.begin(), p.querySbts.end());
                 if (p.isSharcUpdatePass) {
                     auto updateBuilt = buildPipelineFrom(p.rayGenUpdateShader);
@@ -632,7 +639,15 @@ class PathTracingModule::ExternalAdapter {
         const auto snapshot = worldCtx ? worldCtx->sceneForRecording(*frameCtx) : nullptr;
         if (!snapshot) { mcvr::failure::invariant("Record external pack", "SceneService did not publish a snapshot"); }
 
-        const auto worldUniform = snapshot->worldUniform;
+        // External v1 traversal is camera-relative. Adapt a private uniform copy;
+        // the published recording parameters remain immutable for other consumers.
+        auto worldUniform = vk::HostVisibleBuffer::create(
+            framework->vma(), framework->device(), sizeof(vk::Data::WorldUBO), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+        auto adapted = *static_cast<const vk::Data::WorldUBO *>(snapshot->worldUniform->mappedPtr());
+        adapted.sceneCameraOffset = glm::vec4(0);
+        adapted.sceneReserved = glm::vec4(0);
+        worldUniform->uploadToBuffer(&adapted);
+        framework->frameResourceRetainer().retain(worldUniform);
         auto *ubo = static_cast<vk::Data::WorldUBO *>(worldUniform->mappedPtr());
         ubo->chunkStorageSectionPos.w = 0;
         ubo->cameraEffectTextureIDs.w = 0;
@@ -647,7 +662,14 @@ class PathTracingModule::ExternalAdapter {
         shaderPack_->bindRuntimeResources(table, 5, f);
 
         table->bindBuffer(worldUniform, 2, 0);
-        table->bindBuffer(snapshot->previousWorldUniform, 2, 1);
+        auto previousUniform = vk::HostVisibleBuffer::create(
+            framework->vma(), framework->device(), sizeof(vk::Data::WorldUBO), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+        auto previousParameters = *static_cast<const vk::Data::WorldUBO *>(snapshot->previousWorldUniform->mappedPtr());
+        previousParameters.sceneCameraOffset = glm::vec4(0);
+        previousParameters.sceneReserved = glm::vec4(0);
+        previousUniform->uploadToBuffer(&previousParameters);
+        framework->frameResourceRetainer().retain(previousUniform);
+        table->bindBuffer(previousUniform, 2, 1);
         table->bindBuffer(snapshot->skyUniform, 2, 2);
 
         if (coverageNoisePending_) {
@@ -666,7 +688,7 @@ class PathTracingModule::ExternalAdapter {
             coverageNoisePending_ = false;
         }
 
-        const auto &scene = snapshot->pathTracing;
+        const auto scene = namedScene_.prepare(snapshot->pathTracing, framework, cmd);
         auto buffers = Renderer::instance().buffers();
         if (Renderer::options.collectChunkEmission && snapshot->sectionLights) {
             table->bindBuffer(snapshot->sectionLights, 1, 9);
@@ -790,9 +812,7 @@ class PathTracingModule::ExternalAdapter {
                         }
                         if (scene && scene->tlas) {
                             auto &sp = *sharcUpdatePass_;
-                            scene->setupHitGroupSbt(sp.hitGroupNameToIndex, sp.fallbackHitGroupIndex,
-                                                    sp.shadowHitGroupIndex, sp.hitGroupLayouts.at(f), cmd,
-                                                    sp.updateSbts.at(f), nullptr, sp.config.name);
+                            scene->observeStaticHitSbt();
                             updateSharcConfig(f, config);
                             table->bindBuffer(sharcConfigBuffers_[f], 4, 0);
                             addBarriers(sp.config.inputs.images, sp.config.inputs.buffers, sp.config.outputs.images,
@@ -853,9 +873,7 @@ class PathTracingModule::ExternalAdapter {
                             }
                         } else if constexpr (std::is_same_v<T, std::shared_ptr<RayTracingPass>>) {
                             if (!scene || !scene->tlas) { return; }
-                            scene->setupHitGroupSbt(pass->hitGroupNameToIndex, pass->fallbackHitGroupIndex,
-                                                    pass->shadowHitGroupIndex, pass->hitGroupLayouts.at(f), cmd,
-                                                    nullptr, pass->querySbts.at(f), pass->config.name);
+                            scene->observeStaticHitSbt();
                             addBarriers(pass->config.inputs.images, pass->config.inputs.buffers,
                                         pass->config.outputs.images, pass->config.outputs.buffers);
                             if (pass->querySharcEnabled) {
@@ -919,11 +937,7 @@ class PathTracingModule::ExternalAdapter {
                 }
             }
         }
-        for (auto &variant : passes_) {
-            if (auto rtp = std::get_if<std::shared_ptr<RayTracingPass>>(&variant)) {
-                for (auto &layout : (*rtp)->hitGroupLayouts) { layout.reset(); }
-            }
-        }
+        namedScene_.clear();
         if (shaderPack_) {
             shaderPack_->setRuntimeResourceExpressionVariables(expressionVariables());
             shaderPack_->refreshRuntimeBuffers();
@@ -1052,6 +1066,7 @@ class PathTracingModule::ExternalAdapter {
         sharcPrevCam_ = pos;
     }
 
+    NamedSceneAdapter namedScene_;
     std::weak_ptr<Framework> framework_;
     std::weak_ptr<WorldPipeline> worldPipeline_;
     std::shared_ptr<ShaderPack> shaderPack_;
@@ -1145,10 +1160,6 @@ void PathTracingModule::init(std::shared_ptr<Framework> framework, std::shared_p
 
 void PathTracingModule::setUnusedOutputMask(uint32_t mask) {
     resources_.setUnusedOutputMask(mask);
-}
-
-void PathTracingModule::setSparseOpticalConsumer(const std::shared_ptr<NrdModule> &consumer) {
-    resources_.setSparseOpticalConsumer(consumer);
 }
 
 bool PathTracingModule::setOrCreateInputImages(std::vector<std::shared_ptr<vk::DeviceLocalImage>> &,

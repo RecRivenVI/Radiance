@@ -60,6 +60,8 @@ class Renderer : public Singleton<Renderer> {
     uint64_t producerFramebufferBindings() const;
     bool producerFramebufferTexture(uint32_t id) const;
     std::shared_ptr<Buffers> buffers(const FrameworkContext *overlay = nullptr);
+    uint32_t allocatePersistentBufferName();
+    void releasePersistentBufferName(uint32_t id);
     std::shared_ptr<World> world(const FrameworkContext *input = nullptr);
     std::shared_ptr<World> inputWorld();
     std::shared_ptr<Chunks> sectionInput() const;
@@ -68,6 +70,7 @@ class Renderer : public Singleton<Renderer> {
 
   private:
     Renderer(GLFWwindow *window);
+    std::shared_ptr<Buffers> bufferStore();
 
     std::shared_ptr<Framework> framework_;
     std::shared_ptr<Textures> textures_;

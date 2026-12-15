@@ -8,8 +8,8 @@ import com.radiance.api.audit.RenderAuditBridge;
 import com.radiance.client.constant.Constants;
 import com.radiance.client.proxy.vulkan.BufferProxy;
 import com.radiance.client.proxy.vulkan.FramebufferProxy;
-import com.radiance.client.proxy.vulkan.TextureProxy;
 import com.radiance.client.proxy.world.EntityProxy;
+import com.radiance.client.proxy.world.SubmissionStrings;
 import com.radiance.client.render.*;
 import com.radiance.client.texture.TextureTracker;
 import com.radiance.client.vertex.PBRVertexConsumer;
@@ -27,11 +27,13 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Supplier;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.renderer.MultiBufferSource;
 import net.minecraft.client.renderer.RenderStateShard;
 import net.minecraft.client.renderer.RenderType;
 import net.minecraft.client.renderer.ShaderInstance;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.phys.Vec3;
+import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
 
 /** Synchronous bridge from a RenderType-owned MeshData draw to the native world BLAS batch. */
@@ -179,9 +181,6 @@ public final class WorldScene {
                             resourceGeneration,
                             cameraOrigin);
         }
-        OutputOwnership.beginEpoch(
-                new com.radiance.render.contract.SceneOwnership.Epoch(
-                        context.worldToken(), context.frameToken(), context.resourceGeneration()));
         int nativeStatus =
                 EntityProxy.beginWorldMeshFrame(
                         context.worldToken(), context.frameToken(), context.resourceGeneration());
@@ -280,23 +279,23 @@ public final class WorldScene {
         return token == null || token.closed ? null : token.context;
     }
 
-    /** Includes source callbacks outside named stages; raster previews keep their own scope. */
-    public static boolean capturingWorld() {
-        FrameToken token = CURRENT_FRAME.get();
-        return token != null && !token.closed;
-    }
-
+    /** Includes callbacks outside named stages but never claims an offscreen target. */
     public static boolean capturingDefaultWorld(Object level) {
         FrameToken token = CURRENT_FRAME.get();
-        if (token == null || token.closed || token.context.levelIdentity() != level) return false;
+        return token != null
+                && token.context.levelIdentity() == level
+                && capturingDefaultWorld(token);
+    }
+
+    public static boolean capturingDefaultWorld() {
+        return capturingDefaultWorld(CURRENT_FRAME.get());
+    }
+
+    private static boolean capturingDefaultWorld(FrameToken token) {
+        if (token == null || token.closed) return false;
         var stage = currentStage();
         return (stage == null || stage.targetKind() == TargetKind.DEFAULT_WORLD)
                 && FramebufferProxy.boundFramebuffer(FramebufferProxy.DRAW_FRAMEBUFFER) == 0;
-    }
-
-    static long activeFrameToken() {
-        FrameToken token = CURRENT_FRAME.get();
-        return token == null || token.closed ? -1 : token.context.frameToken();
     }
 
     static FrameContext submissionFrame() {
@@ -307,85 +306,6 @@ public final class WorldScene {
     public static Submission submit(
             RenderType renderType, MeshData mesh, Object sourceOwner, String contentName) {
         return submit(renderType, mesh, sourceOwner, contentName, Constants.RayTracingFlags.WORLD);
-    }
-
-    /**
-     * Already interpreted, deforming local quads. CPU input is copied before return; fixed quad
-     * topology and source identity retain the ordinary dynamic history/retirement contract. The
-     * caller owns the buffer and must supply a unique stable identity in its live world.
-     */
-    public static Submission submitDeformingQuads(
-            int identity,
-            ByteBuffer vertices,
-            int count,
-            com.radiance.client.texture.TextureTasks.Owner texture,
-            Vec3 origin) {
-        Objects.requireNonNull(texture);
-        Objects.requireNonNull(origin);
-        if (!vertices.isDirect()
-                || count <= 0
-                || count % 4 != 0
-                || vertices.remaining() != Math.multiplyExact(count, 128)
-                || !Double.isFinite(origin.x)
-                || !Double.isFinite(origin.y)
-                || !Double.isFinite(origin.z))
-            throw new IllegalArgumentException("Invalid deforming quad input");
-        var stage = STAGES.get().peek();
-        if (stage == null || stage.closed || !stage.nativeOpen || !isDefaultTarget())
-            return new Submission(Status.STALE, "No live world stage");
-        var c = stage.context;
-        if (c.frame().resourceGeneration() != currentResourceGeneration())
-            return new Submission(Status.STALE, "Resource generation changed");
-        ByteBuffer shader = MemoryUtil.memUTF8("radiance:interpreted_surface", true);
-        ByteBuffer material = MemoryUtil.memUTF8("default|source_deformation", true);
-        try {
-            int[] status = {NATIVE_STALE};
-            TextureProxy.TASKS.use(
-                    texture,
-                    () ->
-                            status[0] =
-                                    EntityProxy.queueWorldMeshV3(
-                                            c.frame().worldToken(),
-                                            c.frame().frameToken(),
-                                            c.frame().resourceGeneration(),
-                                            c.stageToken(),
-                                            c.stage().ordinal(),
-                                            Constants.Coordinates.WORLD.getValue(),
-                                            origin.x,
-                                            origin.y,
-                                            origin.z,
-                                            identity,
-                                            com.radiance.render.contract.RenderAbi.QUERY_WORLD,
-                                            com.radiance.render.contract.RenderAbi
-                                                    .GEOMETRY_WORLD_TRANSPARENT,
-                                            texture.id(),
-                                            Constants.VertexFormats.PBR_TRIANGLE.getValue(),
-                                            Constants.DrawModes.QUADS.getValue(),
-                                            Constants.IndexTypes.INT.getValue(),
-                                            count,
-                                            count / 4 * 6,
-                                            MemoryUtil.memAddress(vertices),
-                                            vertices.remaining(),
-                                            0,
-                                            0,
-                                            com.radiance.render.contract.RenderAbi.ALPHA_COVERAGE,
-                                            0,
-                                            MemoryUtil.memAddress(shader),
-                                            MemoryUtil.memAddress(material),
-                                            0,
-                                            0,
-                                            1,
-                                            1,
-                                            1,
-                                            1));
-            if (status[0] == NATIVE_ACCEPTED) stage.acceptedCount++;
-            return new Submission(
-                    status[0] == NATIVE_ACCEPTED ? Status.ACCEPTED : Status.STALE,
-                    "Source deformation");
-        } finally {
-            MemoryUtil.memFree(shader);
-            MemoryUtil.memFree(material);
-        }
     }
 
     private static Submission submit(
@@ -447,7 +367,7 @@ public final class WorldScene {
             return auditResult(auditId, Status.UNSUPPORTED, snapshot.unsupportedReason);
         }
         MeshData.DrawState drawState = mesh.drawState();
-        Integer vertexFormat = vertexFormatId(drawState.format());
+        Integer vertexFormat = Constants.VertexFormats.find(drawState.format());
         if (vertexFormat == null) {
             return auditResult(
                     auditId, Status.UNSUPPORTED, "unsupported vertex format " + drawState.format());
@@ -495,26 +415,24 @@ public final class WorldScene {
                 com.radiance.adapter.vanilla.VanillaMaterialAdapter.sourceColour(
                         renderType,
                         capturedState == null
-                                ? MaterialFaces.captureSnapshot(renderType)
+                                ? MaterialFaces.drawState(renderType)
                                 : capturedState);
         if (!drawSnapshot.finiteColour())
             return auditResult(auditId, Status.UNSUPPORTED, "non-finite draw colour");
         com.radiance.client.vertex.CapturedTextureUv.apply(mesh, drawSnapshot);
-        ByteBuffer shaderKey = MemoryUtil.memUTF8(snapshot.shaderKey, true);
-        ByteBuffer materialKey = MemoryUtil.memUTF8(snapshot.materialKey, true);
-        ByteBuffer lineStyle = null;
-        try {
+        try (var labels = new SubmissionStrings();
+                var stack = MemoryStack.stackPush()) {
+            ByteBuffer lineStyle = null;
             if (LineDrawAdapter.isLine(drawState.mode())) {
-                lineStyle =
-                        MemoryUtil.memCalloc(com.radiance.render.contract.LineContract.STYLE_BYTES);
+                lineStyle = stack.calloc(8, com.radiance.render.contract.LineContract.STYLE_BYTES);
                 var source =
                         lineOrigin == null
                                 ? LineSources.current(LineSources.NEOFORGE_EVENT)
                                 : lineOrigin.source();
                 var widthPolicy =
                         lineOrigin == null
-                                ? (drawState.mode() == VertexFormat.Mode.DEBUG_LINES
-                                                || drawState.mode()
+                                ? (renderType.mode() == VertexFormat.Mode.DEBUG_LINES
+                                                || renderType.mode()
                                                         == VertexFormat.Mode.DEBUG_LINE_STRIP
                                         ? com.radiance.render.contract.LineContract.WidthPolicy
                                                 .DEBUG
@@ -607,8 +525,8 @@ public final class WorldScene {
                             indexBytes,
                             snapshot.alphaMode,
                             snapshot.emission,
-                            MemoryUtil.memAddress(shaderKey),
-                            MemoryUtil.memAddress(materialKey),
+                            labels.address(snapshot.shaderKey),
+                            labels.address(snapshot.materialKey),
                             auditId,
                             lineStyle == null ? 0L : MemoryUtil.memAddress(lineStyle),
                             drawSnapshot.red(),
@@ -638,10 +556,6 @@ public final class WorldScene {
                     status == NATIVE_UNSUPPORTED
                             ? "native format/topology rejected the payload"
                             : "native world sink unavailable (status=" + status + ')');
-        } finally {
-            MemoryUtil.memFree(shaderKey);
-            MemoryUtil.memFree(materialKey);
-            if (lineStyle != null) MemoryUtil.memFree(lineStyle);
         }
     }
 
@@ -674,12 +588,67 @@ public final class WorldScene {
         }
     }
 
-    public static int submitCaptured(
+    /**
+     * World-space geometry, including original renderer layers. Unsubmitted captures are discarded.
+     */
+    public static Capture capture(Object owner, String prefix, float emission) {
+        return new Capture(owner, prefix, emission, Constants.RayTracingFlags.WORLD, 16384);
+    }
+
+    /** Priority-only geometry follows the existing foreground visibility rule. */
+    public static Capture capturePriority(Object owner, String prefix, float emission) {
+        return new Capture(owner, prefix, emission, Constants.RayTracingFlags.PRIORITY_ONLY, 4096);
+    }
+
+    public static final class Capture implements AutoCloseable {
+        private final Object owner;
+        private final String prefix;
+        private final Constants.RayTracingFlags visibility;
+        private StorageVertexConsumerProvider storage;
+
+        private Capture(
+                Object owner,
+                String prefix,
+                float emission,
+                Constants.RayTracingFlags visibility,
+                int initialSize) {
+            this.owner = Objects.requireNonNull(owner);
+            this.prefix = Objects.requireNonNull(prefix);
+            this.visibility = visibility;
+            storage = new StorageVertexConsumerProvider(initialSize, emission);
+        }
+
+        /** Borrowed until submit or close, including when the original callback throws. */
+        public MultiBufferSource.BufferSource buffers() {
+            return active();
+        }
+
+        public int submit() {
+            var batch = active();
+            storage = null;
+            return submitCaptured(batch, owner, prefix, visibility);
+        }
+
+        private StorageVertexConsumerProvider active() {
+            if (storage == null) throw new IllegalStateException("World capture already closed");
+            return storage;
+        }
+
+        @Override
+        public void close() {
+            if (storage == null) return;
+            var batch = storage;
+            storage = null;
+            batch.close();
+        }
+    }
+
+    static int submitCaptured(
             StorageVertexConsumerProvider provider, Object owner, String contentPrefix) {
         return submitCaptured(provider, owner, contentPrefix, Constants.RayTracingFlags.WORLD);
     }
 
-    public static int submitCaptured(
+    private static int submitCaptured(
             StorageVertexConsumerProvider provider,
             Object owner,
             String contentPrefix,
@@ -730,7 +699,6 @@ public final class WorldScene {
 
     public static void invalidateResources() {
         com.radiance.api.render.PersistentInstances.invalidate();
-        OutputOwnership.clear();
         long generation;
         synchronized (LIFECYCLE_LOCK) {
             generation = ++resourceGeneration;
@@ -741,7 +709,6 @@ public final class WorldScene {
     public static void invalidateWorld() {
         var cleanup = new com.radiance.client.render.LifecycleCleanup();
         cleanup.run(PersistentInstances::invalidate);
-        cleanup.run(OutputOwnership::clear);
         cleanup.run(RenderPlatform::worldClosed);
         cleanup.run(RenderSpace::worldClosed);
         synchronized (LIFECYCLE_LOCK) {
@@ -765,13 +732,6 @@ public final class WorldScene {
                 || mode == VertexFormat.Mode.QUADS
                 || mode == VertexFormat.Mode.TRIANGLE_STRIP
                 || mode == VertexFormat.Mode.TRIANGLE_FAN;
-    }
-
-    private static Integer vertexFormatId(VertexFormat format) {
-        for (Constants.VertexFormats candidate : Constants.VertexFormats.values()) {
-            if (candidate.getVertexFormat().equals(format)) return candidate.getValue();
-        }
-        return null;
     }
 
     static int stableSourceId(
@@ -973,10 +933,6 @@ public final class WorldScene {
             this.nativeOpen = nativeOpen;
         }
 
-        public FrameContext context() {
-            return context;
-        }
-
         public void commit() {
             requireOwner();
             committed = true;
@@ -1050,10 +1006,6 @@ public final class WorldScene {
 
         public int acceptedCount() {
             return acceptedCount;
-        }
-
-        public String staleReason() {
-            return staleReason;
         }
 
         public void commit() {

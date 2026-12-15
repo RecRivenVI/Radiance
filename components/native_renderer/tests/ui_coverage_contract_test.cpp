@@ -13,6 +13,23 @@ void expect(float actual, float expected, const char *label) {
 int main() {
     try {
         using Composition = mcvr::ui::DrawComposition;
+        const VkColorBlendEquationEXT sourceOver{
+            VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_OP_ADD,
+            VK_BLEND_FACTOR_ONE,       VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_OP_ADD};
+        for (const auto role : {mcvr::ui::GuiRole::Foreground, mcvr::ui::GuiRole::BackgroundEffect,
+                                mcvr::ui::GuiRole::WorldReplacement}) {
+            const auto state = mcvr::ui::hudlessBlend(role, Composition::SourceOver, sourceOver,
+                                                      VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_A_BIT);
+            if (state.writeMask != (role == mcvr::ui::GuiRole::BackgroundEffect ?
+                                        VkColorComponentFlags(VK_COLOR_COMPONENT_R_BIT) :
+                                        0u) ||
+                state.equation.srcAlphaBlendFactor != VK_BLEND_FACTOR_ZERO ||
+                state.equation.dstAlphaBlendFactor != VK_BLEND_FACTOR_ONE)
+                throw std::runtime_error("MRT must isolate foreground and preserve HUD-less alpha");
+        }
+        const auto modulation =
+            mcvr::ui::hudlessBlend(mcvr::ui::GuiRole::Foreground, Composition::BackgroundModulation, sourceOver, 15u);
+        if (modulation.writeMask != 7u || !modulation.background) throw std::runtime_error("MRT background RGB mask");
         const auto classify = [](bool attachment, bool blend, bool logic, VkBlendFactor src, VkBlendFactor dst,
                                  VkBlendOp operation = VK_BLEND_OP_ADD) {
             return mcvr::ui::drawComposition(attachment, blend, logic, {src, dst, operation});

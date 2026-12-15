@@ -46,7 +46,8 @@ struct OverlayDynamicDrawShaderInfo {
     GraphicsPipelineShaders shaders;
     vk::VertexLayoutInfo vertexLayout;
     bool customVertexLayout = false;
-    std::shared_ptr<vk::DynamicGraphicsPipeline> pipeline;
+    std::shared_ptr<vk::DynamicGraphicsPipeline> pipeline, mrtPipeline;
+    std::shared_ptr<vk::Shader> mrtFragmentShader;
 };
 
 struct OverlayTextureBinding {
@@ -67,19 +68,11 @@ struct CustomVertexBufferBinding {
 enum OverlayMode {
     NONE,
     DRAW,
-    DIAGRAM_DRAW,
     FRAMEBUFFER_DRAW,
     POST,
 };
 
 class UIModuleContext;
-
-struct EffectProgramRecord {
-    std::string key;
-    std::vector<uint32_t> spirv;
-    GraphicsPipelineShaders shaders;
-    std::vector<uint32_t> inputBindings;
-};
 
 struct EffectScratchImage {
     std::shared_ptr<vk::DeviceLocalImage> image;
@@ -93,23 +86,6 @@ class UIModule : public SharedObject<UIModule> {
     UIModule();
     ~UIModule();
     uint64_t effectGeneration;
-    uint32_t registerEffectProgram(std::string key, std::vector<uint32_t> spirv, uint32_t inputs);
-    void releaseEffectProgram(uint32_t id);
-    // Generic UI PT service: immutable compute state is shared; view histories and
-    // in-flight outputs remain per view while offscreen transition geometry shares one world.
-    std::shared_ptr<vk::ComputePipeline> previewPathPipeline;
-    std::shared_ptr<class PreviewSceneWorld> previewSceneWorld;
-    std::map<uint64_t, std::shared_ptr<class PreviewSceneView>> previewScenes;
-    std::vector<std::weak_ptr<class PreviewSceneWorld>> previewSceneLifetimes;
-    uint64_t uiPtViewCreates = 0;
-    uint64_t uiPtGeometryBuilds = 0;
-    uint64_t uiPtCompositeCreates = 0;
-    uint64_t uiPtPipelineCreates = 0;
-    uint64_t uiPtMaterialUpdates = 0;
-    bool uiPtCollecting = false;
-    // Call only at the pipeline's GPU-idle rebuild/reload/shutdown boundary.
-    void closePreviewScenes();
-
     void init(std::shared_ptr<Framework> framework);
     void resize(std::shared_ptr<Framework> framework);
     std::vector<std::shared_ptr<UIModuleContext>> &contexts();
@@ -134,6 +110,7 @@ class UIModule : public SharedObject<UIModule> {
                                        const std::optional<vk::VertexLayoutInfo> &customVertexLayout,
                                        const std::unordered_map<std::string, std::string> &definitions);
     const OverlayDynamicDrawShaderInfo &overlayDrawShaderInfo(uint32_t shaderId) const;
+    std::shared_ptr<vk::DynamicGraphicsPipeline> overlayDrawPipeline(uint32_t shaderId, bool mrt);
 
     // Temporary performance diagnostics: resource generation counters after rebuilds.
     std::string resourceDiagnostics() const;
@@ -154,11 +131,10 @@ class UIModule : public SharedObject<UIModule> {
     void initMainAliasImages();
     void initMainDepthPass();
     void initOverlayDrawRenderPass();
+    std::shared_ptr<vk::DynamicGraphicsPipeline> buildOverlayDrawPipeline(OverlayDynamicDrawShaderInfo &, bool mrt);
     void initOverlayDrawFrameBuffers();
 
-    void initDiagramDrawImages();
-    void initDiagramDrawRenderPass();
-    void initDiagramDrawFrameBuffers();
+    void initSpiderLargeBlurImages();
 
     void initOverlayPostImages();
     void initSpiderBlurImages();
@@ -177,7 +153,7 @@ class UIModule : public SharedObject<UIModule> {
     std::vector<uint32_t> overlayDrawDepthStencilViewIndices_;
     std::vector<std::shared_ptr<vk::DeviceLocalImage>> mainColorAliasImages_;
     std::vector<std::shared_ptr<vk::DeviceLocalImage>> mainDepthAliasImages_;
-    std::shared_ptr<vk::RenderPass> overlayDrawRenderPass_;
+    std::shared_ptr<vk::RenderPass> overlayDrawRenderPass_, overlayMrtRenderPass_;
     std::vector<std::shared_ptr<vk::Framebuffer>> overlayDrawFramebuffers_;
     std::unordered_map<std::string, uint32_t> overlayDynamicDrawShaderIds_;
     std::vector<OverlayDynamicDrawShaderInfo> overlayDynamicDrawShaders_;
@@ -195,12 +171,8 @@ class UIModule : public SharedObject<UIModule> {
     std::map<std::string, std::shared_ptr<vk::DynamicGraphicsPipeline>> framebufferClearPipelines_;
     std::map<std::string, std::shared_ptr<vk::DynamicGraphicsPipeline>> framebufferBlitPipelines_;
 
-    std::vector<std::shared_ptr<vk::DeviceLocalImage>> diagramDrawColorImages_;
-    std::vector<std::shared_ptr<vk::DeviceLocalImage>> diagramDrawDepthImages_;
-    std::vector<std::shared_ptr<vk::Sampler>> diagramDrawColorSamplers_;
-    std::vector<std::shared_ptr<vk::Sampler>> diagramDrawDepthSamplers_;
-    std::shared_ptr<vk::RenderPass> diagramDrawRenderPass_;
-    std::vector<std::shared_ptr<vk::Framebuffer>> diagramDrawFramebuffers_;
+    std::vector<std::shared_ptr<vk::DeviceLocalImage>> spiderLargeBlurImages_;
+    std::vector<std::shared_ptr<vk::Sampler>> spiderLargeBlurSamplers_;
 
     std::vector<std::shared_ptr<vk::DeviceLocalImage>> overlayPostColorImages_;
     std::vector<std::shared_ptr<vk::Sampler>> overlayDrawColorImageSamplers_;
@@ -213,11 +185,8 @@ class UIModule : public SharedObject<UIModule> {
     std::vector<std::shared_ptr<vk::Framebuffer>> spiderSmallBlurFramebuffers_;
     std::map<OverlayPostPipelineType, GraphicsPipelineShaderInfo> overlayPostPipelineInfos_;
     std::map<OverlayPostPipelineType, GraphicsPipelineShaders> overlayPostPipelineShaders_;
-    std::map<OverlayPostPipelineType, std::shared_ptr<vk::GraphicsPipeline>> overlayPostPipelines_;
-    std::map<uint32_t, std::shared_ptr<EffectProgramRecord>> effectPrograms_;
     std::map<std::tuple<uint32_t, uint32_t, uint32_t, VkFormat>, std::shared_ptr<vk::GraphicsPipeline>>
         effectPipelines_;
-    uint32_t nextEffectProgram_ = MAX_OVERLAY_POST_PIPELINE_TYPE;
     std::shared_ptr<vk::Sampler> effectNearestSampler_;
 
     std::vector<std::shared_ptr<UIModuleContext>> contexts_;
@@ -285,41 +254,18 @@ struct UIModuleContext : public SharedObject<UIModuleContext> {
     std::shared_ptr<vk::Framebuffer> mainDepthFramebuffer;
     std::shared_ptr<vk::DescriptorTable> mainDepthDescriptorTable;
     std::shared_ptr<vk::Framebuffer> overlayDrawFramebuffer;
-    std::shared_ptr<vk::Framebuffer> hudlessModulationFramebuffer;
-    std::shared_ptr<vk::DeviceLocalImage> hudlessModulationImage;
-    std::shared_ptr<vk::DeviceLocalImage> hudlessModulationDepth;
-    uint32_t hudlessModulationDepthView = 0;
-    bool mirroringBackgroundModulation = false;
-    bool backgroundModulationPrepared = false;
+    std::shared_ptr<vk::DeviceLocalImage> hudlessColorImage;
+    std::shared_ptr<vk::Framebuffer> overlayMrtFramebuffer;
+    void ensureHudlessTarget();
     std::shared_ptr<vk::DynamicGraphicsPipeline> prepareRasterDraw(uint32_t shaderId, uint32_t uniformOffset);
-    void prepareBackgroundModulation();
-    void mirrorBackgroundModulation(const std::function<void()> &draw);
     std::shared_ptr<vk::DeviceLocalImage> overlayPostColorImage;
     std::shared_ptr<vk::DeviceLocalImage> spiderSmallBlurImage;
     std::shared_ptr<vk::Sampler> overlayDrawColorImageSampler;
     std::shared_ptr<vk::Framebuffer> overlayPostFramebuffer;
     std::shared_ptr<vk::Framebuffer> spiderLargeBlurFramebuffer;
     std::shared_ptr<vk::Framebuffer> spiderSmallBlurFramebuffer;
-    std::shared_ptr<vk::DeviceLocalImage> diagramDrawColorImage;
-    std::shared_ptr<vk::DeviceLocalImage> diagramDrawDepthImage;
-    std::shared_ptr<vk::Framebuffer> diagramDrawFramebuffer;
+    std::shared_ptr<vk::DeviceLocalImage> spiderLargeBlurImage;
 
-    bool diagramStateSaved;
-    struct DiagramTargetState {
-        std::shared_ptr<UIModuleContext> previousState;
-        Framebuffers::Snapshot source;
-        uint32_t readFramebuffer;
-        uint32_t drawFramebuffer;
-    };
-    std::vector<DiagramTargetState> diagramTargetStack;
-    bool savedOverlayScissorEnabled;
-    VkRect2D savedOverlayScissor;
-    std::array<int, 4> savedOverlayScissorGl{};
-    VkViewport savedOverlayViewport;
-    std::array<int, 4> savedOverlayViewportGl{};
-    bool savedOverlayDepthTestEnable;
-    bool savedOverlayDepthWriteEnable;
-    VkCompareOp savedOverlayDepthCompareOp;
 
     UIModuleContext(std::shared_ptr<FrameworkContext> context, std::shared_ptr<UIModule> uiModule);
 
@@ -392,11 +338,6 @@ struct UIModuleContext : public SharedObject<UIModuleContext> {
 
     void switchOverlayDraw();
     void switchOverlayPost();
-    void beginDiagram(int x, int y, int width, int height);
-    void postDiagram();
-    void beginDiagramTarget(uint32_t framebuffer, int width, int height);
-    void postDiagramTarget(uint32_t framebuffer);
-    void abortDiagramTarget();
 
     void clearOverlayEntireColorAttachment();
     void clearOverlayEntireDepthStencilAttachment(int aspectMask);
@@ -421,10 +362,7 @@ struct UIModuleContext : public SharedObject<UIModuleContext> {
                                uint32_t indirectDrawCount,
                                uint32_t indirectStride);
 
-    void postBlur(int times = 1);
-    void postEntityEffect(OverlayPostPipelineType type);
     void executeEffects(const mcvr::effects::Plan &plan);
-    void postOverlay(OverlayPostPipelineType type, uint32_t uniformOffset);
     void refreshOverlayDescriptorTable();
 
     void begin(std::shared_ptr<UIModuleContext> lastContext, bool overlayOnly = false);

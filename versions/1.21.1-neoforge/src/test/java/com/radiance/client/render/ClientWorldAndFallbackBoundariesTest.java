@@ -2,11 +2,9 @@ package com.radiance.client.render;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-import com.radiance.api.render.OutputTransaction;
 import com.radiance.client.pipeline.Pipeline;
 import com.radiance.client.pipeline.Presets;
 import com.radiance.client.texture.AuxiliaryTextures;
-import com.radiance.render.contract.SceneOwnership;
 import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
 import net.minecraft.resources.ResourceLocation;
@@ -18,7 +16,7 @@ class ClientWorldAndFallbackBoundariesTest {
     @BeforeEach
     @AfterEach
     void resetFailures() {
-        OutputTransaction.clearFailuresForTest();
+        RenderFailures.clearFailuresForTest();
     }
 
     @Test
@@ -78,17 +76,16 @@ class ClientWorldAndFallbackBoundariesTest {
 
         var result =
                 AuxiliaryTextures.decodeAuxiliaryStream(
-                        key, new ByteArrayInputStream(garbagePng), null);
+                        key, new ByteArrayInputStream(garbagePng), null, null);
         assertNotNull(result);
-        assertTrue(result.cacheEntry().isMissing());
-        assertNull(result.cacheEntry().getImage(0));
+        assertTrue(result.isMissing());
+        assertNull(result.getImage(0));
 
-        var failures = OutputTransaction.recentFailures();
+        var failures = RenderFailures.recentFailures();
         assertEquals(1, failures.size());
         assertEquals(
-                SceneOwnership.FailureBoundary.BAD_RESOURCE_LABPBR_FALLBACK,
+                RenderFailures.Boundary.BAD_RESOURCE_LABPBR_FALLBACK,
                 failures.getFirst().boundary());
-        assertFalse(failures.getFirst().rolledBack());
     }
 
     @Test
@@ -100,11 +97,10 @@ class ClientWorldAndFallbackBoundariesTest {
                         preset -> Presets.RT_NRD_FSR.key.equals(preset),
                         false);
         assertEquals(Presets.RT_NRD_FSR.key, fallback);
-        var failures = OutputTransaction.recentFailures();
+        var failures = RenderFailures.recentFailures();
         assertEquals(1, failures.size());
         assertEquals(
-                SceneOwnership.FailureBoundary.OPTIONAL_SDK_DEGRADATION,
-                failures.getFirst().boundary());
+                RenderFailures.Boundary.OPTIONAL_SDK_DEGRADATION, failures.getFirst().boundary());
 
         // Real device loss must never be hidden behind SDK degradation.
         assertTrue(

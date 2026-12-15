@@ -25,6 +25,10 @@ class BLAS : public SharedObject<BLAS> {
          VkDeviceSize storageOffset,
          VkBuildAccelerationStructureFlagsKHR buildFlags);
     ~BLAS();
+    // Immutable build description permits a named external pack to refine a
+    // built-in canonical BLAS without downloading or rebuilding its vertex data.
+    std::vector<VkAccelerationStructureGeometryKHR> sourceGeometries;
+    std::vector<uint32_t> sourcePrimitiveCounts;
 #ifdef MCVR_BUILD_SCENE_REPLAY
     std::vector<VkAccelerationStructureGeometryKHR> captureGeometries;
     std::vector<uint32_t> capturePrimitiveCounts;
@@ -35,6 +39,9 @@ class BLAS : public SharedObject<BLAS> {
     VkDeviceAddress &blasDeviceAddress();
     VkDeviceSize storageBytes() const {
         return storageBytes_;
+    }
+    VkDeviceSize storageOffset() const {
+        return storageOffset_;
     }
     std::shared_ptr<BLAS> recordCompaction(const std::shared_ptr<VMA> &vma,
                                            const std::shared_ptr<CommandBuffer> &commands,
@@ -48,6 +55,7 @@ class BLAS : public SharedObject<BLAS> {
     VkAccelerationStructureKHR blas_;
     VkDeviceAddress blasDeviceAddress_;
     const VkDeviceSize storageBytes_;
+    const VkDeviceSize storageOffset_;
     const VkBuildAccelerationStructureFlagsKHR buildFlags_;
 };
 

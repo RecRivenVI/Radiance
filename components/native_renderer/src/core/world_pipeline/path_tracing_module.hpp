@@ -35,7 +35,6 @@ class PathTracingModule : public WorldModule, public SharedObject<PathTracingMod
     void init(std::shared_ptr<Framework> framework, std::shared_ptr<WorldPipeline> worldPipeline);
 
     void setUnusedOutputMask(uint32_t mask);
-    void setSparseOpticalConsumer(const std::shared_ptr<NrdModule> &consumer);
 
     bool setOrCreateInputImages(std::vector<std::shared_ptr<vk::DeviceLocalImage>> &images,
                                 std::vector<VkFormat> &formats,

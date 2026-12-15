@@ -6,6 +6,7 @@
 #include "common/singleton.hpp"
 #include "core/all_extern.hpp"
 #include "core/vulkan/all_core_vulkan.hpp"
+#include "core/render/overlay_buffer_reuse.hpp"
 #include "core/render/persistent_write_batch.hpp"
 
 #include <map>
@@ -13,6 +14,7 @@
 #include <vector>
 
 class Framework;
+class FrameworkContext;
 class World;
 
 class Buffers : public SharedObject<Buffers> {
@@ -36,7 +38,7 @@ class Buffers : public SharedObject<Buffers> {
 
     bool registerOverlayDrawUniformSize(uint32_t size);
     void appendOverlayDrawUniform(uint8_t *srcPointer, uint32_t size, uint32_t &uniformOffset);
-    void appendOverlayPostUniform(vk::Data::OverlayPostUBO &ubo);
+    void appendOverlayPostUniform(vk::Data::OverlayPostUBO &ubo, const std::shared_ptr<FrameworkContext> &overlay = {});
     vk::Data::OverlayPostUBO recordedOverlayPostUniform(uint32_t offset);
     void buildAndUploadOverlayUniformBuffer();
 
@@ -51,13 +53,15 @@ class Buffers : public SharedObject<Buffers> {
     void setAndUploadTextureMappingBuffer(const vk::Data::TextureMapEntry *entries, bool worldEmission = true);
     void setAndUploadExposureDataBuffer(vk::Data::ExposureData &exposureData);
 
-    int getPostID();
+    int getPostID(const std::shared_ptr<FrameworkContext> &overlay = {});
 
     std::shared_ptr<vk::DeviceLocalBuffer> getBuffer(uint32_t id);
 
-    std::shared_ptr<vk::HostVisibleBuffer> overlayDrawUniformBuffer();
+    std::shared_ptr<vk::HostVisibleBuffer>
+    overlayDrawUniformBuffer(const std::shared_ptr<FrameworkContext> &overlay = {});
     uint32_t overlayDrawUniformDescriptorRange();
-    std::shared_ptr<vk::HostVisibleBuffer> overlayPostUniformBuffer();
+    std::shared_ptr<vk::HostVisibleBuffer>
+    overlayPostUniformBuffer(const std::shared_ptr<FrameworkContext> &overlay = {});
     uint32_t overlayPostUniformDescriptorRange();
     uint32_t overlayPostUniformOffset(int postID);
 
@@ -79,11 +83,9 @@ class Buffers : public SharedObject<Buffers> {
                                                       uint32_t frameIndex,
                                                       uint32_t requiredBufferSize);
 
-    std::vector<std::map<uint32_t, int32_t>> validOverlayIndex_;
-    std::vector<std::map<uint32_t, std::shared_ptr<vk::DeviceLocalBuffer>>> overlayIndexVertexBuffer_;
+    std::vector<mcvr::render::OverlayBuffers<vk::DeviceLocalBuffer>> overlayBuffers_;
     std::vector<std::shared_ptr<vk::HostVisibleBuffer>> overlayDrawUniformBuffer_;
     std::vector<std::shared_ptr<vk::HostVisibleBuffer>> overlayPostUniformBuffer_;
-    std::vector<uint32_t> overlayNextIds_;
     std::vector<std::vector<uint8_t>> overlayDrawUniformData_;
     std::vector<uint32_t> overlayDrawUniformWriteOffset_;
     uint32_t overlayDrawUniformAlignment_ = 1;

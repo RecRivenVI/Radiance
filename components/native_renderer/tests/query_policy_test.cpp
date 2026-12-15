@@ -18,6 +18,33 @@ static void rejected(F call) {
     require(failed);
 }
 int main() {
+    using namespace mcvr;
+    struct Submission {
+        uint32_t rayTracingFlag;
+        std::vector<uint32_t> geometryTypes;
+        int prebuiltBLAS = -1;
+    };
+    Submission hull{abi::QUERY_WORLD, {abi::GEOMETRY_WORLD_SOLID}};
+    Submission mask{abi::QUERY_BOAT_WATER_MASK, {abi::GEOMETRY_BOAT_WATER_MASK, abi::GEOMETRY_BOAT_WATER_MASK}};
+    Submission glass{abi::QUERY_WORLD, {abi::GEOMETRY_WORLD_TRANSPARENT}};
+    std::vector pending{&hull, &mask, &glass};
+    std::size_t volumes = 0;
+    auto publish = [&](const auto &input) { volumes += input.geometryTypes.size(); };
+    water::extractControls(pending, publish);
+    require(volumes == 2 && pending == std::vector{&hull, &glass});
+    pending = {&mask};
+    water::extractControls(pending, publish);
+    require(volumes == 4 && pending.empty());
+    pending = {&mask};
+    mask.geometryTypes.push_back(abi::GEOMETRY_WORLD_SOLID);
+    rejected([&] { water::extractControls(pending, publish); });
+    mask.geometryTypes.clear();
+    rejected([&] { water::extractControls(pending, publish); });
+    mask.geometryTypes = {abi::GEOMETRY_BOAT_WATER_MASK};
+    mask.prebuiltBLAS = 1;
+    rejected([&] { water::extractControls(pending, publish); });
+    require(volumes == 4);
+
     using namespace mcvr::query;
     for (bool firstPerson : {false, true}) {
         require(queryIncludes(queryWorld, queryDirect, firstPerson));

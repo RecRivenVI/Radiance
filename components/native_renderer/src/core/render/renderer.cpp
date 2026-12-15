@@ -60,8 +60,23 @@ bool Renderer::producerFramebufferTexture(uint32_t id) const {
 
 std::shared_ptr<Buffers> Renderer::buffers(const FrameworkContext *overlay) {
     mcvr::FrameExecution::checkAccess("buffer table", overlay);
+    return bufferStore();
+}
+
+std::shared_ptr<Buffers> Renderer::bufferStore() {
     if (auto scene = SceneRecordingScope::active()) return scene->buffers;
     return buffers_;
+}
+
+uint32_t Renderer::allocatePersistentBufferName() {
+    // Names are protected by Buffers::mtx_; draw packets already own resolved buffer versions.
+    auto buffers = bufferStore();
+    if (!buffers) throw std::runtime_error("Vulkan buffer manager is not initialized");
+    return buffers->allocatePersistentBuffer();
+}
+
+void Renderer::releasePersistentBufferName(uint32_t id) {
+    if (auto buffers = bufferStore()) buffers->releasePersistentBuffer(id);
 }
 
 std::shared_ptr<World> Renderer::world(const FrameworkContext *input) {

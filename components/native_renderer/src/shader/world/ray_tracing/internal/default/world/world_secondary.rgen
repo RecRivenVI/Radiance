@@ -3,9 +3,9 @@
 #define VPT_SECONDARY_RAYGEN 1
 
 #include "world_raygen_state.glsl"
+#include "surface_seed.glsl"
 #include "secondary_work.glsl"
 #include "world_secondary.glsl"
-#include "surface_seed.glsl"
 #include "transparent_branch.glsl"
 
 void addSecondaryLight(ivec2 pixel, SecondaryWorkEntry entry, vec3 lighting,
@@ -59,7 +59,7 @@ void addSecondaryLight(ivec2 pixel, SecondaryWorkEntry entry, vec3 lighting,
     imageStore(outputImage, pixel, vec4(mix(radiance, vec3(0), invalid), 1.0));
 }
 
-void traceDeterministicWork(ivec2 pixel, SecondaryWorkEntry entry, SurfaceSeed seed, int hand) {
+MainRay pairedSource(SecondaryWorkEntry entry, SurfaceSeed seed) {
     MainRay source;
     source.origin = seed.positionCone.xyz;
     source.hitT = 0.0;
@@ -81,12 +81,78 @@ void traceDeterministicWork(ivec2 pixel, SecondaryWorkEntry entry, SurfaceSeed s
     source.enclosingMedium = vec4(0, 0, 0, 1);
     source.boundaryMedium = seed.opticalBoundaryOrScatter;
     source.boundaryEta = seed.previous.w;
-    source.mediumState = entry.metadata.z & ~secondaryDeterministicBit;
+    source.mediumState = entry.metadata.z & ~secondaryPairBit;
     source.boundaryFlags = entry.metadata.w;
     source.previousBsdfPdf = -1.0;
     source.lastScatterOrigin = source.origin;
-    MaterialInfo material = rayLoadMaterial(source);
-    source.scatterRoughness = material.roughness;
+    source.scatterRoughness = entry.originCone.w;
+    return source;
+}
+
+// The combined reconstruction input needs the distance to the reflected
+// geometry even on a transmission sample. Run the same visibility/any-hit
+// rules as transport, without a second lighting path or a medium commit.
+void measureReflectionDistance(ivec2 pixel, uint pixelIndex, int hand) {
+    SurfaceSeed seed = surfaceSeeds.entries[pixelIndex];
+    vec3 incident = seed.incidentSpread.xyz;
+    vec3 direction = reflect(incident, unpackSurfaceNormal(seed.normalsAndFlags.x));
+    vec3 geometry = unpackSurfaceNormal(seed.normalsAndFlags.y);
+    if (!dielectricDirectionOnSide(direction, geometry, true)) return;
+    vec3 p = seed.positionCone.xyz;
+    vec3 origin = offsetQueryOrigin(p, geometry, direction, sceneTracePosition(p, worldUBO));
+    mainRay.origin = origin;
+    mainRay.direction = direction;
+    mainRay.coneWidth = seed.positionCone.w;
+    mainRay.coneSpread = seed.incidentSpread.w;
+    mainRay.stateBits = rayReconstructionQueryBit | (seed.normalsAndFlags.w & rayReceiveOnlyReceiverBit);
+    mainRay.seed = pixelIndex;
+    mainRay.throughput = vec3(1);
+    mainRay.radiance = vec3(0);
+    rayInitializeMedium(mainRay, seed.currentMedium);
+    resetMainRay(mainRay, 1);
+    mainRay.pad0 = rayPackTransportPixel(uvec2(pixel));
+    raySetLobeType(mainRay, 1u);
+    float limit;
+    uint mask;
+    prepareSecondary(1, queryTransport, hand, rayReceiveOnlyReceiver(mainRay), limit, mask);
+    uint flags = queryTraversalFlags(queryTransport, VPT_RAY_FLAGS);
+    vec3 start = sceneTracePosition(origin, worldUBO);
+#if RADIANCE_SER_MODE >= 3
+    hitObjectEXT hit;
+    hitObjectTraceRayEXT(hit, topLevelAS, flags, mask, 1, 0, VPT_WORLD_NO_VOLUMETRIC_MISS_INDEX,
+        start, 0.0, direction, limit, 0);
+    float distance = hitObjectIsHitEXT(hit) ? hitObjectGetRayTMaxEXT(hit) : INF_DISTANCE;
+#elif RADIANCE_SER_MODE > 0
+    hitObjectNV hit;
+    hitObjectTraceRayNV(hit, topLevelAS, flags, mask, 1, 0, VPT_WORLD_NO_VOLUMETRIC_MISS_INDEX,
+        start, 0.0, direction, limit, 0);
+    float distance = hitObjectIsHitNV(hit) ? hitObjectGetRayTMaxNV(hit) : INF_DISTANCE;
+#else
+    mainRay.hitT = INF_DISTANCE;
+    traceRayEXT(topLevelAS, flags, mask, 1, 0, VPT_WORLD_NO_VOLUMETRIC_MISS_INDEX,
+        start, 0.0, direction, limit, 0);
+    float distance = mainRay.hitT;
+#endif
+    imageStore(specularHitDepthImage, pixel, vec4(distance));
+}
+
+void main() {
+    uint slot = gl_LaunchIDEXT.y * secondaryDispatchWidth + gl_LaunchIDEXT.x;
+    if (slot >= secondaryWork.command.count) return;
+    uint flags = secondaryWork.entries[slot].metadata.x;
+    uint pixelIndex = flags & secondaryPixelMask;
+    secondaryImageExtent = uvec3(imageSize(outputImage), 1u);
+    secondaryImagePixel = uvec3(pixelIndex % secondaryImageExtent.x, pixelIndex / secondaryImageExtent.x, 0u);
+    ivec2 pixel = ivec2(secondaryImagePixel.xy);
+    int hand = int((flags & secondaryHandBit) != 0u);
+    bool paired = VPT_TRANSPARENT_SPLIT_MODE == VPT_TRANSPARENT_SPLIT_MODE_DETERMINISTIC &&
+        (secondaryWork.entries[slot].metadata.z & secondaryPairBit) != 0u;
+
+    // The complementary visibility ray is independent of the light path. Keep
+    // it coherent with its neighbours before divergent transport and reordering.
+    if (VPT_TRANSPARENT_SPLIT_MODE == VPT_TRANSPARENT_SPLIT_MODE_BALANCED &&
+        (secondaryWork.entries[slot].metadata.z & secondaryReflectionDistanceBit) != 0u)
+        measureReflectionDistance(pixel, pixelIndex, hand);
 
     vec3 branchLight[2] = vec3[](vec3(0), vec3(0));
     vec2 hitDepth = vec2(0);
@@ -96,16 +162,25 @@ void traceDeterministicWork(ivec2 pixel, SecondaryWorkEntry entry, SurfaceSeed s
     int sharcDebugBounceCount = 0;
     bool sharcCacheHit = false;
 #endif
-    for (int branch = 0; branch < 2; ++branch) {
-        bool reflection = branch == 0;
-        uint salt = reflection ? 0x9E3779B9u : 0x3C6EF372u;
+    for (int branch = 0; branch < (paired ? 2 : 1); ++branch) {
+        SecondaryWorkEntry entry = secondaryWork.entries[slot];
+        MediumHistory history;
         MainRay ray;
-        if (!initTransparent(source, material, source.direction, source.normal, source.origin, salt, reflection, ray))
-            continue;
-        hasRefraction = !reflection;
-        hitDepth[branch] = INF_DISTANCE;
-        MediumHistory history = MediumHistory(uint(branch), 0u);
-        if (!rayAdvanceQuery(ray, history)) continue;
+        if (paired) {
+            // Reconstruct each sibling from the immutable first hit. Carrying a
+            // live source ray across the first SER path can lose transmission.
+            MainRay source = pairedSource(entry, surfaceSeeds.entries[pixelIndex]);
+            bool reflection = branch == 0;
+            uint salt = reflection ? 0x9E3779B9u : 0x3C6EF372u;
+            if (!initTransparent(source, source.scatterRoughness, source.direction, source.normal,
+                    source.origin, salt, reflection, ray)) continue;
+            hasRefraction = !reflection;
+            hitDepth[branch] = INF_DISTANCE;
+            history = MediumHistory(uint(branch), 0u);
+            if (!rayAdvanceQuery(ray, history)) continue;
+        } else {
+            ray = decodeSecondaryWork(entry, vec2(secondaryImageExtent.xy), history);
+        }
         bool hit;
         float distance, resolved;
         traceSecondary(ray, history, 1, hand,
@@ -113,6 +188,10 @@ void traceDeterministicWork(ivec2 pixel, SecondaryWorkEntry entry, SurfaceSeed s
             sharcDebugBounceCount, sharcCacheHit,
 #endif
             hit, distance, resolved);
+        if (!paired) {
+            addSecondaryLight(pixel, entry, ray.radiance, hit, distance, resolved);
+            return;
+        }
         branchLight[branch] = ray.radiance;
         hitDepth[branch] = hit ? distance : INF_DISTANCE;
         resolvedDepth[branch] = resolved;
@@ -125,35 +204,4 @@ void traceDeterministicWork(ivec2 pixel, SecondaryWorkEntry entry, SurfaceSeed s
     if (exportOutput(18u)) imageStore(transmissionMotionDepthImage, pixel, vec4(0, 0, 0, resolvedDepth.y));
     vec3 radiance = imageLoad(outputImage, pixel).rgb + branchLight[0] + branchLight[1];
     imageStore(outputImage, pixel, vec4(radiance, 1.0));
-}
-
-void main() {
-    uint slot = gl_LaunchIDEXT.y * secondaryDispatchWidth + gl_LaunchIDEXT.x;
-    if (slot >= secondaryWork.command.count) return;
-    SecondaryWorkEntry entry = secondaryWork.entries[slot];
-    secondaryImageExtent = uvec3(imageSize(outputImage), 1u);
-    uint pixelIndex = entry.metadata.x & secondaryPixelMask;
-    secondaryImagePixel = uvec3(pixelIndex % secondaryImageExtent.x, pixelIndex / secondaryImageExtent.x, 0u);
-    ivec2 pixel = ivec2(secondaryImagePixel.xy);
-    int hand = int((entry.metadata.x & secondaryHandBit) != 0u);
-    if (VPT_TRANSPARENT_SPLIT_MODE == VPT_TRANSPARENT_SPLIT_MODE_DETERMINISTIC &&
-        (entry.metadata.z & secondaryDeterministicBit) != 0u) {
-        traceDeterministicWork(pixel, entry, surfaceSeeds.entries[pixelIndex], hand);
-        return;
-    }
-    MediumHistory history;
-    MainRay ray = decodeSecondaryWork(entry, pixel, vec2(secondaryImageExtent.xy), history);
-
-    bool hasSecondHit;
-    float secondHitDistance, resolvedDistance;
-#if SHARC_QUERY && USE_SHARC
-    int sharcDebugBounceCount = 0;
-    bool sharcCacheHit = false;
-#endif
-    traceSecondary(ray, history, 1, hand,
-#if SHARC_QUERY && USE_SHARC
-        sharcDebugBounceCount, sharcCacheHit,
-#endif
-        hasSecondHit, secondHitDistance, resolvedDistance);
-    addSecondaryLight(pixel, entry, ray.radiance, hasSecondHit, secondHitDistance, resolvedDistance);
 }

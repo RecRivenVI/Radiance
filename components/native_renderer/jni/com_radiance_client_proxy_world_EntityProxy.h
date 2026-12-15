@@ -133,22 +133,6 @@ JNIEXPORT void JNICALL Java_com_radiance_client_proxy_world_EntityProxy_invalida
 JNIEXPORT void JNICALL Java_com_radiance_client_proxy_world_EntityProxy_build
   (JNIEnv *, jclass);
 
-/*
- * Class:     com_radiance_client_proxy_world_EntityProxy
- * Method:    queueRigidModelsV2
- * Signature: (IIIJIJI)V
- */
-JNIEXPORT void JNICALL Java_com_radiance_client_proxy_world_EntityProxy_queueRigidModelsV2
-  (JNIEnv *, jclass, jint, jint, jint, jlong, jint, jlong, jint);
-
-/*
- * Class:     com_radiance_client_proxy_world_EntityProxy
- * Method:    queueRigidModelsV3
- * Signature: (IIIJIJIIIJI)V
- */
-JNIEXPORT void JNICALL Java_com_radiance_client_proxy_world_EntityProxy_queueRigidModelsV3
-  (JNIEnv *, jclass, jint, jint, jint, jlong, jint, jlong, jint, jint, jint, jlong, jint);
-
 #ifdef __cplusplus
 }
 #endif

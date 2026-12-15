@@ -217,7 +217,9 @@ struct StaticChunkPage {
                 for (int axis = 0; axis < 3; ++axis)
                     std::memcpy(&packed.transform.matrix[axis][3], &origin[axis], sizeof(origin.x));
                 packed.mask = 0x01;
-                packed.instanceShaderBindingTableRecordOffset = chunkGroupBase + part.groupOffset;
+                packed.instanceShaderBindingTableRecordOffset =
+                    2 * hitgroups::builtinIndex(
+                            hitgroups::Registry::global().name(metadata->groups.at(part.groupOffset + 1)));
                 packed.flags = flags;
                 packed.accelerationStructureReference = part.blasAddress;
                 packedInstances.push_back(packed);
@@ -235,7 +237,8 @@ struct StaticChunkPage {
             for (int axis = 0; axis < 3; ++axis)
                 std::memcpy(&packed.transform.matrix[axis][3], &origin[axis], sizeof(origin.x));
             packed.mask = 0x01;
-            packed.instanceShaderBindingTableRecordOffset = chunkGroupBase;
+            packed.instanceShaderBindingTableRecordOffset =
+                2 * hitgroups::builtinIndex(hitgroups::Registry::global().name(metadata->groups.at(1)));
             packed.flags = metadata->faces.instanceFlags(identity);
             packed.accelerationStructureReference = address;
             packedInstances.push_back(packed);
@@ -258,10 +261,11 @@ struct StaticChunkPage {
 
     void appendHeader(uint32_t geometryBase,
                       std::vector<uint32_t> &frameOffsets,
-                      std::vector<hitgroups::Id> &frameGroups) const {
+                      std::vector<hitgroups::Id> &frameGroups,
+                      bool includeGroups = true) const {
         if (geometryBase > UINT32_MAX - indices.size()) throw std::overflow_error("Scene geometry offsets exhausted");
         for (auto offset : offsets) frameOffsets.push_back(geometryBase + offset);
-        frameGroups.insert(frameGroups.end(), groups.begin(), groups.end());
+        if (includeGroups) frameGroups.insert(frameGroups.end(), groups.begin(), groups.end());
     }
 
     void append(uint32_t geometryBase,
@@ -282,33 +286,13 @@ struct StaticChunkPage {
         frameAppearances.insert(frameAppearances.end(), appearances.begin(), appearances.end());
     }
 
-    void appendInstances(glm::dvec3 camera,
-                         uint32_t instanceBase,
-                         uint32_t groupBase,
-                         std::vector<glm::mat4> &lastTransforms,
-                         std::vector<VkAccelerationStructureInstanceKHR> &output,
-                         std::vector<vk::BLAS *> &models,
-                         bool assembleOnDevice) const {
-        const auto begin = output.size();
-        const auto historyBegin = lastTransforms.size();
+    void appendPackedInstances(std::vector<glm::mat4> &history,
+                               std::vector<VkAccelerationStructureInstanceKHR> &output,
+                               std::vector<vk::BLAS *> &models,
+                               bool includeHistory = true) const {
         output.insert(output.end(), packedInstances.begin(), packedInstances.end());
         models.insert(models.end(), instanceModels.begin(), instanceModels.end());
-        lastTransforms.resize(historyBegin + instances.size(), glm::mat4(1));
-        if (assembleOnDevice) return;
-        for (size_t i = 0; i < instances.size(); ++i) {
-            const auto &instance = instances[i];
-            const auto translation = glm::dvec3(instance.origin) - camera;
-            auto &previous = lastTransforms[historyBegin + i];
-            previous[3] = glm::vec4(glm::vec3(translation), 1);
-            auto &packed = output[begin + i];
-            packed.transform.matrix[0][3] = previous[3][0];
-            packed.transform.matrix[1][3] = previous[3][1];
-            packed.transform.matrix[2][3] = previous[3][2];
-            packed.instanceCustomIndex = instanceBase + uint32_t(i);
-            packed.instanceShaderBindingTableRecordOffset += groupBase;
-            // Static chunks intentionally use current camera-relative transform
-            // and zero previous geometry addresses, as in the uncached path.
-        }
+        if (includeHistory) history.resize(history.size() + instances.size(), glm::mat4(1));
     }
 };
 
@@ -350,8 +334,7 @@ struct StaticChunkScene {
     }
     size_t storageBytes() const {
         size_t result = bytes + pages.capacity() * sizeof(pages[0]);
-        for (const auto &table : tables_)
-            result += sizeof(*table) + table->segments.capacity() * sizeof(SceneTable::Segment);
+        for (const auto &table : tables_) result += table->storageBytes();
         return result;
     }
     template <class T>
@@ -386,10 +369,13 @@ struct StaticChunkScene {
         for (const auto &page : pages)
             for (size_t i = 0; i < page->instances.size(); ++i) visit(*page, i);
     }
-    void appendHeader(uint32_t geometryBase, std::vector<uint32_t> &offsets, std::vector<hitgroups::Id> &groups) const {
+    void appendHeader(uint32_t geometryBase,
+                      std::vector<uint32_t> &offsets,
+                      std::vector<hitgroups::Id> &groups,
+                      bool includeGroups = true) const {
         if (geometryBase > UINT32_MAX - geometryCount) throw std::overflow_error("Scene geometry offsets exhausted");
         for (const auto &page : pages) {
-            page->appendHeader(geometryBase, offsets, groups);
+            page->appendHeader(geometryBase, offsets, groups, includeGroups);
             geometryBase += uint32_t(page->indices.size());
         }
     }
@@ -409,19 +395,14 @@ struct StaticChunkScene {
             geometryBase += uint32_t(page->indices.size());
         }
     }
-    void appendInstances(glm::dvec3 camera,
-                         uint32_t instanceBase,
-                         uint32_t groupBase,
-                         std::vector<glm::mat4> &history,
-                         std::vector<VkAccelerationStructureInstanceKHR> &output,
-                         std::vector<vk::BLAS *> &models,
-                         std::vector<std::shared_ptr<const void>> &retainedModels,
-                         bool assembleOnDevice = false) const {
+    void appendPackedInstances(std::vector<glm::mat4> &history,
+                               std::vector<VkAccelerationStructureInstanceKHR> &output,
+                               std::vector<vk::BLAS *> &models,
+                               std::vector<std::shared_ptr<const void>> &retainedModels,
+                               bool includeHistory = true) const {
         for (const auto &page : pages) {
-            page->appendInstances(camera, instanceBase, groupBase, history, output, models, assembleOnDevice);
+            page->appendPackedInstances(history, output, models, includeHistory);
             retainedModels.push_back(page->instanceOwner());
-            instanceBase += uint32_t(page->instances.size());
-            groupBase += uint32_t(page->groups.size());
         }
     }
 };

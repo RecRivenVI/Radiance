@@ -2,6 +2,7 @@ package com.radiance.client.render;
 
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.blaze3d.vertex.VertexConsumer;
+import com.radiance.api.render.LineSources;
 import java.util.ArrayList;
 import java.util.List;
 import net.minecraft.world.phys.shapes.VoxelShape;
@@ -69,7 +70,7 @@ public final class WorldOutlineGeometry {
         consumer.addVertex(pose, (float) point.x(), (float) point.y(), (float) point.z())
                 .setColor(color)
                 .setNormal(pose, dx, dy, dz);
-        if (consumer instanceof com.radiance.client.vertex.LineSectionReference reference)
+        if (consumer instanceof com.radiance.api.render.LineSectionReference reference)
             reference.sectionReference(pose, nx, ny, nz);
     }
 

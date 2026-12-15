@@ -1,6 +1,8 @@
 #pragma once
 #include <memory>
 #include <vector>
+#include <optional>
+#include <glm/glm.hpp>
 
 namespace vk {
 class TLAS;
@@ -21,6 +23,7 @@ struct SceneRecordingState {
     std::shared_ptr<vk::TLAS> batchTlas;
     uint32_t batchTlasBuilds = 0;
     bool resetHistory = false;
+    std::optional<glm::dvec3> referenceOrigin;
 };
 
 class SceneRecordingScope {

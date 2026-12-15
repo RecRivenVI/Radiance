@@ -2,7 +2,7 @@ package com.radiance.client.vertex;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-import com.radiance.client.render.LineSources;
+import com.radiance.api.render.LineSources;
 import net.minecraft.client.renderer.RenderType;
 import org.junit.jupiter.api.Test;
 
@@ -49,7 +49,8 @@ class LineBatchIdentityTest {
                 var line = (CapturedLineVertexConsumer) batch.getValue();
                 if (line.source == CUSTOM) foundLever = true;
                 try (var mesh = line.build()) {
-                    assertEquals(4, mesh.drawState().vertexCount());
+                    assertEquals(2, mesh.drawState().vertexCount());
+                    assertEquals(144, mesh.vertexBuffer().remaining());
                     assertEquals(1, line.emission);
                 }
             }

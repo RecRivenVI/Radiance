@@ -319,15 +319,8 @@ void ToneMappingModule::initRenderPass() {
                           .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
                           .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
                           .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
-#ifdef USE_AMD
                           .initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                           .finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-#else
-                          .initialLayout = (SceneRecordingScope::active() ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL :
-                                                                            VK_IMAGE_LAYOUT_PRESENT_SRC_KHR),
-                          .finalLayout = (SceneRecordingScope::active() ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL :
-                                                                          VK_IMAGE_LAYOUT_PRESENT_SRC_KHR),
-#endif
                       })
                       .endAttachmentDescription()
                       .beginAttachmentReference()
@@ -526,24 +519,14 @@ void ToneMappingModuleContext::render() {
              .dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
                               VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
              .oldLayout = ldrImage->imageLayout(),
-#ifdef USE_AMD
              .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-#else
-             .newLayout = (SceneRecordingScope::active() ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL :
-                                                           VK_IMAGE_LAYOUT_PRESENT_SRC_KHR),
-#endif
              .srcQueueFamilyIndex = mainQueueIndex,
              .dstQueueFamilyIndex = mainQueueIndex,
              .image = ldrImage,
              .subresourceRange = vk::wholeColorSubresourceRange,
          }});
     hdrImage->imageLayout() = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-#ifdef USE_AMD
     ldrImage->imageLayout() = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-#else
-    ldrImage->imageLayout() =
-        (SceneRecordingScope::active() ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
-#endif
 
     vkCmdFillBuffer(worldCommandBuffer->vkCommandBuffer(), histBuffer->vkBuffer(), 0, VK_WHOLE_SIZE, 0);
 
@@ -683,10 +666,5 @@ void ToneMappingModuleContext::render() {
         ->bindDescriptorTable(descriptorTable, VK_PIPELINE_BIND_POINT_GRAPHICS)
         ->draw(3, 1)
         ->endRenderPass();
-#ifdef USE_AMD
     ldrImage->imageLayout() = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-#else
-    ldrImage->imageLayout() =
-        (SceneRecordingScope::active() ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
-#endif
 }

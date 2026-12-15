@@ -8,6 +8,23 @@ import org.gradle.api.tasks.testing.Test
 
 plugins { java }
 
+val architectureGateTest =
+    tasks.register<Exec>("architectureGateTest") {
+        commandLine(
+            "python",
+            "-B",
+            "-m",
+            "unittest",
+            "discover",
+            "-s",
+            "benchmark",
+            "-p",
+            "test_architecture_gates.py",
+        )
+    }
+
+tasks.named("check") { dependsOn(architectureGateTest) }
+
 val inventory = sourceSets.create("inventory")
 val inventoryTest =
     sourceSets.create("inventoryTest") {
@@ -614,7 +631,22 @@ val profileQualityTest =
         )
     }
 
-tasks.named("check") { dependsOn(profileQualityTest) }
+val opticalQualityTest =
+    tasks.register<Exec>("opticalQualityTest") {
+        commandLine(
+            "python",
+            "-m",
+            "unittest",
+            "discover",
+            "-s",
+            "benchmark",
+            "-p",
+            "test_optical_quality.py",
+            "-v",
+        )
+    }
+
+tasks.named("check") { dependsOn(profileQualityTest, opticalQualityTest) }
 
 val jfrCpuTest =
     tasks.register<Exec>("jfrCpuTest") {

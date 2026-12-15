@@ -4,6 +4,7 @@
 
 #include <utility>
 #include <vector>
+#include <span>
 
 namespace vk {
 class PhysicalDevice;
@@ -96,6 +97,8 @@ class CommandBuffer : public SharedObject<CommandBuffer> {
     std::shared_ptr<CommandBuffer> copyToDeviceLocalImage(std::shared_ptr<DeviceLocalImage> deviceLocalImage);
     std::shared_ptr<CommandBuffer> barriersBufferImage(std::vector<BufferMemoryBarrier> bufferBarriers,
                                                        std::vector<ImageMemoryBarrier> imageBarriers);
+    std::shared_ptr<CommandBuffer> barriersBufferImageSpan(std::span<const BufferMemoryBarrier> bufferBarriers,
+                                                           std::span<const ImageMemoryBarrier> imageBarriers);
     std::shared_ptr<CommandBuffer> barriersMemory(std::vector<MemoryBarrier> memoryBarriers);
     std::shared_ptr<CommandBuffer> beginRenderPass(RenderPassBeginInfo renderPassBeginInfo);
     std::shared_ptr<CommandBuffer> endRenderPass();

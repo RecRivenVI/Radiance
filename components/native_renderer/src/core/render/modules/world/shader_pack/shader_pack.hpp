@@ -540,7 +540,6 @@ struct RayTracingPass {
     std::shared_ptr<vk::RayTracingPipeline> queryPipeline;
     std::vector<std::shared_ptr<vk::SBT>> updateSbts;
     std::vector<std::shared_ptr<vk::SBT>> querySbts;
-    std::vector<mcvr::hitgroups::ResolvedLayout> hitGroupLayouts;
     std::shared_ptr<vk::Shader> sharcResolveCompShader;
     std::shared_ptr<vk::ComputePipeline> sharcResolvePipeline;
     std::shared_ptr<vk::ComputePipeline> sharcCompactPipeline;

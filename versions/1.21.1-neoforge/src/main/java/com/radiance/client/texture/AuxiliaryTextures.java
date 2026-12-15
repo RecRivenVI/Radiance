@@ -8,16 +8,10 @@ import com.radiance.mixin_related.extensions.vanilla_resource_tracker.INativeIma
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
-import java.util.ArrayList;
-import java.util.Arrays;
-import java.util.Collections;
-import java.util.List;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.Executor;
-import java.util.stream.Collectors;
+import net.minecraft.client.renderer.texture.SpriteLoader;
 import net.minecraft.client.renderer.texture.atlas.SpriteSource;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.packs.resources.Resource;
@@ -25,109 +19,36 @@ import net.minecraft.server.packs.resources.ResourceManager;
 import org.lwjgl.system.MemoryUtil;
 
 public enum AuxiliaryTextures {
-    SPECULAR(
-            "specular",
-            "_s",
-            (identifier, source) -> {
-                String namespace = identifier.getNamespace();
-                String path = identifier.getPath();
-                String[] pathComponents = path.split("/");
-                String[] fileNameComponents =
-                        pathComponents[pathComponents.length - 1].split("\\.");
-                String specularFileName =
-                        String.join(
-                                "",
-                                new String[] {fileNameComponents[0], "_s.", fileNameComponents[1]});
+    SPECULAR("specular", "_s", TextureTracker.GLID2SpecularGLID),
+    NORMAL("normal", "_n", TextureTracker.GLID2NormalGLID),
+    FLAG("flag", "_f", TextureTracker.GLID2FlagGLID);
 
-                pathComponents[pathComponents.length - 1] = specularFileName;
-                String specularPath = String.join("/", pathComponents);
-                ResourceLocation specularIdentifier =
-                        ResourceLocation.fromNamespaceAndPath(namespace, specularPath);
-                return List.of(specularIdentifier);
-            },
-            INativeImageExt::radiance$getSpecularNativeImage,
-            INativeImageExt::radiance$setSpecularNativeImage,
-            source -> 0,
-            TextureTracker.GLID2SpecularGLID),
-    NORMAL(
-            "normal",
-            "_n",
-            (identifier, source) -> {
-                String namespace = identifier.getNamespace();
-                String path = identifier.getPath();
-                String[] pathComponents = path.split("/");
-                String[] fileNameComponents =
-                        pathComponents[pathComponents.length - 1].split("\\.");
-                String normalFileName =
-                        String.join(
-                                "",
-                                new String[] {fileNameComponents[0], "_n.", fileNameComponents[1]});
-
-                pathComponents[pathComponents.length - 1] = normalFileName;
-                String normalPath = String.join("/", pathComponents);
-                ResourceLocation normalIdentifier =
-                        ResourceLocation.fromNamespaceAndPath(namespace, normalPath);
-                return List.of(normalIdentifier);
-            },
-            INativeImageExt::radiance$getNormalNativeImage,
-            INativeImageExt::radiance$setNormalNativeImage,
-            source -> source.format().hasAlpha() ? 255 << source.format().alphaOffset() : 0,
-            TextureTracker.GLID2NormalGLID),
-    FLAG(
-            "flag",
-            "_f",
-            (identifier, source) -> {
-                String namespace = identifier.getNamespace();
-                String path = identifier.getPath();
-                String[] pathComponents = path.split("/");
-                String[] fileNameComponents =
-                        pathComponents[pathComponents.length - 1].split("\\.");
-                String flagFileName =
-                        String.join(
-                                "",
-                                new String[] {fileNameComponents[0], "_f.", fileNameComponents[1]});
-
-                pathComponents[pathComponents.length - 1] = flagFileName;
-                String flagPath =
-                        String.join("/", pathComponents).replace("textures/", "textures/flag/");
-                ResourceLocation flagIdentifier =
-                        ResourceLocation.fromNamespaceAndPath(namespace, flagPath);
-                return List.of(flagIdentifier);
-            },
-            INativeImageExt::radiance$getFlagNativeImage,
-            INativeImageExt::radiance$setFlagNativeImage,
-            source -> 0,
-            TextureTracker.GLID2FlagGLID);
-
-    private static final List<AuxiliaryTextures> ALL_TEXTURES =
-            Collections.unmodifiableList(Arrays.stream(values()).collect(Collectors.toList()));
+    private static final AuxiliaryTextures[] ALL_TEXTURES = values();
     private static final Object DECODED_IMAGE_CACHE_LOCK = new Object();
-    private static final Map<CacheKey, CacheEntry> DECODED_IMAGE_CACHE = new ConcurrentHashMap<>();
+    private static Map<CacheKey, CacheEntry> decoded = Map.of();
+    private static long requestedEpoch;
     private static final boolean FILTER_METAL_ROUGHNESS =
             Boolean.getBoolean("radiance.filterMetalRoughness");
     private final String suffix;
-    private final IdentifierCandidateProvider identifierCandidateProvider;
-    private final Getter getter;
-    private final Setter setter;
-    private final DefaultValueProvider defaultValueProvider;
     private final String name;
     private final Map<Integer, Integer> GLIDMapping;
 
-    AuxiliaryTextures(
-            String name,
-            String suffix,
-            IdentifierCandidateProvider identifierCandidateProvider,
-            Getter getter,
-            Setter setter,
-            DefaultValueProvider defaultValueProvider,
-            Map<Integer, Integer> GLIDMapping) {
+    AuxiliaryTextures(String name, String suffix, Map<Integer, Integer> GLIDMapping) {
         this.suffix = suffix;
-        this.identifierCandidateProvider = identifierCandidateProvider;
-        this.getter = getter;
-        this.setter = setter;
-        this.defaultValueProvider = defaultValueProvider;
         this.name = name;
         this.GLIDMapping = GLIDMapping;
+    }
+
+    public static void atlasReady(int id, SpriteLoader.Preparations atlas) {
+        var history = new AtlasMaterials(atlas.regions().size(), atlas.mipLevel());
+        for (var sprite : atlas.regions().values()) {
+            history.add(
+                    sprite.getX(),
+                    sprite.getY(),
+                    sprite.contents().width(),
+                    sprite.contents().height());
+        }
+        TextureProxy.TASKS.setAtlas(id, history);
     }
 
     public static boolean isAuxiliaryTexture(ResourceLocation identifier) {
@@ -139,7 +60,8 @@ public enum AuxiliaryTextures {
         int dotIndex = path.lastIndexOf('.');
         String baseName = (dotIndex != -1) ? path.substring(0, dotIndex) : path;
 
-        return ALL_TEXTURES.stream().anyMatch(texture -> texture.matchesSuffix(baseName));
+        for (var texture : ALL_TEXTURES) if (texture.matchesSuffix(baseName)) return true;
+        return false;
     }
 
     public static boolean shouldSkipAtlasSprite(
@@ -159,22 +81,6 @@ public enum AuxiliaryTextures {
         }
 
         return false;
-    }
-
-    public static void clearDecodedImageCache() {
-        synchronized (DECODED_IMAGE_CACHE_LOCK) {
-            for (CacheEntry entry : DECODED_IMAGE_CACHE.values()) {
-                if (entry.levels == null) {
-                    continue;
-                }
-                for (NativeImage level : entry.levels) {
-                    if (level != null) {
-                        level.close();
-                    }
-                }
-            }
-            DECODED_IMAGE_CACHE.clear();
-        }
     }
 
     public static void loadAndUpload(
@@ -199,148 +105,129 @@ public enum AuxiliaryTextures {
                 || (long) unpackSkipRows + regionHeight > source.getHeight())
             throw new IllegalArgumentException("Auxiliary upload exceeds source image");
 
-        if (identifier != null) {
-            if (isAuxiliaryTexture(identifier)) {
-                return;
-            }
+        if (identifier == null || isAuxiliaryTexture(identifier)) return;
+        var texture = TextureTracker.GLID2Texture.get(targetId);
+        var atlas = TextureProxy.TASKS.atlas(targetId);
+        var tile =
+                atlas == null
+                        ? null
+                        : atlas.tile(level, offsetX, offsetY, regionWidth, regionHeight);
+        var format = source.format();
+        String path = identifier.getPath();
+        boolean lookupMaterial =
+                path.contains("textures/block")
+                        || path.contains("textures/item")
+                        || path.contains("textures/entity")
+                        || path.contains("textures/models")
+                        || path.contains("textures/particle")
+                        || path.contains("textures/font");
+        for (AuxiliaryTextures layer : ALL_TEXTURES) {
+            int id = layer.ensureTarget(targetId, texture);
+            boolean emission = level == 0 && layer == SPECULAR && Options.collectChunkEmission;
+            AtlasMaterials.Region region;
+            NativeImage pixels = null;
+            EmissionRecorder.TileUpdate lighting = null;
+            boolean upload;
+            try {
+                synchronized (DECODED_IMAGE_CACHE_LOCK) {
+                    var image =
+                            lookupMaterial
+                                    ? layer.getPreparedEntry(identifier).getImage(level)
+                                    : null;
+                    int presence = layer == FLAG && format.hasGreen() ? presence(identifier) : 0;
+                    region =
+                            new AtlasMaterials.Region(
+                                    TextureTracker.GLID2Texture.get(id),
+                                    image,
+                                    format,
+                                    unpackSkipPixels,
+                                    unpackSkipRows,
+                                    presence);
+                    upload = tile == null || tile.changed(layer, region);
+                    if (!upload && !emission) continue;
 
-            for (AuxiliaryTextures auxiliaryTexture : ALL_TEXTURES) {
-                int auxiliaryTargetId;
-
-                // ensure the texture exists
-                TextureTracker.Texture texture = TextureTracker.GLID2Texture.get(targetId);
-                if (!auxiliaryTexture.GLIDMapping.containsKey(targetId)) {
-                    auxiliaryTargetId = TextureProxy.generateTextureId();
-                    //                    System.out.println(
-                    //                        "generate " + auxiliaryTexture.name + " texture for "
-                    // + targetId + ": "
-                    //                            + auxiliaryTargetId);
-
-                    TextureUtil.prepareImage(
-                            texture.format().getNativeImageInternalFormat(),
-                            auxiliaryTargetId,
-                            texture.maxLayer(),
-                            texture.width(),
-                            texture.height());
-                    TextureTracker.mapAuxiliary(
-                            auxiliaryTexture.GLIDMapping, targetId, auxiliaryTargetId);
-                    ResourceReloadCoordinator.markAuxiliaryTexturePrepared(auxiliaryTargetId);
-                } else {
-                    auxiliaryTargetId = auxiliaryTexture.GLIDMapping.get(targetId);
-
-                    TextureTracker.Texture auxiliaryTrackerTexture =
-                            TextureTracker.GLID2Texture.get(auxiliaryTargetId);
-                    if (texture.width() != auxiliaryTrackerTexture.width()
-                            || texture.height() != auxiliaryTrackerTexture.height()
-                            || texture.format() != auxiliaryTrackerTexture.format()
-                            || ResourceReloadCoordinator.claimAuxiliaryTexture(auxiliaryTargetId)) {
-                        TextureUtil.prepareImage(
-                                texture.format().getNativeImageInternalFormat(),
-                                auxiliaryTargetId,
-                                texture.maxLayer(),
-                                texture.width(),
-                                texture.height());
-                    }
-                }
-
-                String path = identifier.getPath();
-                boolean lookupMaterial =
-                        path.contains("textures/block")
-                                || path.contains("textures/item")
-                                || path.contains("textures/entity")
-                                || path.contains("textures/models")
-                                || path.contains("textures/particle")
-                                || path.contains("textures/font");
-                NativeImage auxiliaryImage =
-                        lookupMaterial
-                                ? auxiliaryTexture.copyPreparedRegion(
-                                        identifier,
-                                        level,
-                                        source.format(),
-                                        unpackSkipPixels,
-                                        unpackSkipRows,
-                                        regionWidth,
-                                        regionHeight)
-                                : null;
-                boolean hasMaterial = auxiliaryImage != null;
-                if (com.radiance.api.audit.RenderAuditBridge.accepts("CHUNK_PERF")) {
-                    com.radiance.api.audit.RenderAuditBridge.counter(
-                            "CHUNK_PERF",
-                            "AUXILIARY_SOURCE_BYTES",
-                            (long) source.getWidth()
-                                    * source.getHeight()
-                                    * source.format().components(),
-                            "");
-                    com.radiance.api.audit.RenderAuditBridge.counter(
-                            "CHUNK_PERF",
-                            "AUXILIARY_PREPARED_BYTES",
-                            (long) regionWidth * regionHeight * source.format().components(),
-                            "");
-                }
-                if (auxiliaryImage == null) {
-                    // Initialize every requested region, including no-PBR and special textures.
-                    // A missing material is not permission to leave an atlas slot unwritten.
-                    auxiliaryImage =
-                            new NativeImage(source.format(), regionWidth, regionHeight, false);
-                    AuxiliaryPixelRegion.copy(
-                            pointer(auxiliaryImage),
-                            regionWidth,
-                            regionHeight,
-                            source.format().components(),
-                            0,
-                            0,
-                            0,
-                            0,
-                            0,
-                            0,
-                            auxiliaryTexture.defaultValueProvider.get(source));
-                }
-                try {
-                    if (auxiliaryTexture == FLAG && auxiliaryImage.format().hasGreen()) {
-                        int presence;
-                        synchronized (DECODED_IMAGE_CACHE_LOCK) {
-                            presence =
-                                    (SPECULAR.getPreparedEntry(identifier).levels != null ? 1 : 0)
-                                            | (NORMAL.getPreparedEntry(identifier).levels != null
-                                                    ? 2
-                                                    : 0);
-                        }
-                        long pixels = pointer(auxiliaryImage);
-                        int stride = auxiliaryImage.format().components();
-                        int channel = auxiliaryImage.format().greenOffset() / 8;
-                        for (int pixel = 0; pixel < regionWidth * regionHeight; pixel++) {
-                            long at = pixels + (long) pixel * stride + channel;
-                            MemoryUtil.memPutByte(
-                                    at, (byte) ((MemoryUtil.memGetByte(at) & ~3) | presence));
-                        }
-                    }
-                    ((INativeImageExt) (Object) auxiliaryImage)
-                            .radiance$setTargetID(auxiliaryTargetId);
-                    if (level == 0
-                            && auxiliaryTexture == SPECULAR
-                            && Options.collectChunkEmission) {
-                        // Null specular publishes an empty tile, clearing any prior emission.
-                        TextureProxy.uploadEmissionTile(
+                    // Albedo can animate under a fixed emission map. Always publish that light
+                    // update. Borrow a decoded region only while the reload lock protects it.
+                    boolean direct =
+                            emission
+                                    && image != null
+                                    && image.format() == format
+                                    && region.x() + regionWidth <= image.getWidth()
+                                    && region.y() + regionHeight <= image.getHeight();
+                    if (upload || (emission && image != null && !direct))
+                        pixels = layer.prepare(region, regionWidth, regionHeight);
+                    if (emission) {
+                        lighting =
                                 EmissionRecorder.buildTileUpdate(
                                         targetId,
                                         source,
-                                        hasMaterial ? auxiliaryImage : null,
+                                        direct ? image : image == null ? null : pixels,
                                         offsetX,
                                         offsetY,
                                         unpackSkipPixels,
                                         unpackSkipRows,
                                         regionWidth,
                                         regionHeight,
-                                        0,
-                                        0));
+                                        direct ? region.x() : 0,
+                                        direct ? region.y() : 0);
                     }
-                    auxiliaryImage.upload(
-                            level, offsetX, offsetY, 0, 0, regionWidth, regionHeight, false, false);
-                } finally {
-                    auxiliaryImage.close();
                 }
+                if (lighting != null) TextureProxy.uploadEmissionTile(lighting);
+                if (pixels != null
+                        && com.radiance.api.audit.RenderAuditBridge.accepts("CHUNK_PERF")) {
+                    com.radiance.api.audit.RenderAuditBridge.counter(
+                            "CHUNK_PERF",
+                            "AUXILIARY_SOURCE_BYTES",
+                            (long) source.getWidth() * source.getHeight() * format.components(),
+                            "");
+                    com.radiance.api.audit.RenderAuditBridge.counter(
+                            "CHUNK_PERF",
+                            "AUXILIARY_PREPARED_BYTES",
+                            (long) regionWidth * regionHeight * format.components(),
+                            "");
+                }
+                if (upload) {
+                    ((INativeImageExt) (Object) pixels).radiance$setTargetID(id);
+                    pixels.upload(
+                            level, offsetX, offsetY, 0, 0, regionWidth, regionHeight, false, false);
+                    if (tile != null) tile.uploaded(layer, region);
+                }
+            } finally {
+                if (pixels != null) pixels.close();
             }
         }
+    }
+
+    private int ensureTarget(int base, TextureTracker.Texture texture) {
+        Integer id = GLIDMapping.get(base);
+        if (id == null) {
+            id = TextureProxy.generateTextureId();
+            prepareTarget(id, texture);
+            TextureTracker.mapAuxiliary(GLIDMapping, base, id);
+            ResourceReloadCoordinator.markAuxiliaryTexturePrepared(id);
+        } else {
+            var target = TextureTracker.GLID2Texture.get(id);
+            if (ResourceReloadCoordinator.claimAuxiliaryTexture(id)
+                    || texture.width() != target.width()
+                    || texture.height() != target.height()
+                    || texture.maxLayer() != target.maxLayer()
+                    || texture.format() != target.format()) prepareTarget(id, texture);
+        }
+        return id;
+    }
+
+    private static void prepareTarget(int id, TextureTracker.Texture texture) {
+        TextureUtil.prepareImage(
+                texture.format().getNativeImageInternalFormat(),
+                id,
+                texture.maxLayer(),
+                texture.width(),
+                texture.height());
+    }
+
+    private static int presence(ResourceLocation identifier) {
+        return (SPECULAR.getPreparedEntry(identifier).isMissing() ? 0 : 1)
+                | (NORMAL.getPreparedEntry(identifier).isMissing() ? 0 : 2);
     }
 
     /**
@@ -349,6 +236,7 @@ public enum AuxiliaryTextures {
      */
     public static void clearDynamicRegion(
             int targetId, int offsetX, int offsetY, int width, int height) {
+        TextureProxy.TASKS.setAtlas(targetId, null);
         clearMappedRegion(
                 TextureTracker.GLID2SpecularGLID, targetId, offsetX, offsetY, width, height);
         clearMappedRegion(
@@ -384,7 +272,7 @@ public enum AuxiliaryTextures {
         return spriteId.withPath(spritePath.substring(0, spritePath.length() - suffix.length()));
     }
 
-    private CacheKey toBaseCacheKey(ResourceLocation auxiliaryIdentifier) {
+    ResourceLocation baseResource(ResourceLocation auxiliaryIdentifier) {
         String path = auxiliaryIdentifier.getPath();
         if (this == FLAG) {
             path = path.replaceFirst("^textures/flag/", "textures/");
@@ -399,14 +287,11 @@ public enum AuxiliaryTextures {
             throw new IllegalArgumentException("Unexpected auxiliary path: " + auxiliaryIdentifier);
         }
         baseName = baseName.substring(0, baseName.length() - suffix.length());
-        return new CacheKey(
-                this,
-                ResourceLocation.fromNamespaceAndPath(
-                        auxiliaryIdentifier.getNamespace(), baseName + path.substring(dotIndex)));
+        return auxiliaryIdentifier.withPath(baseName + path.substring(dotIndex));
     }
 
     private CacheEntry getPreparedEntry(ResourceLocation identifier) {
-        return DECODED_IMAGE_CACHE.getOrDefault(new CacheKey(this, identifier), CacheEntry.MISSING);
+        return decoded.getOrDefault(new CacheKey(this, identifier), CacheEntry.MISSING);
     }
 
     private static void uploadConstantRegion(
@@ -448,40 +333,41 @@ public enum AuxiliaryTextures {
                 .radiance$getPointer();
     }
 
-    private NativeImage copyPreparedRegion(
-            ResourceLocation identifier,
-            int level,
-            NativeImage.Format format,
-            int x,
-            int y,
-            int width,
-            int height) {
-        synchronized (DECODED_IMAGE_CACHE_LOCK) {
-            NativeImage prepared = this.getPreparedEntry(identifier).getImage(level);
-            if (prepared == null) return null;
-            NativeImage region = new NativeImage(format, width, height, false);
-            try {
-                AuxiliaryPixelRegion.copy(
-                        pointer(region),
-                        width,
-                        height,
-                        format.components(),
-                        pointer(prepared),
-                        prepared.getWidth(),
-                        prepared.getHeight(),
-                        prepared.format().components(),
-                        x,
-                        y,
-                        0);
-                return region;
-            } catch (Throwable failure) {
-                region.close();
-                throw failure;
+    private NativeImage prepare(AtlasMaterials.Region region, int width, int height) {
+        NativeImage image = region.image();
+        NativeImage.Format format = region.format();
+        NativeImage result = new NativeImage(format, width, height, false);
+        try {
+            long data = pointer(result);
+            int stride = format.components();
+            AuxiliaryPixelRegion.copy(
+                    data,
+                    width,
+                    height,
+                    stride,
+                    image == null ? 0 : pointer(image),
+                    image == null ? 0 : image.getWidth(),
+                    image == null ? 0 : image.getHeight(),
+                    image == null ? 0 : image.format().components(),
+                    region.x(),
+                    region.y(),
+                    this == NORMAL && format.hasAlpha() ? 255 << format.alphaOffset() : 0);
+            if (this == FLAG && format.hasGreen()) {
+                long channel = data + format.greenOffset() / 8;
+                for (int pixel = 0; pixel < width * height; pixel++, channel += stride) {
+                    MemoryUtil.memPutByte(
+                            channel,
+                            (byte) ((MemoryUtil.memGetByte(channel) & ~3) | region.presence()));
+                }
             }
+            return result;
+        } catch (Throwable failure) {
+            result.close();
+            throw failure;
         }
     }
 
-    private static AuxiliaryTextures classifyAuxiliaryResource(ResourceLocation id) {
+    static AuxiliaryTextures classifyAuxiliaryResource(ResourceLocation id) {
         String path = id.getPath();
         if (!path.endsWith(".png")) {
             return null;
@@ -498,102 +384,54 @@ public enum AuxiliaryTextures {
         return null;
     }
 
-    public static CompletableFuture<PreparedImages> prepareDecodedImagesAsync(
-            ResourceManager resourceManager, Executor prepareExecutor) {
-        List<CompletableFuture<DecodedEntry>> futures = new ArrayList<>();
-        Map<ResourceLocation, Resource> resources =
-                resourceManager.listResources(
-                        "textures", id -> classifyAuxiliaryResource(id) != null);
-
-        for (Map.Entry<ResourceLocation, Resource> entry : resources.entrySet()) {
-            AuxiliaryTextures auxiliaryTexture = classifyAuxiliaryResource(entry.getKey());
-            if (auxiliaryTexture == null) {
-                continue;
-            }
-            CacheKey cacheKey = auxiliaryTexture.toBaseCacheKey(entry.getKey());
-            Resource resource = entry.getValue();
-            futures.add(
-                    CompletableFuture.supplyAsync(
-                            () -> decodePreparedEntry(cacheKey, resource, resourceManager),
-                            prepareExecutor));
-        }
-
-        CompletableFuture<Void> allFutures =
-                CompletableFuture.allOf(futures.toArray(CompletableFuture[]::new));
-        return allFutures.thenApply(
-                unused -> {
-                    PreparedImages prepared = new PreparedImages();
-                    for (CompletableFuture<DecodedEntry> future : futures) {
-                        prepared.add(future.join());
-                    }
-                    return prepared;
-                });
-    }
-
-    private static DecodedEntry decodePreparedEntry(
-            CacheKey cacheKey, Resource resource, ResourceManager resourceManager) {
-        try (InputStream inputStream = resource.open()) {
-            return decodeAuxiliaryStream(cacheKey, inputStream, resourceManager);
-        } catch (IOException | RuntimeException e) {
-            return missingFallback(cacheKey, e);
+    static CacheEntry readLayer(
+            CacheKey key, Resource resource, NativeImage base, NativeImage normal) {
+        if (resource == null) return CacheEntry.MISSING;
+        CacheEntry result = null;
+        try (InputStream input = resource.open()) {
+            result = decodeAuxiliaryStream(key, input, base, normal);
+            return result;
+        } catch (IOException | RuntimeException failure) {
+            if (result != null) result.close();
+            return missingFallback(key, failure);
         }
     }
 
-    public static DecodedEntry decodeAuxiliaryStream(
-            CacheKey cacheKey, InputStream inputStream, ResourceManager resourceManager) {
+    public static CacheEntry decodeAuxiliaryStream(
+            CacheKey cacheKey, InputStream inputStream, NativeImage base, NativeImage normal) {
         Objects.requireNonNull(cacheKey, "cacheKey");
         Objects.requireNonNull(inputStream, "inputStream");
         NativeImage image = null;
         NativeImage[] levels = null;
+        boolean ready = false;
         try {
             image = NativeImage.read(inputStream);
             if (image == null) {
                 throw new IOException("Decoded null auxiliary image for " + cacheKey.identifier());
             }
-            if (cacheKey.texture() != FLAG
-                    && cacheKey.identifier().getPath().startsWith("textures/block/")) {
-                try (NativeImage base =
-                        resourceManager == null
-                                ? null
-                                : readBaseImage(resourceManager, cacheKey.identifier())) {
-                    levels = MipmapUtil.buildMipmapChain(image, cacheKey.texture(), base);
-                    if (FILTER_METAL_ROUGHNESS
-                            && cacheKey.texture() == SPECULAR
-                            && base != null
-                            && base.format() == NativeImage.Format.RGBA
-                            && image.format() == NativeImage.Format.RGBA) {
-                        String path = cacheKey.identifier().getPath();
-                        ResourceLocation normalId =
-                                cacheKey.identifier()
-                                        .withPath(path.substring(0, path.length() - 4) + "_n.png");
-                        try (NativeImage normal = readBaseImage(resourceManager, normalId)) {
-                            MipmapUtil.filterMetalRoughness(levels, normal, base);
-                        }
-                    }
-                }
-            } else {
-                levels = MipmapUtil.buildMipmapChain(image, cacheKey.texture(), null);
+
+            levels = MipmapUtil.buildMipmapChain(image, cacheKey.texture(), base);
+            if (FILTER_METAL_ROUGHNESS
+                    && cacheKey.texture() == SPECULAR
+                    && base != null
+                    && base.format() == NativeImage.Format.RGBA
+                    && image.format() == NativeImage.Format.RGBA) {
+                MipmapUtil.filterMetalRoughness(levels, normal, base);
             }
-            return new DecodedEntry(cacheKey, new CacheEntry(levels));
+            var result = new CacheEntry(levels);
+            ready = true;
+            return result;
         } catch (IOException | RuntimeException failure) {
-            if (levels != null) {
-                for (NativeImage level : levels) {
-                    if (level == image) {
-                        image = null;
-                    }
-                    if (level != null) {
-                        level.close();
-                    }
-                }
-            }
-            if (image != null) {
-                image.close();
-            }
             return missingFallback(cacheKey, failure);
+        } finally {
+            if (!ready) {
+                if (levels != null) for (var level : levels) level.close();
+                else if (image != null) image.close();
+            }
         }
     }
 
-    private static DecodedEntry missingFallback(CacheKey cacheKey, Throwable failure) {
+    private static CacheEntry missingFallback(CacheKey cacheKey, Throwable failure) {
         String reason =
                 "Corrupt or unreadable auxiliary LabPBR texture ("
                         + cacheKey.texture().name
@@ -603,37 +441,14 @@ public enum AuxiliaryTextures {
                         + failure.getMessage()
                         + ")";
         com.radiance.client.RadianceClient.LOGGER.warn(reason);
-        com.radiance.api.render.OutputTransaction.recordFailure(
-                new com.radiance.render.contract.SceneOwnership.TransactionFailure(
-                        com.radiance.render.contract.SceneOwnership.FailureBoundary
+        com.radiance.client.render.RenderFailures.recordFailure(
+                new com.radiance.client.render.RenderFailures.Failure(
+                        com.radiance.client.render.RenderFailures.Boundary
                                 .BAD_RESOURCE_LABPBR_FALLBACK,
                         cacheKey.identifier().toString(),
-                        com.radiance.render.contract.SceneOwnership.ViewDomain.MAIN_WORLD,
-                        com.radiance.render.contract.SceneOwnership.OutputRole.WORLD,
                         "auxiliary_texture_decode",
-                        reason,
-                        false,
-                        Math.max(1L, com.radiance.api.render.RenderPlatform.resourceEpoch())));
-        return new DecodedEntry(cacheKey, CacheEntry.MISSING);
-    }
-
-    private static NativeImage readBaseImage(ResourceManager resourceManager, ResourceLocation id) {
-        if (resourceManager == null) return null;
-        var resource = resourceManager.getResource(id);
-        if (resource.isEmpty()) return null;
-        try (InputStream stream = resource.get().open()) {
-            return NativeImage.read(stream);
-        } catch (IOException ignored) {
-            // The base texture loader owns handling invalid base images.
-            return null;
-        }
-    }
-
-    public static void applyPreparedImages(PreparedImages prepared) {
-        synchronized (DECODED_IMAGE_CACHE_LOCK) {
-            clearDecodedImageCache();
-            DECODED_IMAGE_CACHE.putAll(prepared.entries);
-        }
+                        reason));
+        return CacheEntry.MISSING;
     }
 
     private static boolean isTrackedTexturePath(String path) {
@@ -656,7 +471,7 @@ public enum AuxiliaryTextures {
 
     public record CacheKey(AuxiliaryTextures texture, ResourceLocation identifier) {}
 
-    public static final class CacheEntry {
+    public static final class CacheEntry implements AutoCloseable {
 
         public static final CacheEntry MISSING = new CacheEntry(null);
 
@@ -676,50 +491,47 @@ public enum AuxiliaryTextures {
             }
             return levels[Math.min(level, levels.length - 1)];
         }
+
+        @Override
+        public void close() {
+            if (levels != null) for (var level : levels) level.close();
+        }
     }
 
-    public record DecodedEntry(CacheKey cacheKey, CacheEntry cacheEntry) {}
+    // Until publication the batch owns every decoded image, including tasks
+    // finishing after a rejected or cancelled reload.
+    static final class PreparedImages implements AutoCloseable {
+        private final long epoch;
+        private Map<CacheKey, CacheEntry> entries = new HashMap<>();
 
-    public static final class PreparedImages {
-
-        private final Map<CacheKey, CacheEntry> entries = new ConcurrentHashMap<>();
-
-        private void add(DecodedEntry entry) {
-            this.entries.put(entry.cacheKey(), entry.cacheEntry());
-        }
-
-        private void close() {
-            for (CacheEntry entry : this.entries.values()) {
-                if (entry.levels == null) {
-                    continue;
-                }
-                for (NativeImage level : entry.levels) {
-                    if (level != null) {
-                        level.close();
-                    }
-                }
+        PreparedImages() {
+            synchronized (DECODED_IMAGE_CACHE_LOCK) {
+                epoch = ++requestedEpoch;
             }
-            this.entries.clear();
         }
-    }
 
-    public interface IdentifierCandidateProvider {
+        synchronized void add(CacheKey key, CacheEntry entry) {
+            if (entry.isMissing()) return;
+            if (entries == null) entry.close();
+            else entries.put(key, entry);
+        }
 
-        List<ResourceLocation> get(ResourceLocation identifier, NativeImage source);
-    }
+        synchronized void publish() {
+            synchronized (DECODED_IMAGE_CACHE_LOCK) {
+                if (entries == null || epoch != requestedEpoch) return;
+                var previous = decoded;
+                decoded = entries;
+                entries = previous;
+            }
+            close();
+        }
 
-    public interface Getter {
-
-        NativeImage get(INativeImageExt nativeImageExt);
-    }
-
-    public interface Setter {
-
-        void set(INativeImageExt nativeImageExt, NativeImage nativeImage);
-    }
-
-    public interface DefaultValueProvider {
-
-        int get(NativeImage source);
+        @Override
+        public synchronized void close() {
+            if (entries != null) {
+                entries.values().forEach(CacheEntry::close);
+                entries = null;
+            }
+        }
     }
 }

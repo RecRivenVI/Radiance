@@ -11,15 +11,17 @@
 #include <iostream>
 #include <vector>
 
-JNIEXPORT void JNICALL Java_com_radiance_client_pipeline_Pipeline_buildNative(JNIEnv *env,
-                                                                              jclass,
-                                                                              jlong paramsLongPtr) {
-    jni::invokeVoid(env, "Build world pipeline", [&] {
+JNIEXPORT jboolean JNICALL Java_com_radiance_client_pipeline_Pipeline_buildNative(JNIEnv *env,
+                                                                                  jclass,
+                                                                                  jlong paramsLongPtr,
+                                                                                  jboolean runtimeOnly) {
+    return jni::invoke<jboolean>(env, "Build world pipeline", JNI_FALSE, [&]() -> jboolean {
         WorldPipelineBuildParams *params = reinterpret_cast<WorldPipelineBuildParams *>(paramsLongPtr);
         auto framework = Renderer::instance().framework();
         if (framework == nullptr || !framework->isRunning()) { throw std::runtime_error("renderer is not available"); }
         auto pipeline = framework->pipeline();
-        if (pipeline != nullptr) { pipeline->buildWorldPipelineBlueprint(params); }
+        if (!pipeline) throw std::runtime_error("world pipeline is not available");
+        return pipeline->buildWorldPipelineBlueprint(params, runtimeOnly == JNI_TRUE) ? JNI_TRUE : JNI_FALSE;
     });
 }
 

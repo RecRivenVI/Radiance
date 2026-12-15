@@ -2,8 +2,7 @@ package com.radiance.mixins.vulkan_render_integration;
 
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
-import com.radiance.client.render.RenderCaptureContract;
-import com.radiance.render.contract.DrawTargetContract;
+import com.radiance.api.render.RasterPass;
 import net.minecraft.client.DeltaTracker;
 import net.minecraft.client.gui.Gui;
 import net.minecraft.client.gui.GuiGraphics;
@@ -19,8 +18,7 @@ public abstract class GuiRenderScopeCompatibilityMixins {
                             + "Lnet/minecraft/client/DeltaTracker;)V")
     private void radiance$renderWithGuiScope(
             GuiGraphics graphics, DeltaTracker deltaTracker, Operation<Void> original) {
-        try (RenderCaptureContract.ScopeToken ignored =
-                RenderCaptureContract.enter(DrawTargetContract.ScopeKind.GUI, "Gui.render")) {
+        try (var ignored = RasterPass.gui("Gui.render")) {
             original.call(graphics, deltaTracker);
         }
     }

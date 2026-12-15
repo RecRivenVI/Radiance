@@ -4,6 +4,8 @@ import com.mojang.blaze3d.vertex.ByteBufferBuilder;
 import com.mojang.blaze3d.vertex.MeshData;
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.blaze3d.vertex.VertexSorting;
+import com.radiance.adapter.vanilla.SectionOcclusion;
+import com.radiance.api.render.SourceHooks;
 import com.radiance.client.vertex.PBRVertexConsumer;
 import it.unimi.dsi.fastutil.objects.Reference2ObjectArrayMap;
 import java.util.List;
@@ -13,10 +15,8 @@ import net.minecraft.client.renderer.RenderType;
 import net.minecraft.client.renderer.SectionBufferBuilderPack;
 import net.minecraft.client.renderer.block.BlockRenderDispatcher;
 import net.minecraft.client.renderer.block.ModelBlockRenderer;
-import net.minecraft.client.renderer.blockentity.BlockEntityRenderDispatcher;
 import net.minecraft.client.renderer.chunk.RenderChunkRegion;
 import net.minecraft.client.renderer.chunk.SectionCompiler;
-import net.minecraft.client.renderer.chunk.VisGraph;
 import net.minecraft.client.renderer.chunk.VisibilitySet;
 import net.minecraft.client.resources.model.BakedModel;
 import net.minecraft.core.BlockPos;
@@ -42,8 +42,6 @@ public abstract class SectionBuilderMixins {
 
     @Final @Shadow private BlockRenderDispatcher blockRenderer;
 
-    @Final @Shadow private BlockEntityRenderDispatcher blockEntityRenderer;
-
     @Shadow
     protected abstract <E extends BlockEntity> void handleBlockEntity(
             SectionCompiler.Results data, E blockEntity);
@@ -64,23 +62,20 @@ public abstract class SectionBuilderMixins {
             List<AddSectionGeometryEvent.AdditionalSectionRenderer> additionalRenderers,
             CallbackInfoReturnable<SectionCompiler.Results> cir) {
         // Explicit secondary-raster compilation must preserve the original model/extension path.
-        if (com.radiance.api.render.SourceHooks.compilingOffscreenSection()) return;
+        if (SourceHooks.compilingOffscreenSection()) return;
         SectionCompiler.Results renderData = new SectionCompiler.Results();
         BlockPos blockPos = sectionPos.origin();
         BlockPos blockPos2 = blockPos.offset(15, 15, 15);
-        VisGraph chunkOcclusionDataBuilder = null;
+        var occlusion = SectionOcclusion.supported(blockRenderer) ? new SectionOcclusion() : null;
         PoseStack matrixStack = new PoseStack();
         ModelBlockRenderer.enableCaching();
         Map<RenderType, PBRVertexConsumer> map =
                 new Reference2ObjectArrayMap<>(RenderType.chunkBufferLayers().size());
         RandomSource random = RandomSource.create();
 
+        matrixStack.pushPose();
         for (BlockPos blockPos3 : BlockPos.betweenClosed(blockPos, blockPos2)) {
             BlockState blockState = renderRegion.getBlockState(blockPos3);
-            if (chunkOcclusionDataBuilder != null
-                    && blockState.isSolidRender(renderRegion, blockPos3)) {
-                chunkOcclusionDataBuilder.setOpaque(blockPos3);
-            }
 
             if (blockState.hasBlockEntity()) {
                 BlockEntity blockEntity = renderRegion.getBlockEntity(blockPos3);
@@ -104,13 +99,17 @@ public abstract class SectionBuilderMixins {
                 modelData = model.getModelData(renderRegion, blockPos3, blockState, modelData);
                 random.setSeed(blockState.getSeed(blockPos3));
 
+                if (occlusion != null
+                        && occlusion.hidden(
+                                renderRegion, blockPos3, blockState, model, modelData, random))
+                    continue;
+
                 for (RenderType renderLayer : model.getRenderTypes(blockState, random, modelData)) {
-                    if (!com.radiance.api.render.SourceHooks.compilingOffscreenSection()
-                            && !com.radiance.api.render.SourceHooks.sectionLayer(
-                                    blockState, renderLayer)) continue;
+                    if (!SourceHooks.sectionLayer(blockState, renderLayer)) continue;
                     PBRVertexConsumer bufferBuilder =
                             this.beginBufferBuilding(map, allocatorStorage, renderLayer);
-                    matrixStack.pushPose();
+                    // Each block starts at the section origin, including after model offsets.
+                    matrixStack.setIdentity();
                     matrixStack.translate(
                             (float) SectionPos.sectionRelative(blockPos3.getX()),
                             (float) SectionPos.sectionRelative(blockPos3.getY()),
@@ -125,11 +124,11 @@ public abstract class SectionBuilderMixins {
                             random,
                             modelData,
                             renderLayer);
-                    matrixStack.popPose();
                 }
             }
         }
 
+        matrixStack.popPose();
         ClientHooks.addAdditionalGeometry(
                 additionalRenderers,
                 renderType -> this.beginBufferBuilding(map, allocatorStorage, renderType),
@@ -145,14 +144,9 @@ public abstract class SectionBuilderMixins {
         }
 
         ModelBlockRenderer.clearCache();
-        if (chunkOcclusionDataBuilder == null) {
-            // traces all submitted sections. Retain a conservative visibility contract
-            // for consumers of the compiled result without sampling every block again.
-            renderData.visibilitySet = new VisibilitySet();
-            renderData.visibilitySet.setAll(true);
-        } else {
-            renderData.visibilitySet = chunkOcclusionDataBuilder.resolve();
-        }
+        // Rays may reach the section from any side, independently of camera visibility.
+        renderData.visibilitySet = new VisibilitySet();
+        renderData.visibilitySet.setAll(true);
         cir.setReturnValue(renderData);
     }
 

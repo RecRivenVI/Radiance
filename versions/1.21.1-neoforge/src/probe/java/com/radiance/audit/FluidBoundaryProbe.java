@@ -49,12 +49,41 @@ final class FluidBoundaryProbe implements VertexConsumer {
                 System.getProperty("radiance.audit.expectPhysicalFluidNormals", "true"));
     }
 
+    static boolean contactFixtureReady(Minecraft mc, BlockPos position) {
+        if (!mc.level.getBlockState(position).is(net.minecraft.world.level.block.Blocks.WATER)
+                || !mc.level.getFluidState(position).isSource()) return false;
+        for (var side :
+                List.of(
+                        net.minecraft.core.Direction.UP,
+                        net.minecraft.core.Direction.DOWN,
+                        net.minecraft.core.Direction.NORTH,
+                        net.minecraft.core.Direction.SOUTH,
+                        net.minecraft.core.Direction.WEST)) {
+            var neighbor = position.relative(side);
+            if (!mc.level.getBlockState(neighbor).is(net.minecraft.world.level.block.Blocks.WATER)
+                    || !mc.level.getFluidState(neighbor).isSource()) return false;
+        }
+        return mc.level
+                .getBlockState(position.east())
+                .is(net.minecraft.world.level.block.Blocks.CYAN_STAINED_GLASS);
+    }
+
+    static Map<String, Object> contactFixtureState(Minecraft mc, BlockPos position) {
+        var states = new java.util.LinkedHashMap<String, Object>();
+        states.put("center", mc.level.getBlockState(position).toString());
+        for (var side : net.minecraft.core.Direction.values())
+            states.put(side.getName(), mc.level.getBlockState(position.relative(side)).toString());
+        states.put("ready", contactFixtureReady(mc, position));
+        return states;
+    }
+
     static Map<String, Object> captureContact(Minecraft mc, BlockPos position) {
         var sink = new FluidBoundaryProbe();
         var state = mc.level.getBlockState(position);
         mc.getBlockRenderer().renderLiquid(position, mc.level, sink, state, state.getFluidState());
         if (sink.vertices.size() != 4 && sink.vertices.size() != 8)
-            throw new AssertionError("Expected actual water/glass contact side");
+            throw new AssertionError(
+                    "Expected actual water/glass contact side: " + sink.vertices.size());
         boolean onBoundary =
                 sink.vertices.stream()
                         .allMatch(vertex -> vertex[3] > .99F && Math.abs(vertex[0] - 7.0F) < 1e-6F);

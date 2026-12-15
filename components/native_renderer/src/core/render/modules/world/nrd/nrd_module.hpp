@@ -47,7 +47,6 @@ class NrdModule : public WorldModule, public SharedObject<NrdModule> {
 
     void preClose() override;
 
-    uint32_t specularSamplePhase(uint32_t view, const glm::dvec3 &position) const;
 
   private:
     static nrd::ReblurSettings makeDefaultReblurSettings();
@@ -56,6 +55,7 @@ class NrdModule : public WorldModule, public SharedObject<NrdModule> {
     void initDescriptorTables();
     void initImages();
     void initPipeline();
+    void ensureTransmissionSlot(uint32_t slot);
 
   private:
     // NRD Settings
@@ -72,18 +72,23 @@ class NrdModule : public WorldModule, public SharedObject<NrdModule> {
     std::vector<std::shared_ptr<vk::DeviceLocalImage>> linearDepthImages_;
     std::vector<std::shared_ptr<vk::DeviceLocalImage>> clearRadianceImages_;
     std::vector<std::shared_ptr<vk::DeviceLocalImage>> baseEmissionImages_;
-    std::vector<std::shared_ptr<vk::DeviceLocalImage>> fogImages_;
+    std::vector<std::shared_ptr<vk::DeviceLocalImage>> priorityCompositeImages_;
     std::vector<std::shared_ptr<vk::DeviceLocalImage>> specularHitDepthImages_;
     std::vector<std::shared_ptr<vk::DeviceLocalImage>> refractionRadianceImages_;
 
     std::array<std::vector<std::shared_ptr<vk::DeviceLocalImage>>, 6> opticalGuideImages_;
     struct TransmissionSlot {
         std::array<std::shared_ptr<vk::DeviceLocalImage>, 5> inputs;
+        std::shared_ptr<vk::DeviceLocalBuffer> activity;
+        std::shared_ptr<vk::HostVisibleBuffer> activityReadback;
+        uint64_t countedSerial = 0;
+        uint64_t observedSerial = 0;
         std::shared_ptr<vk::DeviceLocalImage> output;
         std::shared_ptr<vk::DescriptorTable> prepare;
         std::shared_ptr<std::array<std::shared_ptr<vk::DeviceLocalImage>, size_t(nrd::ResourceType::MAX_NUM)>> pool;
     };
     std::vector<TransmissionSlot> transmission_;
+    std::unique_ptr<mcvr::nrd_activity::Gate> activityGate_;
 
     // NRD
     // prepare
@@ -111,6 +116,8 @@ class NrdModule : public WorldModule, public SharedObject<NrdModule> {
         std::shared_ptr<NrdWrapper> wrapper_;
         std::shared_ptr<NrdWrapper> transmissionWrapper_;
         uint32_t nrdFrameIndex_ = 0;
+        uint32_t transmissionFrameIndex_ = 0;
+        std::shared_ptr<vk::HostVisibleBuffer> transmissionActivity;
         glm::dvec3 reconstructionOrigin{0};
         mcvr::view::CameraHistory camera;
 
@@ -148,7 +155,7 @@ struct NrdModuleContext : public WorldModuleContext, public SharedObject<NrdModu
     std::shared_ptr<vk::DeviceLocalImage> linearDepthImage;
     std::shared_ptr<vk::DeviceLocalImage> clearRadianceImage;
     std::shared_ptr<vk::DeviceLocalImage> baseEmissionImage;
-    std::shared_ptr<vk::DeviceLocalImage> fogImage;
+    std::shared_ptr<vk::DeviceLocalImage> priorityCompositeImage;
     std::shared_ptr<vk::DeviceLocalImage> specularHitDepthImage;
     std::shared_ptr<vk::DeviceLocalImage> refractionRadianceImage;
 

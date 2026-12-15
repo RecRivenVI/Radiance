@@ -17,22 +17,6 @@ JNIEXPORT jlong JNICALL Java_com_radiance_api_render_internal_ScreenEffectsNativ
 
 /*
  * Class:     com_radiance_api_render_internal_ScreenEffectsNative
- * Method:    registerProgram
- * Signature: (Ljava/lang/String;[BI)I
- */
-JNIEXPORT jint JNICALL Java_com_radiance_api_render_internal_ScreenEffectsNative_registerProgram
-  (JNIEnv *, jclass, jstring, jbyteArray, jint);
-
-/*
- * Class:     com_radiance_api_render_internal_ScreenEffectsNative
- * Method:    releaseProgram
- * Signature: (JI)V
- */
-JNIEXPORT void JNICALL Java_com_radiance_api_render_internal_ScreenEffectsNative_releaseProgram
-  (JNIEnv *, jclass, jlong, jint);
-
-/*
- * Class:     com_radiance_api_render_internal_ScreenEffectsNative
  * Method:    submit
  * Signature: (J[I[F)Z
  */

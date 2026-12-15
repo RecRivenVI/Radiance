@@ -164,7 +164,8 @@ ReconstructionSurface traceReconstructionSurface(MainRay source, MediumHistory s
             }
 #endif
             ++straightSteps;
-            mainRay.origin = offsetQueryOrigin(position, mainRay.geometricNormal, incident);
+            mainRay.origin = offsetQueryOrigin(position, mainRay.geometricNormal, incident,
+                sceneTracePosition(position, worldUBO));
             mainRay.direction = incident;
             mainRay.boundaryFlags = 0u;
         } else
@@ -174,9 +175,15 @@ ReconstructionSurface traceReconstructionSurface(MainRay source, MediumHistory s
             vec3 previousPosition = position + interfaceMotion;
             vec3 previousNormal = firstPreviousNormal;
             if (step != 0) {
-                previousNormal = reconstructionHasPreviousNormal(mainRay.hasPrevScenePos) ?
-                    reconstructionRestorePreviousNormal(mainRay.normal,
-                        imageLoad(rayMaterialStateImage, rayMaterialStateCoord(3)).xyz) : normal;
+                previousNormal = normal;
+                if (reconstructionHasPreviousNormal(mainRay.hasPrevScenePos)) {
+#if VPT_SPARSE_GUIDE_READER
+                    vec3 delta = mainRay.directLightRadiance;
+#else
+                    vec3 delta = imageLoad(rayMaterialStateImage, rayMaterialStateCoord(3)).xyz;
+#endif
+                    previousNormal = reconstructionRestorePreviousNormal(mainRay.normal, delta);
+                }
             }
             vec3 previousIncoming;
             if (step == 0) {
@@ -198,20 +205,28 @@ ReconstructionSurface traceReconstructionSurface(MainRay source, MediumHistory s
             }
             outgoing = normalize(outgoing);
             previousOutgoing = normalize(previousOutgoing);
+            // The current endpoint lies on the traced ray. A scaled rotation
+            // gives the same apparent point and preserves the shading frame
+            // after normalization. The previous endpoint can be off that ray.
             reconstructionUnfold(currentTransform, currentTranslation,
-                reflectHere ? reconstructionReflection(normal) : reconstructionRotation(outgoing, incident), position);
+                reflectHere ? reconstructionReflection(normal) : eta * reconstructionRotation(outgoing, incident), position);
             reconstructionUnfold(previousTransform, previousTranslation,
-                reflectHere ? reconstructionReflection(previousNormal) : reconstructionRotation(previousOutgoing, previousIncoming),
+                reflectHere ? reconstructionReflection(previousNormal) :
+                    reconstructionRefraction(previousIncoming, previousOutgoing, previousNormal, eta),
                 previousPosition);
             previousInterfaceMotion = interfaceMotion;
-            mainRay.origin = offsetQueryOrigin(position, mainRay.geometricNormal, outgoing);
+            mainRay.origin = offsetQueryOrigin(position, mainRay.geometricNormal, outgoing,
+                sceneTracePosition(position, worldUBO));
             mainRay.direction = outgoing;
             raySetLobeType(mainRay, reflectHere ? 1u : 2u);
             if (!rayAdvanceQuery(mainRay, history)) { observeGuideEnd(5u); return guide; }
         }
+        vec3 numericalShift = mainRay.origin - position;
+        reconstructionRemoveBias(currentTransform, currentTranslation, numericalShift);
+        reconstructionRemoveBias(previousTransform, previousTranslation, numericalShift);
         resetMainRay(mainRay, step + 1);
         mainRay.stateBits |= rayReconstructionQueryBit;
-        mainRay.stateBits &= ~(rayPrimaryEmissionCaptureBit | rayCaptureSurfaceBit | rayPriorityCaptureBit |
+        mainRay.stateBits &= ~(rayPrimaryEmissionCaptureBit | rayPriorityCaptureBit |
             rayPriorityShadeBit | rayCoverageCaptureBit);
         mainRay.throughput = vec3(1);
         mainRay.radiance = vec3(0);
@@ -223,11 +238,11 @@ ReconstructionSurface traceReconstructionSurface(MainRay source, MediumHistory s
         vec3 tracedOrigin = mainRay.origin;
 #if VPT_SPARSE_GUIDE_TRACE
         traceRayEXT(topLevelAS, queryTraversalFlags(rayQueryPurpose(mainRay), VPT_RAY_FLAGS), mask,
-            1, 1, VPT_WORLD_NO_VOLUMETRIC_MISS_INDEX, mainRay.origin, 0.0, outgoing,
+            1, 0, VPT_WORLD_NO_VOLUMETRIC_MISS_INDEX,sceneTracePosition(mainRay.origin, worldUBO), 0.0, outgoing,
             imagingTraceLimit(mainRay, len), 0);
 #else
         traceImagingRay( queryTraversalFlags(rayQueryPurpose(mainRay), VPT_RAY_FLAGS), mask,
-            1, 1, VPT_WORLD_NO_VOLUMETRIC_MISS_INDEX, mainRay.origin, 0.0, outgoing,
+            1, 0, VPT_WORLD_NO_VOLUMETRIC_MISS_INDEX, mainRay.origin, 0.0, outgoing,
             imagingTraceLimit(mainRay, len), 0);
 #endif
         observeGuideTraceStep();

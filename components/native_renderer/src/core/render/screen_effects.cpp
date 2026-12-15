@@ -1,8 +1,8 @@
+#include "core/vulkan/image_sync.hpp"
 #include "core/render/modules/ui_module.hpp"
 #include "core/render/buffers.hpp"
 #include "core/render/render_framework.hpp"
 #include "core/render/renderer.hpp"
-#include "core/render/effect_spirv.hpp"
 
 namespace {
 std::shared_ptr<vk::DescriptorTable> effectTable(const std::shared_ptr<vk::Device> &device) {
@@ -39,40 +39,6 @@ std::vector<uint32_t> builtinInputs(uint32_t program) {
 }
 } // namespace
 
-uint32_t UIModule::registerEffectProgram(std::string key, std::vector<uint32_t> spirv, uint32_t inputs) {
-    mcvr::effects::validateSpirv(spirv, inputs);
-    if (key.empty() || effectPrograms_.size() >= 256 || nextEffectProgram_ == UINT32_MAX)
-        throw std::invalid_argument("Compiled screen program registration budget");
-    auto framework = framework_.lock();
-    auto program = std::make_shared<EffectProgramRecord>();
-    program->key = std::move(key);
-    program->spirv = std::move(spirv);
-    program->shaders.vertexShader = overlayPostPipelineShaders_.at(CREEPER).vertexShader;
-    program->shaders.fragmentShader =
-        vk::Shader::create(framework->device(), vk::Shader::CompileResult{.sourcePath = program->key,
-                                                                          .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
-                                                                          .spirv = program->spirv});
-    const uint32_t bindings[]{1, 2, 4};
-    program->inputBindings.assign(bindings, bindings + inputs);
-    const auto id = nextEffectProgram_++;
-    effectPrograms_.emplace(id, std::move(program));
-    return id;
-}
-void UIModule::releaseEffectProgram(uint32_t id) {
-    auto it = effectPrograms_.find(id);
-    if (it == effectPrograms_.end()) throw std::invalid_argument("Screen program is not owned");
-    auto framework = framework_.lock();
-    framework->frameResourceRetainer().retain(it->second);
-    effectPrograms_.erase(it);
-    for (auto p = effectPipelines_.begin(); p != effectPipelines_.end();) {
-        if (std::get<0>(p->first) == id) {
-            framework->frameResourceRetainer().retain(p->second);
-            p = effectPipelines_.erase(p);
-        } else
-            ++p;
-    }
-}
-
 void UIModuleContext::executeEffects(const mcvr::effects::Plan &plan) {
     using namespace mcvr::effects;
     validate(plan);
@@ -82,9 +48,7 @@ void UIModuleContext::executeEffects(const mcvr::effects::Plan &plan) {
     if (!framework->isRunning()) return;
     // Resolve every program before ending the current pass or mutating GUI policy.
     for (const auto &pass : plan.passes) {
-        const auto inputs = pass.program < MAX_OVERLAY_POST_PIPELINE_TYPE ?
-                                builtinInputs(pass.program) :
-                                module->effectPrograms_.at(pass.program)->inputBindings;
+        const auto inputs = builtinInputs(pass.program);
         if (inputs.size() != pass.inputs.size() || (pass.program == BLUR && pass.filter != Filter::Linear))
             throw std::invalid_argument("Effect program input/sampling contract mismatch");
     }
@@ -99,7 +63,7 @@ void UIModuleContext::executeEffects(const mcvr::effects::Plan &plan) {
         const uint32_t h = std::max(1u, uint32_t((uint64_t(extent.height) + size.divisorY - 1) / size.divisorY));
         if (w == extent.width && h == extent.height && i < 3) {
             if (i == 0) targets.push_back({overlayPostColorImage, overlayPostFramebuffer});
-            if (i == 1) targets.push_back({diagramDrawColorImage, spiderLargeBlurFramebuffer});
+            if (i == 1) targets.push_back({spiderLargeBlurImage, spiderLargeBlurFramebuffer});
             if (i == 2) targets.push_back({spiderSmallBlurImage, spiderSmallBlurFramebuffer});
         } else {
             auto &scratch = effectScratch[i];
@@ -122,19 +86,11 @@ void UIModuleContext::executeEffects(const mcvr::effects::Plan &plan) {
     auto transition = [&](const std::shared_ptr<vk::DeviceLocalImage> &image, VkImageLayout layout) {
         if (image->imageLayout() == layout) return;
         context->recordingOverlayCommands()->barriersBufferImage(
-            {}, {{.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                  .srcAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-                  .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                  .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-                  .oldLayout = image->imageLayout(),
-                  .newLayout = layout,
-                  .srcQueueFamilyIndex = queue,
-                  .dstQueueFamilyIndex = queue,
-                  .image = image,
-                  .subresourceRange = vk::wholeColorSubresourceRange}});
+            {}, {vk::imageBarrierFrom(image, image->imageLayout(), layout, VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE,
+                                      vk::wholeColorSubresourceRange)});
         image->imageLayout() = layout;
     };
-    auto buffers = Renderer::instance().buffers();
+    auto buffers = Renderer::instance().buffers(context.get());
     for (const auto &pass : plan.passes) {
         const auto &target = targets[pass.output];
         const auto &image = target.image;
@@ -148,8 +104,8 @@ void UIModuleContext::executeEffects(const mcvr::effects::Plan &plan) {
             ubo.blurDir = {pass.parameters[0], pass.parameters[1]};
             ubo.radius = pass.parameters[2];
             ubo.radiusMultiplier = pass.parameters[3];
-            buffers->appendOverlayPostUniform(ubo);
-            offset = buffers->overlayPostUniformOffset(buffers->getPostID());
+            buffers->appendOverlayPostUniform(ubo, context);
+            offset = buffers->overlayPostUniformOffset(buffers->getPostID(context));
         } else if (offset == UINT32_MAX)
             offset = 0;
         if (effectDescriptorCursor == effectDescriptors.size())
@@ -167,24 +123,20 @@ void UIModuleContext::executeEffects(const mcvr::effects::Plan &plan) {
         for (uint32_t binding : {1u, 2u, 4u, 5u})
             table->bindSamplerImage(sampler, overlayDrawColorImage, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0,
                                     binding, 0);
-        const auto bindings = pass.program < MAX_OVERLAY_POST_PIPELINE_TYPE ?
-                                  builtinInputs(pass.program) :
-                                  module->effectPrograms_.at(pass.program)->inputBindings;
+        const auto bindings = builtinInputs(pass.program);
         for (size_t n = 0; n < pass.inputs.size(); ++n) {
             const auto &input = targets[pass.inputs[n]].image;
             transition(input, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
             table->bindSamplerImage(sampler, input, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, bindings[n], 0);
         }
-        table->bindBufferRange(buffers->overlayPostUniformBuffer(), 1, 1, 0,
+        table->bindBufferRange(buffers->overlayPostUniformBuffer(context), 1, 1, 0,
                                buffers->overlayPostUniformDescriptorRange());
         const auto format = image->vkFormat();
         const auto &renderPass =
             format == VK_FORMAT_R8G8B8A8_UNORM ? module->overlayPostUnormRenderPass_ : module->overlayPostRenderPass_;
         const auto key = std::tuple{pass.program, image->width(), image->height(), format};
         if (!module->effectPipelines_.contains(key)) {
-            auto shaders = pass.program < MAX_OVERLAY_POST_PIPELINE_TYPE ?
-                               module->overlayPostPipelineShaders_.at(OverlayPostPipelineType(pass.program)) :
-                               module->effectPrograms_.at(pass.program)->shaders;
+            auto shaders = module->overlayPostPipelineShaders_.at(OverlayPostPipelineType(pass.program));
             module->effectPipelines_[key] =
                 vk::GraphicsPipelineBuilder{}
                     .defineRenderPass(renderPass, 0)
@@ -236,25 +188,8 @@ void UIModuleContext::executeEffects(const mcvr::effects::Plan &plan) {
     transition(output, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     transition(overlayDrawColorImage, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     overlayMode = NONE;
-    if (plan.stage == Stage::WorldPost) framework->captureFrameGenerationHudless(*context, overlayDrawColorImage);
-}
-void UIModuleContext::postOverlay(OverlayPostPipelineType type, uint32_t offset) {
-    auto context = frameworkContext.lock();
-    auto framework = context->framework.lock();
-    if (!framework->isRunning()) return;
-    if (type == BLUR) {
-        end();
-        if (!context->fgGui.fullScreenBlur)
-            framework->blurFrameGenerationHudless(
-                *context, Renderer::instance().buffers()->recordedOverlayPostUniform(offset), overlayDrawColorImage);
+    if (plan.stage == Stage::WorldPost) {
+        ensureHudlessTarget();
+        framework->captureFrameGenerationHudless(*context, overlayDrawColorImage, hudlessColorImage);
     }
-    executeEffects(mcvr::effects::single(type, offset));
-}
-void UIModuleContext::postBlur(int times) {
-    const int last = Renderer::instance().buffers()->getPostID();
-    for (int i = last - times + 1; i <= last; i++)
-        postOverlay(BLUR, Renderer::instance().buffers()->overlayPostUniformOffset(i));
-}
-void UIModuleContext::postEntityEffect(OverlayPostPipelineType type) {
-    executeEffects(mcvr::effects::entity(type));
 }

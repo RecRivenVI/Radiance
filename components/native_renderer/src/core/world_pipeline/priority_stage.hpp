@@ -37,6 +37,7 @@ class PriorityStage {
     RtPassPipelineInstance backgroundPass_;
     RtPassPipelineInstance geometryPass_;
     std::shared_ptr<vk::ComputePipeline> compositePipeline_;
+    std::vector<bool> compositionDirty_;
 };
 
 } // namespace mcvr::world

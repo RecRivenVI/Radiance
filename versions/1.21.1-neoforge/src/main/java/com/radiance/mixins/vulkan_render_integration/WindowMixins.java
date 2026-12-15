@@ -27,7 +27,7 @@ public class WindowMixins {
                             target = "Lorg/lwjgl/glfw/GLFW;glfwSwapInterval(I)V",
                             remap = false))
     private void updateVulkanPresentMode(int interval) {
-        com.radiance.client.option.Options.setVsync(interval != 0, true);
+        com.radiance.client.option.Options.setVsync(interval != 0);
     }
 
     @Redirect(

@@ -7,12 +7,10 @@ import com.radiance.client.vertex.*;
 import com.radiance.mixin_related.SourceCompatibility;
 import com.radiance.render.contract.DrawStateSnapshot.UvTransform;
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.model.PlayerModel;
 import net.minecraft.client.model.geom.ModelPart;
 import net.minecraft.client.player.AbstractClientPlayer;
 import net.minecraft.client.renderer.*;
 import net.minecraft.client.renderer.entity.player.PlayerRenderer;
-import net.minecraft.client.renderer.texture.OverlayTexture;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.MapItem;
@@ -29,8 +27,7 @@ public final class VanillaFirstPersonMixins {
 
     @Mixin(PlayerRenderer.class)
     public abstract static class Arms {
-        @Inject(method = "renderHand", at = @At("HEAD"), cancellable = true)
-        @SuppressWarnings({"rawtypes", "unchecked"})
+        @com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod(method = "renderHand")
         private void radiance$handParts(
                 PoseStack pose,
                 MultiBufferSource output,
@@ -38,39 +35,20 @@ public final class VanillaFirstPersonMixins {
                 AbstractClientPlayer player,
                 ModelPart arm,
                 ModelPart sleeve,
-                CallbackInfo ci) {
+                com.llamalad7.mixinextras.injector.wrapoperation.Operation<Void> original) {
             var renderer = (PlayerRenderer) (Object) this;
-            if (!(output instanceof StorageVertexConsumerProvider storage)
-                    || !storage.rigidBakedEnabled()
-                    || !SourceCompatibility.producer(renderer.getClass())
-                    || !PartModelCapture.sourceCompatible()) return;
-            PlayerModel model = renderer.getModel();
-            if (!VanillaModelPose.supports(model)) return;
-            ((VanillaLivingReplacement.PlayerPoseAccess) this).radiance$preparePlayer(player);
-            model.attackTime = 0;
-            model.crouching = false;
-            model.swimAmount = 0;
-            model.setupAnim(player, 0, 0, 0, 0, 0);
-            arm.xRot = 0;
-            var texture = player.getSkin().texture();
-            var requests = new BoundPartCapture(storage);
-            var body = RenderType.entitySolid(texture);
-            requests.add(
-                    VanillaModelPose.extract(arm, pose, -1),
-                    body,
-                    output.getBuffer(body),
-                    light,
-                    OverlayTexture.NO_OVERLAY);
-            sleeve.xRot = 0;
-            var coating = RenderType.entityTranslucent(texture);
-            requests.add(
-                    VanillaModelPose.extract(sleeve, pose, -1),
-                    coating,
-                    output.getBuffer(coating),
-                    light,
-                    OverlayTexture.NO_OVERLAY);
-            requests.submit();
-            ci.cancel();
+            if (output instanceof StorageVertexConsumerProvider storage
+                    && storage.rigidBakedEnabled()
+                    && SourceCompatibility.producer(renderer.getClass())
+                    && SourceCompatibility.producer(renderer.getModel().getClass())
+                    && PartModelCapture.sourceCompatible()) {
+                BoundPartCapture.collect(
+                        storage,
+                        renderer,
+                        () -> original.call(pose, output, light, player, arm, sleeve));
+                return;
+            }
+            original.call(pose, output, light, player, arm, sleeve);
         }
     }
 

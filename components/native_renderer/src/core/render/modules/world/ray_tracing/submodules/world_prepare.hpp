@@ -12,6 +12,7 @@
 #include "core/render/rigid_scene_columns.hpp"
 #include "core/render/lod_layout.hpp"
 #include "core/render/chunk_scene_metadata.hpp"
+#include "core/render/partitioned_scene_layout.hpp"
 namespace mcvr::medium {
 template <class Buffer>
 class ContactPublication;
@@ -79,6 +80,7 @@ class WorldPrepare : public SharedObject<WorldPrepare> {
         std::shared_ptr<const RigidInstanceBatch> owner;
     };
     std::map<uint32_t, std::queue<std::shared_ptr<RigidHistoryState>>> previousRigidHistory_;
+    std::map<uint32_t, mcvr::PartitionedSceneLayout> partitionLayouts_;
     std::map<uint32_t, mcvr::SceneSlots> rigidSlots_;
     std::map<uint32_t, mcvr::RigidSceneColumns> rigidColumns_;
     std::map<uint32_t, std::map<std::pair<uint64_t, uint64_t>, mcvr::lod::HistoryEntry>> previousLodHistory_;
@@ -105,6 +107,31 @@ struct WorldPrepareContext : public mcvr::PathTracingScene, public SharedObject<
 
     // Interned hit-group ids, one per instance record plus one per geometry.
     std::vector<mcvr::hitgroups::Id> hitGroups;
+    std::vector<uint32_t> capturedGroupOffsets;
+    std::vector<uint32_t> capturedCustomIndices;
+    glm::uvec2 capturedStaticInstances{};
+    glm::dvec3 recordingCamera{}, referenceOrigin{};
+    mcvr::PartitionedSceneLayout partitionLayout;
+    struct PartitionDirectory {
+        std::shared_ptr<const mcvr::SceneTable::Directory> fixed, rigid, combined;
+        size_t capacity = 0, fixedBytes = 0;
+    };
+    std::array<PartitionDirectory, 8> partitionDirectories;
+    std::shared_ptr<const mcvr::StaticChunkScene> staticInstanceSource;
+    mcvr::RigidSceneColumn<uint32_t, 64> staticInstanceOffsets;
+    mcvr::RigidSceneColumn<glm::uvec2, 64> staticInstanceKeys;
+    std::optional<glm::uvec2> staticSampleBase;
+    uint32_t staticSampleGeometries = 0;
+    std::shared_ptr<const std::vector<glm::mat4>> staticIdentityHistory;
+    std::shared_ptr<const mcvr::SceneTable::Directory> staticIdentityDirectory;
+    void prepareStaticInstanceColumns(const std::shared_ptr<const mcvr::StaticChunkScene> &scene,
+                                      std::optional<glm::uvec2> sampleBase);
+    std::shared_ptr<const mcvr::SceneTable::Directory>
+    partitionDirectory(size_t column,
+                       size_t stride,
+                       const std::shared_ptr<const mcvr::SceneTable::Directory> &fixed,
+                       const std::shared_ptr<const mcvr::SceneTable::Directory> &rigid,
+                       size_t reservedRows);
     struct ChunkFrameItem {
         std::shared_ptr<Chunk1> identity;
         std::shared_ptr<mcvr::ChunkSceneMetadata> metadata;
@@ -159,7 +186,6 @@ struct WorldPrepareContext : public mcvr::PathTracingScene, public SharedObject<
     } metadataScratch;
 
     std::array<mcvr::SceneTableCache<vk::DeviceLocalBuffer>, 10> metadataTables;
-    std::array<std::shared_ptr<vk::HostVisibleBuffer>, 10> metadataStaging;
     std::array<size_t, 10> metadataCapacity{};
     uint64_t metadataProfileEpoch = 0;
     uint64_t metadataRecordedFrame = 0;
@@ -174,7 +200,7 @@ struct WorldPrepareContext : public mcvr::PathTracingScene, public SharedObject<
                        bool completedExclusiveSlot,
                        VkBufferUsageFlags usage,
                        glm::uvec2 staticHistory,
-                       bool staticOnDevice);
+                       glm::uvec2 sourceStaticHistory);
 
     void assembleStaticInstances(const std::shared_ptr<const mcvr::StaticChunkScene> &scene,
                                  uint32_t instanceBase,
@@ -196,6 +222,7 @@ struct WorldPrepareContext : public mcvr::PathTracingScene, public SharedObject<
                       std::span<const glm::uvec2> sampleKeys,
                       const mcvr::RigidSceneColumns::Publication &rigid,
                       std::optional<glm::uvec2> packedStaticHistory = std::nullopt,
-                      bool staticOnDevice = false);
-    void render(bool advanceChunkBuilds = true);
+                      bool partitionedInstances = false,
+                      glm::uvec2 sourceStaticHistory = {});
+    void render(bool advanceChunkBuilds = true, bool namedTraversal = false);
 };

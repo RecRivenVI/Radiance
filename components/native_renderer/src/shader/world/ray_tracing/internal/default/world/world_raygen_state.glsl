@@ -88,7 +88,6 @@ layout(set = 3, binding = 9, rgba16f) uniform image2D firstHitDiffuseIndirectLig
 layout(set = 3, binding = 10, rgba16f) uniform image2D firstHitSpecularImage;
 layout(set = 3, binding = 11, rgba16f) uniform image2D firstHitClearImage;
 layout(set = 3, binding = 12, rgba16f) uniform image2D firstHitBaseEmissionImage;
-layout(set = 3, binding = 13, rgba16f) uniform image2D fogImage;
 layout(set = 3, binding = 14, rgba16f) uniform image2D firstHitRefractionImage;
 layout(set = 3, binding = 15, rgba16f) uniform image2D reflectionGuideImage;
 layout(set = 3, binding = 16, rgba16f) uniform image2D reflectionMotionDepthImage;
@@ -180,7 +179,6 @@ void initMainRay(vec3 origin, vec3 direction, uint seed, float coneSpread, vec2 
     raySetStop(ray, false);
     raySetContinue(ray, false);
     raySetNoisy(ray, false);
-    raySetSkipFog(ray, false);
     ray.prevScenePos = vec3(0.0);
     ray.hasPrevScenePos = 0u;
     ray.normal = vec3(0.0);
@@ -199,7 +197,6 @@ void resetMainRay(inout MainRay ray, int bounce) {
     raySetStop(ray, false);
     raySetContinue(ray, false);
     raySetNoisy(ray, false);
-    raySetSkipFog(ray, false);
     ray.prevScenePos = vec3(0.0);
     ray.hasPrevScenePos = 0u;
     ray.normal = vec3(0.0);

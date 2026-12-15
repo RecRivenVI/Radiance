@@ -42,7 +42,6 @@ void main() {
     layerRay.origin = offsetQueryOrigin(source.origin, source.direction, source.direction);
     layerRay.throughput = vec3(1);
     layerRay.radiance = vec3(0);
-    raySetCaptureSurface(layerRay, false);
     float layerAlpha, hitDistance, resolvedDistance;
     bool hasHit;
 #if SHARC_QUERY && USE_SHARC

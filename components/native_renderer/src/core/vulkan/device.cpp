@@ -10,6 +10,8 @@
 #include <fstream>
 #include <array>
 #include "core/vulkan/device.hpp"
+#include "core/vulkan/staging_ring.hpp"
+#include "core/vulkan/queue_signal_batch.hpp"
 #include <cstdio>
 #include "core/diagnostics/local_gpu_capture.hpp"
 
@@ -55,6 +57,8 @@ vk::Device::Device(std::shared_ptr<Instance> instance,
     for (const char *extension : {
              VK_KHR_SPIRV_1_4_EXTENSION_NAME,
              VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME,
+             // Streamline may enable low_latency2 through its device proxy; present_id is its dependency.
+             VK_KHR_PRESENT_ID_EXTENSION_NAME,
              VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME,
              VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME,
              VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME,
@@ -337,7 +341,10 @@ vk::Device::Device(std::shared_ptr<Instance> instance,
     VkPhysicalDeviceVulkan12Features vulkan12Features{};
     vulkan12Features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
     vulkan12Features.pNext = &vulkan11Features;
-    vulkan12Features.timelineSemaphore = nativeLatencyEnabled_;
+    if (!capabilities.supportedVulkan12.timelineSemaphore)
+        mcvr::failure::raise(mcvr::failure::Kind::initialization, VK_ERROR_FEATURE_NOT_PRESENT,
+                             "Vulkan timeline semaphore is required");
+    vulkan12Features.timelineSemaphore = VK_TRUE;
     vulkan12Features.bufferDeviceAddress = capabilities.supportedVulkan12.bufferDeviceAddress;
     vulkan12Features.descriptorBindingUpdateUnusedWhilePending =
         capabilities.supportedVulkan12.descriptorBindingUpdateUnusedWhilePending;
@@ -384,6 +391,7 @@ vk::Device::Device(std::shared_ptr<Instance> instance,
             capabilities.supportedRayTracingFeatures.rayTracingPipelineTraceRaysIndirect;
     }
     rayTracingIndirectEnabled_ = rayTracingFeatures.rayTracingPipelineTraceRaysIndirect == VK_TRUE;
+    rayTracing_ = rayTracingFeatures.rayTracingPipeline == VK_TRUE;
     VkPhysicalDeviceRayQueryFeaturesKHR rayQueryFeatures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
     rayQueryFeatures.pNext = &rayTracingFeatures;
     rayQueryFeatures.rayQuery = capabilities.supportedRayQuery.rayQuery;
@@ -564,6 +572,20 @@ vk::Device::Device(std::shared_ptr<Instance> instance,
                          1 :
                          0,
                      &secondaryQueue_);
+    const VkSemaphoreTypeCreateInfo timelineType{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+                                                 .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE};
+    const VkSemaphoreCreateInfo timelineCreate{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+                                               .pNext = &timelineType};
+    for (auto *queue : {&mainCompletion_, &secondaryCompletion_}) {
+        if (queue == &secondaryCompletion_ && secondaryQueue_ == mainQueue_) continue;
+        const auto result = vkCreateSemaphore(device_, &timelineCreate, nullptr, &queue->timeline);
+        if (result != VK_SUCCESS) {
+            for (auto *created : {&mainCompletion_, &secondaryCompletion_})
+                if (created->timeline)
+                    vkDestroySemaphore(device_, std::exchange(created->timeline, VK_NULL_HANDLE), nullptr);
+            mcvr::failure::raise(mcvr::failure::Kind::initialization, result, "create queue completion timeline");
+        }
+    }
     deviceCout() << "Renderer device=" << physicalDevice_->properties().deviceName
                  << " extensions=" << filteredExtensions.size() << " NGX SR/RR/FG requirements=" << dlssSRCompatible_
                  << "/" << dlssDeviceExtensionsCompatible_ << "/" << dlssFGCompatible_
@@ -623,11 +645,17 @@ vk::Device::~Device() {
     if (device_ != VK_NULL_HANDLE) {
         if (isDeviceLost()) captureFaultDiagnostics();
         if (!isDeviceLost()) {
+            std::scoped_lock backend(mainQueueMutex(), secondaryQueueMutex());
             const VkResult result = vkDeviceWaitIdle(device_);
             if (result != VK_SUCCESS) { recordFailure(result, "vkDeviceWaitIdle(Device::~Device)"); }
         }
         if (isDeviceLost()) mcvr::diagnostics::local_gpu_capture::beforeLostDeviceRelease();
         pipelineCache_.reset();
+        cancelDeviceStagingUploads(device_);
+        for (auto *queue : {&mainCompletion_, &secondaryCompletion_}) {
+            queue->uploads.clear();
+            if (queue->timeline) vkDestroySemaphore(device_, queue->timeline, nullptr);
+        }
         mcvr::StreamlineRuntime::get().shutdown();
         vkDestroyDevice(device_, nullptr);
         device_ = VK_NULL_HANDLE;
@@ -648,6 +676,72 @@ VkQueue &vk::Device::mainVkQueue() {
 
 VkQueue &vk::Device::secondaryQueue() {
     return secondaryQueue_;
+}
+
+vk::Device::QueueCompletion &vk::Device::completion(VkQueue queue) {
+    if (queue == mainQueue_) return mainCompletion_;
+    if (queue == secondaryQueue_) return secondaryCompletion_;
+    throw std::invalid_argument("Queue does not belong to this device");
+}
+const vk::Device::QueueCompletion &vk::Device::completion(VkQueue queue) const {
+    if (queue == mainQueue_) return mainCompletion_;
+    if (queue == secondaryQueue_) return secondaryCompletion_;
+    throw std::invalid_argument("Queue does not belong to this device");
+}
+VkSemaphore vk::Device::submissionTimeline(VkQueue queue) const {
+    return completion(queue).timeline;
+}
+VkResult vk::Device::completedSubmission(VkQueue queue, uint64_t &value) {
+    const auto result = vkGetSemaphoreCounterValue(device_, completion(queue).timeline, &value);
+    if (result != VK_SUCCESS) recordFailure(result, "query queue completion timeline");
+    return result;
+}
+VkResult vk::Device::waitSubmission(VkQueue queue, uint64_t value, uint64_t timeout) {
+    if (!value) return VK_SUCCESS;
+    const auto semaphore = submissionTimeline(queue);
+    const VkSemaphoreWaitInfo info{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+                                   .semaphoreCount = 1,
+                                   .pSemaphores = &semaphore,
+                                   .pValues = &value};
+    const auto result = vkWaitSemaphores(device_, &info, timeout);
+    if (result != VK_SUCCESS) recordFailure(result, "wait queue completion timeline");
+    return result;
+}
+void vk::Device::collectUploadRetentions(QueueCompletion &queue) {
+    uint64_t completed = 0;
+    const auto result = completedSubmission(&queue == &mainCompletion_ ? mainQueue_ : secondaryQueue_, completed);
+    if (result != VK_SUCCESS) {
+        recordFailure(result, "retire queue staging uploads");
+        mcvr::failure::raise(mcvr::failure::Kind::runtime, result, "retire queue staging uploads");
+    }
+    std::erase_if(queue.uploads, [&](const auto &owner) { return owner.serial <= completed; });
+}
+void vk::Device::collectUploadRetentions(VkQueue queue) {
+    std::lock_guard lock(queue == mainQueue_ ? mainQueueMutex_ : secondaryQueueMutex_);
+    collectUploadRetentions(completion(queue));
+}
+VkResult
+vk::Device::submit(VkQueue queue, uint32_t count, const VkSubmitInfo *submits, VkFence fence, uint64_t *serial) {
+    if (!count || !submits) throw std::invalid_argument("Empty queue submission");
+    std::lock_guard lock(queue == mainQueue_ ? mainQueueMutex_ : secondaryQueueMutex_);
+    auto &clock = completion(queue);
+    collectUploadRetentions(clock);
+    if (clock.serial == UINT64_MAX) throw std::overflow_error("Queue timeline sequence exhausted");
+    const auto next = clock.serial + 1;
+    auto owners = recordedStagingUploads(device_, {submits, count});
+    clock.uploads.reserve(clock.uploads.size() + owners.size());
+    const QueueSignalBatch batches({submits, count}, clock.timeline, next);
+    for (auto &owner : owners) clock.uploads.push_back({next, std::move(owner)});
+    clock.serial = next;
+    const auto result =
+        vkQueueSubmit(queue, uint32_t(batches.submissions().size()), batches.submissions().data(), fence);
+    if (result == VK_SUCCESS)
+        for (uint32_t batch = 0; batch < count; ++batch)
+            for (uint32_t command = 0; command < submits[batch].commandBufferCount; ++command)
+                cancelStagingUploads(submits[batch].pCommandBuffers[command]);
+    if (serial) *serial = result == VK_SUCCESS ? next : 0;
+    if (result != VK_SUCCESS) recordFailure(result, "submit queue timeline batch");
+    return result;
 }
 
 VkResult vk::Device::createGraphicsPipelines(uint32_t count,

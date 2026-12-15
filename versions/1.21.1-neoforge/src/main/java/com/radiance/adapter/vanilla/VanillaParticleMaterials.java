@@ -12,7 +12,7 @@ public final class VanillaParticleMaterials {
             net.minecraft.client.renderer.RenderType carrier) {
         // None of the four original sheet begin callbacks modifies cull state.
         int faces = com.radiance.client.render.MaterialFaces.current();
-        var state = com.radiance.client.render.MaterialFaces.captureSnapshot(carrier);
+        var state = com.radiance.client.render.MaterialFaces.drawState(carrier);
         return new com.radiance.render.contract.DrawStateSnapshot(
                 faces, state.lineWidth(), state.red(), state.green(), state.blue(), state.alpha());
     }

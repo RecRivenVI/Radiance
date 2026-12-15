@@ -2,8 +2,10 @@ package com.radiance.api.render;
 
 import com.radiance.api.render.internal.RigidSceneNative;
 import com.radiance.client.proxy.vulkan.TextureProxy;
-import com.radiance.client.texture.TextureTasks;
+import com.radiance.render.contract.TextureHandle;
 import it.unimi.dsi.fastutil.ints.IntArrayList;
+import it.unimi.dsi.fastutil.longs.Long2ObjectLinkedOpenHashMap;
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import java.nio.*;
 import java.util.*;
 import org.joml.Matrix4f;
@@ -23,14 +25,15 @@ public class LocalModelBatch implements AutoCloseable {
     private boolean closed;
     private final Map<String, Integer> groupIndices;
     final List<String> groups;
-    private final Set<TextureTasks.Owner> textures;
-    private final Map<Long, List<LayerBinding>> bindings;
+    private final Set<TextureHandle> textures;
+    private final Long2ObjectLinkedOpenHashMap<List<LayerBinding>> bindings;
     private final int capacity;
     private final List<Object> owners;
-    private final List<String> drawGroups;
+    private Object pendingOwner;
 
     void select(long identity, Object owner) {
         requireOpen();
+        pendingOwner = null;
         storage.appendSelection(identity);
         storage.selectedOwners.add(owner);
     }
@@ -41,7 +44,7 @@ public class LocalModelBatch implements AutoCloseable {
             Object owner,
             long model,
             int type,
-            TextureTasks.Owner texture,
+            TextureHandle texture,
             int vertices,
             double x,
             double y,
@@ -74,7 +77,7 @@ public class LocalModelBatch implements AutoCloseable {
             Object owner,
             long model,
             int type,
-            TextureTasks.Owner texture,
+            TextureHandle texture,
             int vertices,
             double x,
             double y,
@@ -95,7 +98,7 @@ public class LocalModelBatch implements AutoCloseable {
             Object owner,
             long model,
             int type,
-            TextureTasks.Owner texture,
+            TextureHandle texture,
             int vertices,
             double x,
             double y,
@@ -134,7 +137,7 @@ public class LocalModelBatch implements AutoCloseable {
             ByteBuffer vertices,
             int vertexCount,
             int type,
-            TextureTasks.Owner texture,
+            TextureHandle texture,
             String group,
             com.radiance.render.contract.DrawStateSnapshot state) {
         public LayerBinding {
@@ -151,17 +154,18 @@ public class LocalModelBatch implements AutoCloseable {
 
     public void layers(long key, List<LayerBinding> layers) {
         requireOpen();
-        bindings.computeIfAbsent(key, ignored -> List.copyOf(layers));
+        if (!bindings.containsKey(key)) bindings.put(key, List.copyOf(layers));
     }
 
-    public void texture(TextureTasks.Owner owner) {
+    public void texture(TextureHandle owner) {
         requireOpen();
         textures.add(owner);
     }
 
+    /** Applies to the next placement only. An unowned placement still carries motion history. */
     public void source(Object owner) {
         requireOpen();
-        owners.add(owner);
+        pendingOwner = owner;
     }
 
     int count;
@@ -177,7 +181,6 @@ public class LocalModelBatch implements AutoCloseable {
         textures = storage.textures;
         bindings = storage.layerBindings;
         owners = storage.owners;
-        drawGroups = storage.drawGroups;
         try {
             storage.records = reserve(storage.records, Math.multiplyExact(capacity, RECORD_BYTES));
             records = storage.records == null ? EMPTY : storage.records;
@@ -202,7 +205,8 @@ public class LocalModelBatch implements AutoCloseable {
         textures.clear();
         bindings.clear();
         owners.clear();
-        drawGroups.clear();
+        pendingOwner = null;
+        storage.ownerRows.clear();
         storage.selectionCount = 0;
         storage.recordSelections.clear();
         storage.selectedOwners.clear();
@@ -212,7 +216,7 @@ public class LocalModelBatch implements AutoCloseable {
             long model,
             long history,
             int type,
-            TextureTasks.Owner texture,
+            TextureHandle texture,
             ByteBuffer vertices,
             int vertexCount,
             double x,
@@ -241,7 +245,7 @@ public class LocalModelBatch implements AutoCloseable {
             long model,
             long history,
             int type,
-            TextureTasks.Owner texture,
+            TextureHandle texture,
             ByteBuffer vertices,
             int vertexCount,
             double x,
@@ -272,7 +276,7 @@ public class LocalModelBatch implements AutoCloseable {
             long model,
             long history,
             int type,
-            TextureTasks.Owner texture,
+            TextureHandle texture,
             ByteBuffer vertices,
             int vertexCount,
             double x,
@@ -305,7 +309,7 @@ public class LocalModelBatch implements AutoCloseable {
             long model,
             long history,
             int type,
-            TextureTasks.Owner texture,
+            TextureHandle texture,
             ByteBuffer vertices,
             int vertexCount,
             double x,
@@ -340,7 +344,7 @@ public class LocalModelBatch implements AutoCloseable {
             long model,
             long history,
             int type,
-            TextureTasks.Owner texture,
+            TextureHandle texture,
             ByteBuffer vertices,
             int vertexCount,
             double x,
@@ -360,7 +364,6 @@ public class LocalModelBatch implements AutoCloseable {
             throw new IllegalStateException("Rigid model batch capacity exceeded");
         if (!vertices.isDirect() || vertices.remaining() < Math.multiplyExact(vertexCount, 128))
             throw new IllegalArgumentException("Incomplete local model input");
-        drawGroups.add(group);
         int base = count * RECORD_BYTES;
         records.putLong(base, model)
                 .putLong(base + 8, history)
@@ -387,7 +390,13 @@ public class LocalModelBatch implements AutoCloseable {
         records.putLong(base + 152, space == null ? 0 : space.handle());
         surface.write(records, base + com.radiance.render.contract.RenderAbi.RIGID_SURFACE_OFFSET);
         textures.add(texture);
-        storage.recordSelections.add(storage.appendSelection(0));
+        int selection = storage.appendSelection(0);
+        if (pendingOwner != null) {
+            owners.add(pendingOwner);
+            storage.ownerRows.add(count);
+            storage.recordSelections.add(selection);
+            pendingOwner = null;
+        }
         count++;
     }
 
@@ -396,6 +405,7 @@ public class LocalModelBatch implements AutoCloseable {
     }
 
     public List<String> groups() {
+        requireOpen();
         return List.copyOf(groups);
     }
 
@@ -427,7 +437,7 @@ public class LocalModelBatch implements AutoCloseable {
         ByteBuffer bindingData = storage.bindings;
         {
             int at = 0;
-            for (var resource : bindings.entrySet()) {
+            for (var resource : bindings.long2ObjectEntrySet()) {
                 int ordinal = 0;
                 for (var binding : resource.getValue()) {
                     String group = binding.group();
@@ -439,7 +449,7 @@ public class LocalModelBatch implements AutoCloseable {
                                         return groups.size() - 1;
                                     });
                     bindingData
-                            .putLong(at, resource.getKey())
+                            .putLong(at, resource.getLongKey())
                             .putLong(at + 8, MemoryUtil.memAddress(binding.vertices()))
                             .putInt(at + 16, binding.vertexCount())
                             .putInt(at + 20, binding.type())
@@ -469,56 +479,85 @@ public class LocalModelBatch implements AutoCloseable {
         }
     }
 
+    // Selection order also includes early hits. Only potentially resident rows need
+    // a journal entry. A zero selection consumes the next streamed native placement.
+    int prepareChanges() {
+        requireOpen();
+        storage.admitted.clear();
+        storage.accepting.clear();
+        storage.unchanged.clear();
+        if (owners.isEmpty()) return count;
+        int available = PersistentInstances.available();
+        for (int slot = 0; slot < owners.size(); slot++) {
+            int row = storage.ownerRows.getInt(slot);
+            int at = row * RECORD_BYTES;
+            long id = records.getLong(at + 8);
+            Object owner = owners.get(slot);
+            boolean live =
+                    !(owner instanceof PersistentInstances.OwnerState state
+                            && state.radiance$isRetired());
+            boolean known = live && PersistentInstances.known(id);
+            boolean persistent =
+                    known
+                            || live
+                                    && (storage.admitted.contains(id)
+                                            || storage.admitted.size() < available);
+            storage.selected.put(storage.recordSelections.getInt(slot), persistent ? id : 0);
+            if (!persistent) continue;
+            if (!known) storage.admitted.add(id);
+            if (known
+                    && PersistentInstances.owns(id, owner)
+                    && !PersistentInstances.changed(
+                            id, records, at, groups.get(records.getInt(at + 128)))) {
+                storage.unchanged.add(row);
+            } else {
+                storage.accepting.add(slot);
+            }
+        }
+        return count - storage.unchanged.size();
+    }
+
+    void acceptChanges(long[] refused) {
+        requireOpen();
+        var rejected = storage.rejected;
+        rejected.clear();
+        if (refused != null)
+            for (long id : refused) {
+                rejected.add(id);
+                PersistentInstances.refused(id);
+            }
+        for (int i = 0; i < storage.accepting.size(); i++) {
+            int slot = storage.accepting.getInt(i);
+            int at = storage.ownerRows.getInt(slot) * RECORD_BYTES;
+            long id = records.getLong(at + 8);
+            if (!rejected.contains(id))
+                PersistentInstances.accepted(
+                        id, owners.get(slot), records, at, groups.get(records.getInt(at + 128)));
+        }
+    }
+
     private void submitChanges(PointerBuffer names, ByteBuffer bindingData, int bindingCount) {
         long[] removed = PersistentInstances.removals();
         int selectionCount = storage.selectionCount;
         storage.retired = reserve(storage.retired, removed.length);
         LongBuffer selected = storage.selected, retired = storage.retired;
-        var updated = storage.updated;
-        updated.clear();
         try {
-            var admitted = storage.admitted;
-            admitted.clear();
-            int available = count == 0 ? 0 : PersistentInstances.available();
-            for (int i = 0; i < count; i++) {
-                int at = i * RECORD_BYTES;
-                long id = records.getLong(at + 8);
-                Object owner = i < owners.size() ? owners.get(i) : null;
-                boolean persistent =
-                        owner != null
-                                && !(owner instanceof PersistentInstances.OwnerState state
-                                        && state.radiance$isRetired())
-                                && (PersistentInstances.known(id)
-                                        || admitted.contains(id)
-                                        || admitted.size() < available);
-                if (persistent && !PersistentInstances.known(id)) admitted.add(id);
-                // A zero selected ID means this record is transient; it is never stored as a
-                // persistent object.
-                selected.put(storage.recordSelections.getInt(i), persistent ? id : 0);
-                if (!persistent
-                        || PersistentInstances.changed(id, records, at, drawGroups.get(i))) {
-                    updated.add(i);
-                }
-            }
+            int changes = prepareChanges();
             if (retired != null) retired.put(removed).flip();
-            int changedBytes = Math.multiplyExact(updated.size(), RECORD_BYTES);
-            long changedAddress = 0;
+            long changedAddress = changes == 0 ? 0 : MemoryUtil.memAddress(records);
+            int changedBytes = changes == 0 ? 0 : Math.multiplyExact(count, RECORD_BYTES);
             long changeRows = 0;
-            if (!updated.isEmpty()) {
-                int first = updated.getInt(0);
-
-                // JNI consumes both borrowed spans before returning.
-                if (updated.getInt(updated.size() - 1) - first + 1 == updated.size()) {
-                    changedAddress = MemoryUtil.memAddress(records, first * RECORD_BYTES);
-                } else {
-                    int indexBytes = Math.multiplyExact(updated.size(), Integer.BYTES);
-                    storage.changeRows = reserve(storage.changeRows, indexBytes);
-                    for (int row = 0; row < updated.size(); row++)
-                        storage.changeRows.putInt(row * Integer.BYTES, updated.getInt(row));
-                    changeRows = MemoryUtil.memAddress(storage.changeRows);
-                    changedAddress = MemoryUtil.memAddress(records);
-                    changedBytes = Math.multiplyExact(count, RECORD_BYTES);
+            // Early matches never enter records. Only a late duplicate needs an index.
+            if (changes > 0 && changes != count) {
+                int indexBytes = Math.multiplyExact(changes, Integer.BYTES);
+                storage.changeRows = reserve(storage.changeRows, indexBytes);
+                int omitted = 0;
+                for (int row = 0; row < count; row++) {
+                    if (omitted < storage.unchanged.size()
+                            && row == storage.unchanged.getInt(omitted)) omitted++;
+                    else storage.changeRows.putInt((row - omitted) * Integer.BYTES, row);
                 }
+                changeRows = MemoryUtil.memAddress(storage.changeRows);
             }
             long[] refused =
                     RigidSceneNative.submit(
@@ -526,7 +565,7 @@ public class LocalModelBatch implements AutoCloseable {
                             RECORD_BYTES,
                             changedBytes,
                             changedAddress,
-                            updated.size(),
+                            changes,
                             changeRows,
                             MemoryUtil.memAddressSafe(names),
                             groups.size(),
@@ -539,37 +578,13 @@ public class LocalModelBatch implements AutoCloseable {
                             selectionCount,
                             MemoryUtil.memAddressSafe(retired),
                             removed.length);
-            Set<Long> rejected = storage.rejected;
-            rejected.clear();
-            if (refused != null)
-                for (long id : refused) {
-                    rejected.add(id);
-                    PersistentInstances.refused(id);
-                }
-            for (int row = 0; row < updated.size(); row++) {
-                int i = updated.getInt(row);
-                Object owner = i < owners.size() ? owners.get(i) : null;
-                if (owner != null
-                        && (rejected.isEmpty()
-                                || !rejected.contains(records.getLong(i * RECORD_BYTES + 8)))
-                        && (PersistentInstances.known(records.getLong(i * RECORD_BYTES + 8))
-                                || admitted.contains(records.getLong(i * RECORD_BYTES + 8))))
-                    PersistentInstances.accepted(
-                            records.getLong(i * RECORD_BYTES + 8),
-                            owner,
-                            records,
-                            i * RECORD_BYTES,
-                            drawGroups.get(i));
-            }
+            acceptChanges(refused);
             PersistentInstances.removed(removed);
             PersistentInstances.selected(selectionCount);
         } finally {
             // Weak lifetime tracking must not retire a sampled source before JNI finishes.
             java.lang.ref.Reference.reachabilityFence(storage.selectedOwners);
             java.lang.ref.Reference.reachabilityFence(owners);
-            storage.updated.clear();
-            storage.admitted.clear();
-            storage.rejected.clear();
         }
     }
 
@@ -634,16 +649,18 @@ public class LocalModelBatch implements AutoCloseable {
     private static final class Storage implements AutoCloseable {
         boolean reusable = true;
         int selectionCount;
-        ByteBuffer records, bindings, changes, changeRows, utf8;
+        ByteBuffer records, bindings, changeRows, utf8;
         LongBuffer selected, retired;
         PointerBuffer names;
         final List<String> encodedNames = new ArrayList<>();
-        final IntArrayList updated = new IntArrayList(), recordSelections = new IntArrayList();
-        final Set<Long> admitted = new HashSet<>(), rejected = new HashSet<>();
+        final IntArrayList ownerRows = new IntArrayList(), recordSelections = new IntArrayList();
+        final IntArrayList unchanged = new IntArrayList(), accepting = new IntArrayList();
+        final LongOpenHashSet admitted = new LongOpenHashSet(), rejected = new LongOpenHashSet();
         final Map<String, Integer> groupIndices = new HashMap<>();
-        final List<String> groups = new ArrayList<>(), drawGroups = new ArrayList<>();
-        final Set<TextureTasks.Owner> textures = new LinkedHashSet<>();
-        final Map<Long, List<LayerBinding>> layerBindings = new LinkedHashMap<>();
+        final List<String> groups = new ArrayList<>();
+        final Set<TextureHandle> textures = new LinkedHashSet<>();
+        final Long2ObjectLinkedOpenHashMap<List<LayerBinding>> layerBindings =
+                new Long2ObjectLinkedOpenHashMap<>();
         final List<Object> owners = new ArrayList<>();
         // Keep weak-journal owners reachable through the corresponding submission.
         final List<Object> selectedOwners = new ArrayList<>();
@@ -690,7 +707,6 @@ public class LocalModelBatch implements AutoCloseable {
         long bytes() {
             return capacity(records)
                     + capacity(bindings)
-                    + capacity(changes)
                     + capacity(changeRows)
                     + capacity(utf8)
                     + (selected == null ? 0 : selected.capacity() * 8L)
@@ -705,7 +721,6 @@ public class LocalModelBatch implements AutoCloseable {
         public void close() {
             MemoryUtil.memFree(records);
             MemoryUtil.memFree(bindings);
-            MemoryUtil.memFree(changes);
             MemoryUtil.memFree(changeRows);
             MemoryUtil.memFree(utf8);
             MemoryUtil.memFree(selected);

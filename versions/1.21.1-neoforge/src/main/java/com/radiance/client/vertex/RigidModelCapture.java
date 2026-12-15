@@ -4,12 +4,12 @@ import com.mojang.blaze3d.vertex.*;
 import com.mojang.blaze3d.vertex.VertexConsumer;
 import com.radiance.api.audit.DrawingAudit;
 import com.radiance.api.audit.RenderAuditBridge;
+import com.radiance.api.render.RasterPreviewScope;
 import com.radiance.api.render.RenderRoutes;
 import com.radiance.client.constant.Constants;
 import com.radiance.client.proxy.vulkan.TextureProxy;
 import com.radiance.client.render.MaterialFaces;
-import com.radiance.client.render.RasterPreviewScope;
-import com.radiance.client.texture.TextureTasks;
+import com.radiance.render.contract.TextureHandle;
 import java.util.*;
 import java.util.function.Consumer;
 import net.minecraft.client.renderer.RenderType;
@@ -25,10 +25,9 @@ import org.joml.Matrix4fc;
 public final class RigidModelCapture {
     public static final boolean ENABLED =
             Boolean.parseBoolean(System.getProperty("radiance.rigidModels", "true"));
-    private static final int CAPACITY = 512;
-    private static final long BYTE_CAPACITY = 32L * 1024 * 1024;
-    private static final List<Entry> CACHE = new ArrayList<>();
-    private static final IdentityHashMap<Object, Entry> RECENT = new IdentityHashMap<>();
+    private static final LocalGeometryCache.Index<RecipeKey, Entry<RecipeKey>> CACHE =
+            LocalGeometryCache.WORLD.index(RigidModelCapture::retire);
+    private static final IdentityHashMap<Object, Entry<RecipeKey>> RECENT = new IdentityHashMap<>();
     private static final ThreadLocal<Matrix3f> EXPECTED_NORMAL =
             ThreadLocal.withInitial(Matrix3f::new);
     private static final ThreadLocal<DrawPool> DRAWS = new ThreadLocal<>();
@@ -96,8 +95,9 @@ public final class RigidModelCapture {
 
     private record Definition(
             String group,
+            java.nio.ByteBuffer vertices,
             List<com.radiance.api.render.LocalModelBatch.LayerBinding> layers,
-            Set<TextureTasks.Owner> textures) {}
+            Set<TextureHandle> textures) {}
 
     // Values hold buffers and texture leases, never their weak geometry key.
     private static final Map<Geometry, Definition> DEFINITIONS = new WeakHashMap<>();
@@ -107,7 +107,7 @@ public final class RigidModelCapture {
                 geometry,
                 entry -> {
                     var bindings = entry.bindings();
-                    Set<TextureTasks.Owner> textures = new LinkedHashSet<>();
+                    Set<TextureHandle> textures = new LinkedHashSet<>();
                     collectTextures(entry, bindings, textures);
                     var layers =
                             bindings.stream()
@@ -133,6 +133,7 @@ public final class RigidModelCapture {
                                     .toList();
                     return new Definition(
                             PBRVertexConsumer.normalizeTextLayerName(entry.layer().name),
+                            entry.mesh().vertexBuffer(),
                             layers,
                             Set.copyOf(textures));
                 });
@@ -161,23 +162,20 @@ public final class RigidModelCapture {
             seenReload = reloadEpoch;
         }
         ++frame;
+        LocalGeometryCache.WORLD.beginFrame();
         PartModelCapture.beginFrame(currentLevel, seenReload);
-        PaintingModelCapture.beginFrame(frame);
         BakedModelTakeover.beginFrame(frame);
         ParticleQuadTakeover.beginFrame(frame);
-        LocalMeshTakeover.beginFrame(frame);
-        CACHE.removeIf(
-                entry -> {
-                    if (frame - entry.lastUsed <= 120) return false;
-                    RECENT.remove(entry.model, entry);
-                    entry.close();
-                    return true;
-                });
+        LocalMeshTakeover.beginFrame();
+    }
+
+    private static void retire(Entry<RecipeKey> entry) {
+        RECENT.remove(entry.recipe.model, entry);
+        entry.close();
     }
 
     public static void invalidate() {
         com.radiance.api.render.PersistentInstances.invalidate();
-        for (Entry entry : CACHE) entry.close();
         CACHE.clear();
         RECENT.clear();
         DEFINITIONS.clear();
@@ -187,7 +185,6 @@ public final class RigidModelCapture {
         BakedModelTakeover.invalidate();
         ParticleQuadTakeover.invalidate();
         LocalMeshTakeover.invalidate();
-        com.radiance.client.render.StaticDrawStates.invalidatePrograms();
     }
 
     public static void render(
@@ -212,63 +209,35 @@ public final class RigidModelCapture {
             render.accept(original);
             return;
         }
-        Entry recent = RECENT.get(model);
+        var recent = RECENT.get(model);
         if (recent != null && recent.layer != pbr.rigidLayer) recent = null;
-        Recorder recorder = new Recorder(pbr, pose, recent == null ? null : recent.quads);
+        Recorder recorder = new Recorder(pbr, pose, recent == null ? null : recent.recipe.quads);
         render.accept(recorder);
         if (recorder.fallback) return;
         List<Quad> recipe = recorder.recipe();
         if (recipe.isEmpty()) return;
-        TextureTasks.Owner texture = TextureProxy.TASKS.owner(pbr.rigidTexture());
+        TextureHandle texture = TextureProxy.TASKS.owner(pbr.rigidTexture());
         if (texture == null) {
             recorder.flush();
             return;
         }
-        // Nested render callbacks may evict the candidate. Its Java recipe remains valid,
-        // but only a still-resident entry may supply a native vertex pointer.
-        Entry found =
-                recent != null
-                                && RECENT.get(model) == recent
-                                && recipe == recent.quads
-                                && recent.texture.equals(texture)
-                        ? recent
-                        : null;
-        for (int i = 0; found == null && i < CACHE.size(); i++) {
-            Entry entry = CACHE.get(i);
-            if (entry.model == model
-                    && entry.layer == pbr.rigidLayer
-                    && entry.texture.equals(texture)
-                    && same(entry.quads, recipe)) {
-                found = entry;
-                break;
-            }
-        }
+        // A nested callback can evict the recent version. The recipe stays valid, but
+        // resolve its key again before using any native vertex memory.
+        var key =
+                recent != null && recipe == recent.recipe.quads && recent.texture.equals(texture)
+                        ? recent.recipe
+                        : new RecipeKey(model, pbr.rigidLayer, texture, recipe);
+        var found = CACHE.get(key);
         if (found == null) {
             long required = (long) recipe.size() * 4 * 128;
-            if (required > BYTE_CAPACITY) {
+            if (LocalGeometryCache.WORLD.fits(required)) {
+                found = CACHE.admit(key, new Entry<>(key, null, null), required);
+            }
+            if (found == null) {
                 recorder.flush();
                 return;
             }
-            long bytes = CACHE.stream().mapToLong(e -> (long) e.quads.size() * 4 * 128).sum();
-            while (CACHE.size() >= CAPACITY || bytes + required > BYTE_CAPACITY) {
-                Entry oldest =
-                        CACHE.stream()
-                                .filter(e -> e.lastUsed != frame)
-                                .min(Comparator.comparingLong(e -> e.lastUsed))
-                                .orElse(null);
-                if (oldest == null) {
-                    recorder.flush();
-                    return;
-                }
-                CACHE.remove(oldest);
-                RECENT.remove(oldest.model, oldest);
-                oldest.close();
-                bytes -= (long) oldest.quads.size() * 4 * 128;
-            }
-            found = new Entry(nextResourceId(), model, pbr.rigidLayer, texture, recipe);
-            CACHE.add(found);
         }
-        found.lastUsed = frame;
         RECENT.put(model, found);
         if (pbr.rigidOwner.rigidOrdinal >= 1024) {
             recorder.flush();
@@ -308,6 +277,61 @@ public final class RigidModelCapture {
         return true;
     }
 
+    interface Recipe {
+        RenderType layer();
+
+        TextureHandle texture();
+
+        int quadCount();
+
+        void emit(VertexConsumer output, PoseStack.Pose pose);
+    }
+
+    private record RecipeKey(
+            Object model, RenderType layer, TextureHandle texture, List<Quad> quads, int hash)
+            implements Recipe {
+        @Override
+        public int quadCount() {
+            return quads.size();
+        }
+
+        @Override
+        public void emit(VertexConsumer output, PoseStack.Pose pose) {
+            for (Quad quad : quads) quad.emit(output, pose);
+        }
+
+        RecipeKey(Object model, RenderType layer, TextureHandle texture, List<Quad> quads) {
+            this(model, layer, texture, List.copyOf(quads), hash(model, layer, texture, quads));
+        }
+
+        private static int hash(
+                Object model, RenderType layer, TextureHandle texture, List<Quad> quads) {
+            int code = 31 * System.identityHashCode(model) + System.identityHashCode(layer);
+            code = 31 * code + texture.hashCode();
+            for (var q : quads) {
+                code = 31 * code + Arrays.hashCode(q.vertices);
+                code = 31 * code + Arrays.hashCode(q.color);
+                code = 31 * code + q.overlay;
+            }
+            return code;
+        }
+
+        @Override
+        public int hashCode() {
+            return hash;
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            return other == this
+                    || other instanceof RecipeKey key
+                            && key.model == model
+                            && key.layer == layer
+                            && texture.equals(key.texture)
+                            && same(quads, key.quads);
+        }
+    }
+
     static boolean same(List<Quad> a, List<Quad> b) {
         if (a.size() != b.size()) return false;
         for (int i = 0; i < a.size(); i++) if (!a.get(i).same(b.get(i))) return false;
@@ -329,6 +353,7 @@ public final class RigidModelCapture {
 
     static final class Quad {
         final BakedQuad quad;
+        private static final int[] UNUSED_LIGHT = new int[4];
         final int[] vertices, lights;
         final float[] brightness, color;
         final int overlay;
@@ -343,8 +368,7 @@ public final class RigidModelCapture {
                 float alpha,
                 int[] lights,
                 int overlay,
-                boolean existing,
-                boolean copy) {
+                boolean existing) {
             this.vertices = quad.getVertices().clone();
             this.quad =
                     new BakedQuad(
@@ -357,15 +381,11 @@ public final class RigidModelCapture {
             this.brightness = brightness.clone();
             this.color = new float[] {r, g, b, alpha};
             this.lights =
-                    com.radiance.client.render.RasterPreviewScope.active()
+                    com.radiance.api.render.RasterPreviewScope.active()
                             ? lights.clone()
                             : new int[4];
             this.overlay = overlay;
             this.existing = existing;
-        }
-
-        Quad snapshot() {
-            return this;
         }
 
         boolean same(Quad other) {
@@ -388,7 +408,7 @@ public final class RigidModelCapture {
                 int[] lights,
                 int overlay,
                 boolean existing) {
-            if (!com.radiance.client.render.RasterPreviewScope.active()) lights = new int[4];
+            if (!com.radiance.api.render.RasterPreviewScope.active()) lights = UNUSED_LIGHT;
             return quad.getDirection() == other.getDirection()
                     && this.overlay == overlay
                     && this.existing == existing
@@ -485,7 +505,7 @@ public final class RigidModelCapture {
                 ++matched;
             } else {
                 materialize();
-                quads.add(new Quad(q, brightness, r, g, b, a, lights, overlay, existing, false));
+                quads.add(new Quad(q, brightness, r, g, b, a, lights, overlay, existing));
             }
         }
 
@@ -537,7 +557,7 @@ public final class RigidModelCapture {
 
         RenderType layer();
 
-        TextureTasks.Owner texture();
+        TextureHandle texture();
 
         MeshData mesh();
 
@@ -545,21 +565,14 @@ public final class RigidModelCapture {
             return List.of();
         }
 
-        default List<TextureTasks.Owner> textures() {
+        default List<TextureHandle> textures() {
             return List.of(texture());
         }
     }
 
-    /** Only transient fallbacks need CPU geometry pinned after their producer has disappeared. */
+    /** A held publication with incomplete residency must replay all of its bindings together. */
     public static final class PublicationLease implements AutoCloseable {
         private final List<FrozenGeometry> copies = new ArrayList<>();
-        private final IdentityHashMap<Geometry, FrozenGeometry> copied = new IdentityHashMap<>();
-
-        public void retain(List<Draw> draws) {
-            for (var draw : draws)
-                if (!draw.resident() && !(draw.entry instanceof FrozenGeometry))
-                    draw.entry = freeze(draw.entry, copied, this);
-        }
 
         public void close() {
             copies.forEach(FrozenGeometry::close);
@@ -600,7 +613,7 @@ public final class RigidModelCapture {
             return source.layer();
         }
 
-        public TextureTasks.Owner texture() {
+        public TextureHandle texture() {
             return source.texture();
         }
 
@@ -612,7 +625,7 @@ public final class RigidModelCapture {
             return bindings;
         }
 
-        public List<TextureTasks.Owner> textures() {
+        public List<TextureHandle> textures() {
             return source.textures();
         }
 
@@ -625,7 +638,8 @@ public final class RigidModelCapture {
     public static PublicationLease retainPublication(List<Draw> draws) {
         var lease = new PublicationLease();
         try {
-            lease.retain(draws);
+            var copied = new IdentityHashMap<Geometry, FrozenGeometry>();
+            for (var draw : draws) draw.entry = freeze(draw.entry, copied, lease);
             return lease;
         } catch (RuntimeException | Error failure) {
             lease.close();
@@ -655,52 +669,31 @@ public final class RigidModelCapture {
             Geometry geometry, int type, com.radiance.render.contract.DrawStateSnapshot state) {}
 
     static void collectTextures(
-            Geometry geometry, List<Binding> bindings, Set<TextureTasks.Owner> owners) {
+            Geometry geometry, List<Binding> bindings, Set<TextureHandle> owners) {
         if (bindings.isEmpty()) owners.addAll(geometry.textures());
         else for (var binding : bindings) owners.addAll(binding.geometry.textures());
     }
 
-    static final class Entry implements AutoCloseable, Geometry {
-        final long id;
-        final Object model;
+    static final class Entry<R extends Recipe> implements AutoCloseable, Geometry {
+        final long id = nextResourceId();
+        final R recipe;
         final RenderType layer;
-        final TextureTasks.Owner texture;
-        final TextureTasks.Owner glintTexture;
-        final List<Quad> quads;
+        final TextureHandle texture;
+        final TextureHandle glintTexture;
         final ByteBufferBuilder allocator;
         final MeshData mesh;
-        long lastUsed;
 
-        Entry(
-                long id,
-                Object model,
-                RenderType layer,
-                TextureTasks.Owner texture,
-                List<Quad> quads) {
-            this(id, model, layer, texture, quads, null, null);
-        }
-
-        Entry(
-                long id,
-                Object model,
-                RenderType layer,
-                TextureTasks.Owner texture,
-                List<Quad> quads,
-                RenderType glint,
-                TextureTasks.Owner glintTexture) {
-            this.id = id;
-            this.model = model;
-            this.layer = layer;
-            this.texture = texture;
+        Entry(R recipe, RenderType glint, TextureHandle glintTexture) {
+            this.recipe = recipe;
+            layer = recipe.layer();
+            texture = recipe.texture();
             this.glintTexture = glintTexture;
-            this.quads = quads.stream().map(Quad::snapshot).toList();
-            allocator = new ByteBufferBuilder(quads.size() * 4 * 128);
+            allocator = new ByteBufferBuilder(Math.multiplyExact(recipe.quadCount(), 4 * 128));
             try {
                 PBRVertexConsumer consumer = new PBRVertexConsumer(allocator, layer);
                 VertexConsumer target =
                         glint == null ? consumer : new PBRVertexConsumer.GLint(consumer, glint);
-                PoseStack identity = new PoseStack();
-                for (Quad quad : quads) quad.emit(target, identity.last());
+                recipe.emit(target, new PoseStack().last());
                 mesh = consumer.endNullable();
             } catch (Throwable failure) {
                 allocator.close();
@@ -722,11 +715,11 @@ public final class RigidModelCapture {
             return layer;
         }
 
-        public TextureTasks.Owner texture() {
+        public TextureHandle texture() {
             return texture;
         }
 
-        public List<TextureTasks.Owner> textures() {
+        public List<TextureHandle> textures() {
             return glintTexture == null ? List.of(texture) : List.of(texture, glintTexture);
         }
 
@@ -909,9 +902,7 @@ public final class RigidModelCapture {
             var snapshot =
                     com.radiance.adapter.vanilla.VanillaMaterialAdapter.sourceColour(
                             entry.layer(),
-                            drawState == null
-                                    ? MaterialFaces.captureSnapshot(entry.layer())
-                                    : drawState);
+                            drawState == null ? MaterialFaces.drawState(entry.layer()) : drawState);
             int faces = snapshot.faces();
             int type =
                     MaterialFaces.encode(
@@ -935,34 +926,40 @@ public final class RigidModelCapture {
                             : historyIdentity(owner, drawCount, ordinal);
             if (sourceOwner instanceof SourceBindings.Owner source)
                 history = source.radiance$bindings().history(instanceDomain, history);
-            submittedHistory = history;
+            // Keep the GPU history identity even when no retained placement can pay for itself.
+            boolean stream =
+                    particleColour != null
+                            || sourceOwner instanceof net.minecraft.world.entity.Entity entity
+                                    && com.radiance.api.render.EntityResidentTracker.moving(entity);
+            submittedHistory = stream ? 0 : history;
             unchanged =
-                    batch.selectUnchanged(
-                            history,
-                            sourceOwner,
-                            key,
-                            type,
-                            entry.texture(),
-                            entry.mesh().drawState().vertexCount(),
-                            x,
-                            y,
-                            z,
-                            mask,
-                            transform,
-                            definition.group(),
-                            snapshot,
-                            space,
-                            surface,
-                            coordinates);
+                    !stream
+                            && batch.selectUnchanged(
+                                    history,
+                                    sourceOwner,
+                                    key,
+                                    type,
+                                    entry.texture(),
+                                    entry.mesh().drawState().vertexCount(),
+                                    x,
+                                    y,
+                                    z,
+                                    mask,
+                                    transform,
+                                    definition.group(),
+                                    snapshot,
+                                    space,
+                                    surface,
+                                    coordinates);
             if (unchanged) return;
             if (!definition.layers().isEmpty()) batch.layers(key, definition.layers());
-            batch.source(sourceOwner);
+            if (!stream) batch.source(sourceOwner);
             batch.add(
                     key,
                     history,
                     type,
                     entry.texture(),
-                    entry.mesh().vertexBuffer(),
+                    definition.vertices(),
                     entry.mesh().drawState().vertexCount(),
                     x,
                     y,
@@ -1033,8 +1030,7 @@ public final class RigidModelCapture {
                                     family, source, "DIRECT_LOCAL_RESOURCE", "WORLD");
                     if (ticket != null) {
                         ticket.submitted(
-                                com.radiance.api.render.PersistentInstances.known(
-                                                draw.submittedHistory)
+                                draw.resident()
                                         ? "native.scene.instances / resident"
                                         : "native.scene.instances / transient");
                         ticket.close();

@@ -71,8 +71,6 @@ public class BufferProxy {
         queueUpload(bufferInfo.addr, dstId);
     }
 
-    public static native void performQueuedUpload();
-
     public static VertexIndexBufferHandle createAndUploadVertexIndexBuffer(MeshData builtBuffer) {
         MeshData.DrawState drawParameters = builtBuffer.drawState();
         int vertexSize = drawParameters.vertexCount() * drawParameters.format().getVertexSize();

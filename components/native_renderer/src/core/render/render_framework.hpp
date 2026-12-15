@@ -14,6 +14,7 @@
 #include "core/render/ui_coverage.hpp"
 #include "core/render/pipeline.hpp"
 #include "core/vulkan/all_core_vulkan.hpp"
+#include "core/vulkan/sync.hpp"
 
 #include <chrono>
 #include <atomic>
@@ -37,7 +38,7 @@ namespace sl {
 struct FrameToken;
 }
 namespace mcvr::scene {
-class Spaces;
+class SpacesState;
 }
 
 class FrameResourceRetainer : public SharedObject<FrameResourceRetainer> {
@@ -83,7 +84,7 @@ class FrameworkContext : public SharedObject<FrameworkContext> {
     uint32_t presentImageIndex = 0;
     bool lateImageAcquire = false;
     // Serial of the frame being recorded in this context, and of the last frame submitted with its
-    // commandFinishedFence (0 before the first submission).
+    // frame completion timeline (0 before the first submission).
     uint64_t frameSerial = 0;
     uint64_t submittedSerial = 0;
     uint64_t chunkTraceSerial = 0;
@@ -97,14 +98,12 @@ class FrameworkContext : public SharedObject<FrameworkContext> {
     std::shared_ptr<vk::Swapchain> swapchain;
     std::shared_ptr<vk::CommandPool> commandPool;
     std::shared_ptr<vk::Semaphore> imageAcquiredSemaphore = nullptr;
-    std::shared_ptr<vk::Fence> commandFinishedFence;
 
     std::shared_ptr<vk::CommandBuffer> uploadCommandBuffer;
     std::shared_ptr<vk::CommandBuffer> overlayCommandBuffer;
     std::shared_ptr<vk::CommandBuffer> worldCommandBuffer;
     std::shared_ptr<vk::CommandBuffer> preWorldCommandBuffer;
     std::shared_ptr<vk::CommandBuffer> overlayContinuationBuffer;
-    mcvr::DeferredFrameCommands<vk::CommandBuffer> uiPtCommands;
     std::shared_ptr<vk::CommandBuffer> fuseCommandBuffer;
     std::shared_ptr<vk::CommandBuffer> presentCommandBuffer;
 
@@ -118,6 +117,7 @@ class FrameworkContext : public SharedObject<FrameworkContext> {
     bool worldRendered = false;
     bool fgGameFrame = false;
     bool fgHudlessCaptured = false;
+    bool hasHudlessTarget = false;
     uint32_t presentedSdkFrames = 0;
     mcvr::ui::GuiRole fgGuiRole = mcvr::ui::GuiRole::Foreground;
     mcvr::dlss::GuiFrameState fgGui;
@@ -136,9 +136,9 @@ class FrameworkContext : public SharedObject<FrameworkContext> {
     std::optional<vk::Data::WorldUBO> worldUniform;
     std::optional<vk::Data::SkyUBO> skyUniform;
     std::vector<vk::Data::TextureMapEntry> pendingTextureMapping;
-    std::vector<std::shared_ptr<vk::Semaphore>> pendingChunkSemaphores;
+    std::vector<vk::TimelineWait> pendingChunkWaits;
     std::vector<std::function<void(vk::Data::WorldUBO &)>> cameraEffects;
-    std::unique_ptr<mcvr::scene::Spaces> sceneSpaces;
+    std::shared_ptr<const mcvr::scene::SpacesState> sceneSpaces;
     glm::dvec3 cameraPosition{};
     bool renderWorld = false;
     sl::FrameToken *streamlineToken = nullptr;
@@ -157,8 +157,6 @@ class FrameworkContext : public SharedObject<FrameworkContext> {
     std::shared_ptr<vk::DeviceLocalImage> composeFinal();
     void recordPresentCopy(const std::shared_ptr<vk::DeviceLocalImage> &finalColor);
     void finishWorldInputs();
-    std::shared_ptr<vk::CommandBuffer> uiPtCommandStorage();
-    std::shared_ptr<vk::CommandBuffer> beginUiPtCommands();
 };
 
 class DisplayOutput;
@@ -187,11 +185,10 @@ class Framework : public SharedObject<Framework> {
     void setMenuFrame(bool value) {
         menuFrame_ = value;
     }
-    void captureFrameGenerationHudless(FrameworkContext &frame, const std::shared_ptr<vk::DeviceLocalImage> &color);
-    void blurFrameGenerationHudless(FrameworkContext &frame,
-                                    const vk::Data::OverlayPostUBO &parameters,
-                                    const std::shared_ptr<vk::DeviceLocalImage> &color);
-    std::shared_ptr<vk::DeviceLocalImage> frameGenerationHudless(FrameworkContext &frame) const;
+    void captureFrameGenerationHudless(FrameworkContext &frame,
+                                       const std::shared_ptr<vk::DeviceLocalImage> &color,
+                                       const std::shared_ptr<vk::DeviceLocalImage> &target);
+    bool needsHudlessTarget() const;
     std::shared_ptr<vk::DeviceLocalImage>
     encodeDisplay(FrameworkContext &, const std::shared_ptr<vk::DeviceLocalImage> &, uint32_t role = 0);
     VkResult recreate(bool forcePresentation = false, bool checkSurface = true);
@@ -225,7 +222,6 @@ class Framework : public SharedObject<Framework> {
 
     std::shared_ptr<vk::CommandBuffer> worldAsyncCommandBuffer();
 
-    std::vector<std::shared_ptr<vk::Fence>> &commandFinishedFences();
     std::vector<std::shared_ptr<FrameworkContext>> &contexts();
     uint32_t mainFrameSlotCount() const {
         return recordingSlotCount;
@@ -292,7 +288,6 @@ class Framework : public SharedObject<Framework> {
     std::shared_ptr<Pipeline> pipeline_;
 
     std::vector<std::shared_ptr<vk::Semaphore>> presentReadySemaphores_;
-    std::vector<std::shared_ptr<vk::Fence>> commandFinishedFences_;
 
     std::vector<std::shared_ptr<FrameworkContext>> contexts_;
 

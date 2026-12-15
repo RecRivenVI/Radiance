@@ -1,4 +1,5 @@
 #include "core/render/view_frame.hpp"
+#include "core/world_pipeline/scene_service.hpp"
 #include "core/diagnostics/ponder_capture.hpp"
 #include "core/diagnostics/frame_profile.hpp"
 #include "core/logging.hpp"
@@ -99,7 +100,7 @@ void NrdModule::init(std::shared_ptr<Framework> framework, std::shared_ptr<World
     linearDepthImages_.resize(size);
     clearRadianceImages_.resize(size);
     baseEmissionImages_.resize(size);
-    fogImages_.resize(size);
+    priorityCompositeImages_.resize(size);
     specularHitDepthImages_.resize(size);
     refractionRadianceImages_.resize(size);
     for (auto &images : opticalGuideImages_) images.resize(size);
@@ -142,7 +143,7 @@ bool NrdModule::setOrCreateInputImages(std::vector<std::shared_ptr<vk::DeviceLoc
     linearDepthImages_[frameIndex] = images[7];
     clearRadianceImages_[frameIndex] = images[8];
     baseEmissionImages_[frameIndex] = images[9];
-    fogImages_[frameIndex] = images[10];
+    priorityCompositeImages_[frameIndex] = images[10];
     specularHitDepthImages_[frameIndex] = images[11];
     refractionRadianceImages_[frameIndex] = images[12];
     for (size_t i = 0; i < opticalGuideImages_.size(); ++i) opticalGuideImages_[i][frameIndex] = images[13 + i];
@@ -174,8 +175,10 @@ void NrdModule::build() {
     for (auto &history : histories_) {
         history.wrapper_ = NrdWrapper::create(framework, width_, height_);
         history.wrapper_->setREBLURSettings(reblurSettings_);
-        history.transmissionWrapper_ = NrdWrapper::create(framework, width_, height_, nrd::Denoiser::REBLUR_SPECULAR);
-        history.transmissionWrapper_->setREBLURSettings(reblurSettings_);
+        history.transmissionActivity =
+            vk::HostVisibleBuffer::create(framework->vma(), framework->device(), 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        uint32_t inactive = 0;
+        history.transmissionActivity->uploadToBuffer(&inactive);
     }
 
     initDescriptorTables();
@@ -312,6 +315,7 @@ void NrdModule::bindTexture(std::shared_ptr<vk::Sampler> sampler,
 void NrdModule::onResourceReload() {
     for (auto &history : histories_) {
         history.nrdFrameIndex_ = 0;
+        history.transmissionFrameIndex_ = 0;
         history.camera.invalidate(mcvr::view::ResetReason::RESOURCE_RELOAD);
     }
 }
@@ -319,18 +323,13 @@ void NrdModule::onResourceReload() {
 void NrdModule::releaseWorldScene() {
     for (auto &history : histories_) {
         history.nrdFrameIndex_ = 0;
+        history.transmissionFrameIndex_ = 0;
         history.camera.invalidate(mcvr::view::ResetReason::WORLD_SWITCH);
     }
 }
 
 uint32_t NrdModule::ViewHistory::frameAt(const glm::dvec3 &position) const {
     return glm::length(position - reconstructionOrigin) > mcvr::view::reconstructionOriginRange ? 0 : nrdFrameIndex_;
-}
-
-uint32_t NrdModule::specularSamplePhase(uint32_t view, const glm::dvec3 &position) const {
-    const auto diffuse = diffuseCheckerboard(reblurSettings_.checkerboardMode);
-    // Both optical layers feed REBLUR's specular lattice, opposite the diffuse lattice.
-    return diffuse == 2 ? 0 : 1 + (diffuse ^ 1u ^ (histories_.at(view).frameAt(position) & 1u));
 }
 
 void NrdModule::preClose() {
@@ -444,8 +443,10 @@ void NrdModule::initDescriptorTables() {
                 .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
             });
 
-            composeDescriptorTables_[i] =
-                set2BindingBuilder.endDescriptorLayoutSetBinding().endDescriptorLayoutSet().build(framework->device());
+            composeDescriptorTables_[i] = set2BindingBuilder.endDescriptorLayoutSetBinding()
+                                              .endDescriptorLayoutSet()
+                                              .definePushConstant({VK_SHADER_STAGE_COMPUTE_BIT, 0, 4})
+                                              .build(framework->device());
         }
     }
 }
@@ -517,7 +518,7 @@ void NrdModule::initImages() {
         composeDescriptorTables_[i]->bindImage(baseEmissionImages_[i], VK_IMAGE_LAYOUT_GENERAL, 0, 5);
         composeDescriptorTables_[i]->bindImage(refractionRadianceImages_[i], VK_IMAGE_LAYOUT_GENERAL, 0, 6);
         composeDescriptorTables_[i]->bindImage(motionVectorImages_[i], VK_IMAGE_LAYOUT_GENERAL, 0, 7);
-        composeDescriptorTables_[i]->bindImage(fogImages_[i], VK_IMAGE_LAYOUT_GENERAL, 0, 8);
+        composeDescriptorTables_[i]->bindImage(priorityCompositeImages_[i], VK_IMAGE_LAYOUT_GENERAL, 0, 8);
 
         denoisedDiffuseRadianceImages_[i] = vk::DeviceLocalImage::create(
             framework->device(), framework->vma(), false, width_, height_, 1, VK_FORMAT_R16G16B16A16_SFLOAT,
@@ -558,24 +559,15 @@ void NrdModule::initImages() {
             transmission.prepare->bindImage(source[b], VK_IMAGE_LAYOUT_GENERAL, 0, b);
         for (uint32_t b = 11; b < source.size(); ++b)
             prepareDescriptorTables_[i]->bindImage(source[b], VK_IMAGE_LAYOUT_GENERAL, 0, b);
-        const std::array<VkFormat, 5> formats{VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT,
-                                              VK_FORMAT_R16G16_SFLOAT, NrdWrapper::getNormalRoughnessFormat(),
-                                              VK_FORMAT_R16_SFLOAT};
-        const std::array<nrd::ResourceType, 5> types{
-            nrd::ResourceType::IN_DIFF_RADIANCE_HITDIST, nrd::ResourceType::IN_SPEC_RADIANCE_HITDIST,
-            nrd::ResourceType::IN_MV, nrd::ResourceType::IN_NORMAL_ROUGHNESS, nrd::ResourceType::IN_VIEWZ};
-        for (uint32_t b = 0; b < formats.size(); ++b) {
-            transmission.inputs[b] =
-                vk::DeviceLocalImage::create(framework->device(), framework->vma(), false, width_, height_, 1,
-                                             formats[b], VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
-            transmission.prepare->bindImage(transmission.inputs[b], VK_IMAGE_LAYOUT_GENERAL, 1, b);
-            transmission.pool->at(size_t(types[b])) = transmission.inputs[b];
-        }
-        transmission.output = vk::DeviceLocalImage::create(framework->device(), framework->vma(), false, width_,
-                                                           height_, 1, VK_FORMAT_R16G16B16A16_SFLOAT,
-                                                           VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
-        transmission.pool->at(size_t(nrd::ResourceType::OUT_SPEC_RADIANCE_HITDIST)) = transmission.output;
-        composeDescriptorTables_[i]->bindImage(transmission.output, VK_IMAGE_LAYOUT_GENERAL, 1, 3);
+        transmission.activity = vk::DeviceLocalBuffer::create(
+            framework->vma(), framework->device(), size_t(mcvr::nrd_activity::controlSize),
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
+        transmission.activityReadback =
+            vk::HostVisibleBuffer::create(framework->vma(), framework->device(), 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        uint32_t zero = 0;
+        transmission.activityReadback->uploadToBuffer(&zero);
+        // Until a fenced slot observes transmission, composition keeps its raw radiance.
+        composeDescriptorTables_[i]->bindImage(refractionRadianceImages_[i], VK_IMAGE_LAYOUT_GENERAL, 1, 3);
         composeDescriptorTables_[i]->bindImage(opticalGuideImages_[0][i], VK_IMAGE_LAYOUT_GENERAL, 0, 9);
         composeDescriptorTables_[i]->bindImage(opticalGuideImages_[2][i], VK_IMAGE_LAYOUT_GENERAL, 0, 10);
         composeDescriptorTables_[i]->bindImage(opticalGuideImages_[4][i], VK_IMAGE_LAYOUT_GENERAL, 0, 11);
@@ -583,11 +575,37 @@ void NrdModule::initImages() {
     }
 }
 
+void NrdModule::ensureTransmissionSlot(uint32_t i) {
+    auto &transmission = transmission_.at(i);
+    if (transmission.output) return;
+    auto framework = framework_.lock();
+    const std::array<VkFormat, 5> formats{VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT,
+                                          VK_FORMAT_R16G16_SFLOAT, NrdWrapper::getNormalRoughnessFormat(),
+                                          VK_FORMAT_R16_SFLOAT};
+    const std::array<nrd::ResourceType, 5> types{nrd::ResourceType::IN_DIFF_RADIANCE_HITDIST,
+                                                 nrd::ResourceType::IN_SPEC_RADIANCE_HITDIST, nrd::ResourceType::IN_MV,
+                                                 nrd::ResourceType::IN_NORMAL_ROUGHNESS, nrd::ResourceType::IN_VIEWZ};
+    for (uint32_t b = 0; b < formats.size(); ++b) {
+        transmission.inputs[b] =
+            vk::DeviceLocalImage::create(framework->device(), framework->vma(), false, width_, height_, 1, formats[b],
+                                         VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+        transmission.prepare->bindImage(transmission.inputs[b], VK_IMAGE_LAYOUT_GENERAL, 1, b);
+        transmission.pool->at(size_t(types[b])) = transmission.inputs[b];
+    }
+    transmission.output = vk::DeviceLocalImage::create(framework->device(), framework->vma(), false, width_, height_, 1,
+                                                       VK_FORMAT_R16G16B16A16_SFLOAT,
+                                                       VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+    transmission.pool->at(size_t(nrd::ResourceType::OUT_SPEC_RADIANCE_HITDIST)) = transmission.output;
+    composeDescriptorTables_[i]->bindImage(transmission.output, VK_IMAGE_LAYOUT_GENERAL, 1, 3);
+}
+
 void NrdModule::initPipeline() {
     auto framework = framework_.lock();
     auto device = framework->device();
     std::filesystem::path shaderPath = Renderer::folderPath / "shaders";
 
+    const auto activitySpirv = vk::ShaderSpirvCache::readCachedSpirv(shaderPath / "world/nrd/activity_comp.spv");
+    activityGate_ = std::make_unique<mcvr::nrd_activity::Gate>(device->vkDevice(), activitySpirv, vkGetDeviceProcAddr);
     auto prepareShader = vk::Shader::create(device, (shaderPath / "world/nrd/prepare_comp.spv").string());
     preparePipeline_ = vk::ComputePipelineBuilder{}
                            .defineShader(prepareShader)
@@ -616,7 +634,7 @@ NrdModuleContext::NrdModuleContext(std::shared_ptr<FrameworkContext> frameworkCo
       linearDepthImage(nrdModule->linearDepthImages_[frameworkContext->frameIndex]),
       clearRadianceImage(nrdModule->clearRadianceImages_[frameworkContext->frameIndex]),
       baseEmissionImage(nrdModule->baseEmissionImages_[frameworkContext->frameIndex]),
-      fogImage(nrdModule->fogImages_[frameworkContext->frameIndex]),
+      priorityCompositeImage(nrdModule->priorityCompositeImages_[frameworkContext->frameIndex]),
       specularHitDepthImage(nrdModule->specularHitDepthImages_[frameworkContext->frameIndex]),
       refractionRadianceImage(nrdModule->refractionRadianceImages_[frameworkContext->frameIndex]),
       nrdDiffuseRadianceImage(nrdModule->nrdDiffuseRadianceImages_[frameworkContext->frameIndex]),
@@ -643,12 +661,14 @@ void NrdModuleContext::render() {
     auto worldCommandBuffer = context->worldCommandBuffer;
     auto buffers = Renderer::instance().buffers();
 
-    auto worldUBOBuffer = buffers->worldUniformBuffer();
-    auto worldUBO = static_cast<vk::Data::WorldUBO *>(worldUBOBuffer->mappedPtr());
-    auto skyUBOBuffer = buffers->skyUniformBuffer();
-
-    auto lastWorldUBOBuffer = buffers->lastWorldUniformBuffer();
-    auto lastWorldUBO = static_cast<vk::Data::WorldUBO *>(lastWorldUBOBuffer->mappedPtr());
+    const auto snapshot =
+        module->worldPipeline_.lock()->contexts().at(context->frameIndex)->sceneForRecording(*context);
+    if (!snapshot) mcvr::failure::invariant("NRD recording", "Missing current-frame scene snapshot");
+    const auto worldUBOBuffer = snapshot->worldUniform;
+    const auto *worldUBO = static_cast<const vk::Data::WorldUBO *>(worldUBOBuffer->mappedPtr());
+    const auto skyUBOBuffer = snapshot->skyUniform;
+    const auto lastWorldUBOBuffer = snapshot->previousWorldUniform;
+    const auto *lastWorldUBO = static_cast<const vk::Data::WorldUBO *>(lastWorldUBOBuffer->mappedPtr());
     const auto slot = frameworkContext.lock()->frameIndex;
     const mcvr::view::Frame viewFrame{slot,
                                       module->worldPipeline_.lock()->viewForSlot(slot),
@@ -657,6 +677,35 @@ void NrdModuleContext::render() {
                                       *worldUBO,
                                       lastWorldUBO};
     viewFrame.validate();
+    auto &transmission = module->transmission_.at(slot);
+    auto &viewHistory = module->histories_.at(viewFrame.view);
+    if (transmission.countedSerial && transmission.countedSerial != context->frameSerial &&
+        transmission.observedSerial != context->frameSerial && context->submittedSerial >= transmission.countedSerial) {
+        transmission.activityReadback->downloadFromBuffer(4, 0);
+        const auto count = *static_cast<const uint32_t *>(transmission.activityReadback->mappedPtr());
+        transmission.observedSerial = context->frameSerial;
+        if (mcvr::profile::enabled()) {
+            mcvr::profile::emit(mcvr::profile::frame, 5, "nrd.transmission-observed-pixels", count, viewFrame.view);
+            mcvr::profile::emit(mcvr::profile::frame, 5, "nrd.transmission-observed-serial",
+                                double(transmission.countedSerial), viewFrame.view);
+        }
+        if (count && !viewHistory.transmissionWrapper_) {
+            viewHistory.transmissionWrapper_ =
+                NrdWrapper::create(framework, module->width_, module->height_, nrd::Denoiser::REBLUR_SPECULAR);
+            viewHistory.transmissionWrapper_->setREBLURSettings(module->reblurSettings_);
+            viewHistory.transmissionFrameIndex_ = 0;
+        }
+    }
+    if (viewHistory.transmissionWrapper_) module->ensureTransmissionSlot(slot);
+    const bool transmissionReady = bool(transmission.output && viewHistory.transmissionWrapper_);
+    const mcvr::nrd_activity::Inputs activity{transmission.activity->vkBuffer(),
+                                              viewHistory.transmissionActivity->vkBuffer(),
+                                              module->opticalGuideImages_[2][slot]->vkImageView()};
+    uint32_t transmissionParity = 0;
+    if (mcvr::profile::enabled())
+        mcvr::profile::emit(mcvr::profile::frame, 5, "nrd.transmission-resources-ready", transmissionReady ? 1.0 : 0.0,
+                            viewFrame.view);
+
     if (mcvr::profile::enabled()) {
         mcvr::profile::emit(mcvr::profile::frame, 5, "nrd.optical-sample-phase", worldUBO->cameraEffectTextureIDs.w,
                             viewFrame.view);
@@ -702,6 +751,7 @@ void NrdModuleContext::render() {
             history.frameAt(position) == 0) {
             history.reconstructionOrigin = position;
             history.nrdFrameIndex_ = 0;
+            history.transmissionFrameIndex_ = 0;
         }
         const auto currentView = mcvr::view::reconstructionView(viewFrame.current.cameraEffectedViewMat, position,
                                                                 history.reconstructionOrigin);
@@ -758,8 +808,16 @@ void NrdModuleContext::render() {
 
         module->histories_.at(viewFrame.view).wrapper_->setCommonSettings(commonSettings);
         module->histories_.at(viewFrame.view).wrapper_->setUserPoolTexture(userTexturePool);
-        history.transmissionWrapper_->setCommonSettings(commonSettings);
-        history.transmissionWrapper_->setUserPoolTexture(module->transmission_.at(slot).pool);
+        if (transmissionReady) {
+            commonSettings.frameIndex = history.transmissionFrameIndex_;
+            transmissionParity = commonSettings.frameIndex & 1u;
+            commonSettings.accumulationMode = history.transmissionFrameIndex_ == 0 ?
+                                                  nrd::AccumulationMode::CLEAR_AND_RESTART :
+                                                  nrd::AccumulationMode::CONTINUE;
+            history.transmissionWrapper_->setCommonSettings(commonSettings);
+            history.transmissionWrapper_->setUserPoolTexture(transmission.pool);
+            history.transmissionFrameIndex_++;
+        }
         module->histories_.at(viewFrame.view).nrdFrameIndex_++;
     }
 
@@ -804,6 +862,37 @@ void NrdModuleContext::render() {
     }
 
     {
+        const auto command = worldCommandBuffer->vkCommandBuffer();
+        const int timer = context->auditGpu.begin(command, "nrd-transmission-activity-gpu");
+        module->activityGate_->count(command, activity, module->width_, module->height_);
+        const VkBufferMemoryBarrier read{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+                                         nullptr,
+                                         VK_ACCESS_SHADER_WRITE_BIT,
+                                         VK_ACCESS_TRANSFER_READ_BIT,
+                                         VK_QUEUE_FAMILY_IGNORED,
+                                         VK_QUEUE_FAMILY_IGNORED,
+                                         activity.control,
+                                         0,
+                                         4};
+        vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
+                             nullptr, 1, &read, 0, nullptr);
+        const VkBufferCopy copy{0, 0, 4};
+        vkCmdCopyBuffer(command, activity.control, transmission.activityReadback->vkBuffer(), 1, &copy);
+        const VkBufferMemoryBarrier host{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+                                         nullptr,
+                                         VK_ACCESS_TRANSFER_WRITE_BIT,
+                                         VK_ACCESS_HOST_READ_BIT,
+                                         VK_QUEUE_FAMILY_IGNORED,
+                                         VK_QUEUE_FAMILY_IGNORED,
+                                         transmission.activityReadback->vkBuffer(),
+                                         0,
+                                         4};
+        vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1,
+                             &host, 0, nullptr);
+        context->auditGpu.end(command, timer);
+    }
+    transmission.countedSerial = context->frameSerial;
+    if (transmissionReady) {
         const int timer = context->auditGpu.begin(worldCommandBuffer->vkCommandBuffer(), "nrd-transmission-gpu");
         auto &transmission = module->transmission_.at(slot);
         transmission.prepare->bindBuffer(worldUBOBuffer, 2, 0);
@@ -814,18 +903,19 @@ void NrdModuleContext::render() {
             ->bindComputePipeline(module->preparePipeline_);
         const auto &p = module->reblurSettings_.hitDistanceParameters;
         const PrepareParameters normalization{
-            {p.A, p.B, p.C, 1.0f}, diffuseCheckerboard(module->reblurSettings_.checkerboardMode), frameParity};
+            {p.A, p.B, p.C, 1.0f}, diffuseCheckerboard(module->reblurSettings_.checkerboardMode), transmissionParity};
         vkCmdPushConstants(worldCommandBuffer->vkCommandBuffer(), transmission.prepare->vkPipelineLayout(),
                            VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(normalization), &normalization);
-        vkCmdDispatch(worldCommandBuffer->vkCommandBuffer(), (module->width_ + 15) / 16, (module->height_ + 15) / 16,
-                      1);
+        vkCmdDispatchIndirect(worldCommandBuffer->vkCommandBuffer(), activity.control,
+                              mcvr::nrd_activity::prepareOffset);
         barriers.clear();
         for (auto &image : transmission.inputs) addBarrier(barriers, image, VK_IMAGE_LAYOUT_GENERAL);
         addBarrier(barriers, transmission.output, VK_IMAGE_LAYOUT_GENERAL);
         worldCommandBuffer->barriersBufferImage({}, barriers);
         nrd::Identifier id = nrd::Identifier(nrd::Denoiser::REBLUR_SPECULAR);
         module->histories_.at(viewFrame.view)
-            .transmissionWrapper_->denoise(&id, 1, worldCommandBuffer->vkCommandBuffer());
+            .transmissionWrapper_->denoise(&id, 1, worldCommandBuffer->vkCommandBuffer(), module->activityGate_.get(),
+                                           &activity);
         context->auditGpu.end(worldCommandBuffer->vkCommandBuffer(), timer);
     }
 
@@ -856,7 +946,7 @@ void NrdModuleContext::render() {
         addBarrier(imageBarriers, linearDepthImage, VK_IMAGE_LAYOUT_GENERAL);
         addBarrier(imageBarriers, clearRadianceImage, VK_IMAGE_LAYOUT_GENERAL);
         addBarrier(imageBarriers, baseEmissionImage, VK_IMAGE_LAYOUT_GENERAL);
-        addBarrier(imageBarriers, fogImage, VK_IMAGE_LAYOUT_GENERAL);
+        addBarrier(imageBarriers, priorityCompositeImage, VK_IMAGE_LAYOUT_GENERAL);
         addBarrier(imageBarriers, refractionRadianceImage, VK_IMAGE_LAYOUT_GENERAL);
         for (auto &images : module->opticalGuideImages_)
             addBarrier(imageBarriers, images[slot], VK_IMAGE_LAYOUT_GENERAL);
@@ -864,7 +954,7 @@ void NrdModuleContext::render() {
         addBarrier(imageBarriers, denoisedDiffuseRadianceImage, VK_IMAGE_LAYOUT_GENERAL);
         addBarrier(imageBarriers, denoisedSpecularRadianceImage, VK_IMAGE_LAYOUT_GENERAL);
         addBarrier(imageBarriers, denoisedRadianceImage, VK_IMAGE_LAYOUT_GENERAL);
-        addBarrier(imageBarriers, module->transmission_.at(slot).output, VK_IMAGE_LAYOUT_GENERAL);
+        if (transmissionReady) addBarrier(imageBarriers, transmission.output, VK_IMAGE_LAYOUT_GENERAL);
 
         worldCommandBuffer->barriersBufferImage({}, imageBarriers);
 
@@ -873,6 +963,9 @@ void NrdModuleContext::render() {
 
         worldCommandBuffer->bindDescriptorTable(composeDescriptorTable, VK_PIPELINE_BIND_POINT_COMPUTE)
             ->bindComputePipeline(module->composePipeline_);
+        const uint32_t ready = transmissionReady ? 1u : 0u;
+        vkCmdPushConstants(worldCommandBuffer->vkCommandBuffer(), composeDescriptorTable->vkPipelineLayout(),
+                           VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &ready);
 
         vkCmdDispatch(worldCommandBuffer->vkCommandBuffer(), (module->width_ + 15) / 16, (module->height_ + 15) / 16,
                       1);
@@ -886,7 +979,7 @@ void NrdModuleContext::render() {
                  {"specular", specularIndirectRadianceImage},
                  {"transmission", refractionRadianceImage},
                  {"clear", clearRadianceImage},
-                 {"fog", fogImage},
+                 {"fog", priorityCompositeImage},
                  {"emission", baseEmissionImage},
                  {"motion", motionVectorImage},
                  {"nrd-motion", nrdMotionVectorImage},
@@ -917,8 +1010,10 @@ void NrdModuleContext::render() {
                       module->opticalGuideImages_[4][slot]);
         capture->copy(framework, worldCommandBuffer, "transmission-material-factor",
                       module->opticalGuideImages_[5][slot]);
-        capture->copy(framework, worldCommandBuffer, "nrd-transmission-input", module->transmission_[slot].inputs[1]);
-        capture->copy(framework, worldCommandBuffer, "nrd-transmission-output", module->transmission_[slot].output);
+        if (transmissionReady) {
+            capture->copy(framework, worldCommandBuffer, "nrd-transmission-input", transmission.inputs[1]);
+            capture->copy(framework, worldCommandBuffer, "nrd-transmission-output", transmission.output);
+        }
         capture->sealCommands(worldCommandBuffer);
     }
 }

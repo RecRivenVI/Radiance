@@ -9,27 +9,24 @@ foreach(PACK_ROOT IN LISTS PACK_ROOTS)
         message(FATAL_ERROR
             "Non-fullscreen content must remain ray-traced world geometry, not post-render passes: ${CONFIG_PATH}")
     endif()
-    foreach(REQUIRED_TEXT IN ITEMS
-        "\"name\": \"priority_geometry\""
-        "\"name\": \"priority_composite\""
-        "\"pass\": \"priority_geometry\""
-        "\"pass\": \"priority_composite\""
-        "\"priority_outline\":"
-        "MCVR_PRIORITY_TARGET"
-    )
-        string(FIND "${CONFIG_TEXT}" "${REQUIRED_TEXT}" REQUIRED_INDEX)
-        if(REQUIRED_INDEX EQUAL -1)
-            message(FATAL_ERROR "Missing vanilla effect contract '${REQUIRED_TEXT}' in ${CONFIG_PATH}")
-        endif()
-    endforeach()
 
-    string(FIND "${CONFIG_TEXT}" "\"pass\": \"priority_geometry\"" PRIORITY_BEGIN_INDEX)
-    string(FIND "${CONFIG_TEXT}" "\"pass\": \"priority_composite\"" PRIORITY_COMPOSITE_INDEX)
-    if(PRIORITY_BEGIN_INDEX EQUAL -1 OR PRIORITY_COMPOSITE_INDEX LESS PRIORITY_BEGIN_INDEX)
-        message(FATAL_ERROR
-            "Priority world geometry must be traced before it is composited: ${CONFIG_PATH}")
+endforeach()
+
+# The built-in schema has no executable graph; check the actual Native owner/order.
+file(READ "${MCVR_SOURCE_DIR}/src/core/world_pipeline/primary_hit_stage.cpp" HIT_GROUPS)
+file(READ "${MCVR_SOURCE_DIR}/src/core/world_pipeline/priority_stage.cpp" PRIORITY_STAGE)
+set(PRIORITY_CONTRACT "${HIT_GROUPS}\n${PRIORITY_STAGE}")
+foreach(REQUIRED_TEXT IN ITEMS "priority_outline" "MCVR_PRIORITY_TARGET" "MCVR_PRIORITY_LAYER")
+    string(FIND "${PRIORITY_CONTRACT}" "${REQUIRED_TEXT}" REQUIRED_INDEX)
+    if(REQUIRED_INDEX EQUAL -1)
+        message(FATAL_ERROR "Missing active priority hit-group contract: ${REQUIRED_TEXT}")
     endif()
 endforeach()
+string(FIND "${PRIORITY_STAGE}" "recordRtPass(geometryPass_" PRIORITY_BEGIN_INDEX)
+string(FIND "${PRIORITY_STAGE}" "GpuStageScope gpuScope(frame, \"priority_composite\")" PRIORITY_COMPOSITE_INDEX)
+if(PRIORITY_BEGIN_INDEX EQUAL -1 OR PRIORITY_COMPOSITE_INDEX LESS PRIORITY_BEGIN_INDEX)
+    message(FATAL_ERROR "Native priority geometry must be traced before compositing")
+endif()
 
 # Sky data is shared by both the path-traced miss shader and the Java sky state.
 # Keep the selected dimensional atmosphere, stars and weather contract coherent

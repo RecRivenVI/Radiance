@@ -7,6 +7,7 @@ import com.mojang.blaze3d.vertex.DefaultVertexFormat;
 import com.mojang.blaze3d.vertex.VertexFormat;
 import com.radiance.client.proxy.world.EntityProxy;
 import com.radiance.render.contract.LineContract;
+import com.radiance.render.contract.TextureHandle;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.file.Path;
@@ -51,8 +52,7 @@ class LineJniContractTest {
             try (var mesh = consumer.build()) {
                 var vertices = mesh.vertexBuffer();
                 assertEquals(102, Byte.toUnsignedInt(vertices.get(15)));
-                assertEquals(
-                        153, Byte.toUnsignedInt(vertices.get(2 * LineContract.VERTEX_BYTES + 15)));
+                assertEquals(153, Byte.toUnsignedInt(vertices.get(LineContract.VERTEX_BYTES + 15)));
                 var opaque = style(1, 2.5f);
                 var source = new LineContract.Material(10, 1, 0);
                 var material =
@@ -66,7 +66,7 @@ class LineJniContractTest {
                         new LineContract.LineStyle(
                                 LineContract.Encoding.MINECRAFT_LINES, 2.5f, .01875f, material),
                         LineContract.Basis3.IDENTITY);
-                var a = EntityProxy.inspectLineContract(opaque, vertices, 0, 4);
+                var a = EntityProxy.inspectLineContract(opaque, vertices, 2, 2);
                 assertEquals(0, a[1]);
                 var preserved =
                         LineContract.OpacityPolicy.SOURCE_ALPHA.material(
@@ -80,7 +80,7 @@ class LineJniContractTest {
                         new LineContract.LineStyle(
                                 LineContract.Encoding.MINECRAFT_LINES, 2.5f, .01875f, preserved),
                         LineContract.Basis3.IDENTITY);
-                var b = EntityProxy.inspectLineContract(transparent, vertices, 0, 4);
+                var b = EntityProxy.inspectLineContract(transparent, vertices, 2, 2);
                 assertEquals(10, b[1]);
                 for (int i = 2; i < a.length; i++) assertEquals(a[i], b[i], 1e-8);
             }
@@ -98,7 +98,7 @@ class LineJniContractTest {
         assertThrows(RuntimeException.class, () -> EntityProxy.inspectDrawColour(bytes, 17));
         bytes.putFloat(8, Float.NaN);
         assertThrows(RuntimeException.class, () -> EntityProxy.inspectDrawColour(bytes, 8));
-        var owner = new com.radiance.client.texture.TextureTasks.Owner(9, 4);
+        var owner = new TextureHandle(9, 4);
         try (var batch = new RigidModelCapture.Batch(2)) {
             batch.add(
                     1L << 32,
@@ -150,6 +150,48 @@ class LineJniContractTest {
     }
 
     @Test
+    void logicalListsAndStripsProduceIdenticalNativePrismsToRasterExpandedInput() {
+        for (var mode :
+                new VertexFormat.Mode[] {VertexFormat.Mode.LINES, VertexFormat.Mode.LINE_STRIP}) {
+            try (var allocator = new ByteBufferBuilder(1)) {
+                var capture =
+                        new CapturedLineVertexConsumer(
+                                allocator, mode, DefaultVertexFormat.POSITION_COLOR_NORMAL);
+                var pose = new Matrix4f().rotateY(.7f).scale(-1.2f, .9f, .6f);
+                for (int i = 0; i < 4; i++)
+                    capture.addVertex(pose, i, (i & 1) * 2, .5f)
+                            .setColor(2, i, 3, 255)
+                            .setNormal(1, 0, 0);
+                try (var mesh = capture.build()) {
+                    var bytes = mesh.vertexBuffer();
+                    var raster = ByteBuffer.allocateDirect(8 * LineContract.VERTEX_BYTES);
+                    for (int i = 0; i < 8; i++)
+                        raster.put(
+                                bytes.slice(
+                                        i / 2 * LineContract.VERTEX_BYTES,
+                                        LineContract.VERTEX_BYTES));
+                    var expected =
+                            EntityProxy.inspectLineContract(
+                                    style(1, 2.5f),
+                                    raster.flip(),
+                                    com.radiance.client.constant.Constants.DrawModes.getValue(mode),
+                                    8);
+                    var actual =
+                            EntityProxy.inspectLineContract(
+                                    style(1, 2.5f),
+                                    bytes,
+                                    com.radiance.client.constant.Constants.DrawModes.getValue(
+                                            mesh.drawState().mode()),
+                                    mesh.drawState().vertexCount());
+                    assertEquals(
+                            6 + 24 * (mode == VertexFormat.Mode.LINES ? 2 : 3), expected.length);
+                    assertArrayEquals(expected, actual);
+                }
+            }
+        }
+    }
+
+    @Test
     void capturedBytesReachProductionNativeDecoderAndExtrusionAcrossSourcesAndWidths() {
         try (var allocator = new ByteBufferBuilder(1)) {
             var consumer =
@@ -165,7 +207,7 @@ class LineJniContractTest {
                 double[] reference = null;
                 for (int source = 1; source <= 11; source++) {
                     var decoded =
-                            EntityProxy.inspectLineContract(style(source, 2.5f), vertices, 0, 4);
+                            EntityProxy.inspectLineContract(style(source, 2.5f), vertices, 2, 2);
                     assertEquals(30, decoded.length);
                     assertEquals(source, decoded[0]);
                     assertEquals(10, decoded[1]);
@@ -181,17 +223,17 @@ class LineJniContractTest {
                                     "entry-point geometry equivalence");
                     reference = decoded;
                 }
-                var wider = EntityProxy.inspectLineContract(style(1, 5), vertices, 0, 4);
+                var wider = EntityProxy.inspectLineContract(style(1, 5), vertices, 2, 2);
                 assertEquals(.0375, wider[2], 1e-8);
                 assertNotEquals(reference[6], wider[6]);
                 var malformed = style(1, 2.5f);
                 malformed.putInt(4, 99);
                 assertThrows(
                         IllegalStateException.class,
-                        () -> EntityProxy.inspectLineContract(malformed, vertices, 0, 4));
+                        () -> EntityProxy.inspectLineContract(malformed, vertices, 2, 2));
                 assertThrows(
                         IllegalStateException.class,
-                        () -> EntityProxy.inspectLineContract(style(1, 2.5f), vertices, 0, 5));
+                        () -> EntityProxy.inspectLineContract(style(1, 2.5f), vertices, 2, 3));
             }
         }
     }

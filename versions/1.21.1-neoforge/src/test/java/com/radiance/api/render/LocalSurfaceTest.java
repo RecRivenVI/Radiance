@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import com.radiance.render.contract.DrawStateSnapshot;
 import com.radiance.render.contract.RenderAbi;
+import com.radiance.render.contract.TextureHandle;
 import java.nio.*;
 import org.junit.jupiter.api.Test;
 
@@ -11,7 +12,7 @@ class LocalSurfaceTest {
     @Test
     void sourceAttributesHaveTheirOwnChangeIdentity() {
         var input = ByteBuffer.allocateDirect(512).order(ByteOrder.nativeOrder());
-        var texture = new com.radiance.client.texture.TextureTasks.Owner(7, 3);
+        var texture = new TextureHandle(7, 3);
         var uv = new DrawStateSnapshot.UvTransform(2, .25F, .4F, -.2F, .5F, .7F);
         var surface = LocalSurface.uniform(15728880, 3, 0x80402010, uv);
         var owner = new Object();

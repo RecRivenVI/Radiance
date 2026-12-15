@@ -431,4 +431,4 @@ python -B -X utf8 D:\Workspaces\Scratches\RadianceP01\p1close_restore_cold_input
 
 精确恢复后Wave0缺口与幕墙Audit已补齐；引导组合和CPU候选已冻结，构建及media/运动样本门禁完成，Wave1C/E未增加实现，深层俄盘已淘汰。最终对称矩阵与sparse画面对照已归档；Wave2的准备CPU、快飞尾帧和持续安静目标仍未完成，五项目标不能全部判过，不作第一阶段性能封板。
 
-当前到达需用户拍板的架构边界：继续压低光照大映射克隆需要重新定义不可变快照的发布/所有权，单任务长尾需要拆分可执行粒度；本轮没有放宽资源同步，也没有通过丢弃任务或削减玻璃结构掩盖差距。建议维持当前默认，仅将sparse列为可选4K性能预设，再决定是否进入这两项架构专项。默认4/3/8、sparse=false、两处既有SER不变。[SER扩展待办](../project/backlog-ser_expansion.md)保持独立暂停，Voxy/contact-faces等延后项未触碰。
+当前到达需用户拍板的架构边界：继续压低光照大映射克隆需要重新定义不可变快照的发布/所有权，单任务长尾需要拆分可执行粒度；本轮没有放宽资源同步，也没有通过丢弃任务或削减玻璃结构掩盖差距。建议维持当前默认，仅将sparse列为可选4K性能预设，再决定是否进入这两项架构专项。默认4/3/8、sparse=false、两处既有SER不变。[SER扩展待办](../project/backlog-gpu_exploration.md)保持独立暂停，Voxy/contact-faces等延后项未触碰。

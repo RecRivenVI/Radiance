@@ -1,3 +1,4 @@
+#include "core/vulkan/image_sync.hpp"
 #include "core/loading/loading_renderer.hpp"
 #include "core/middleware/jni_exception.hpp"
 #include "core/middleware/jni_string.hpp"
@@ -39,22 +40,19 @@ struct Parameters {
 static_assert(sizeof(Vertex) == 20 && sizeof(Batch) == 16 && sizeof(Parameters) == 16);
 
 void barrier(VkCommandBuffer cmd, const std::shared_ptr<vk::DeviceLocalImage> &image, VkImageLayout next) {
-    VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-    b.srcAccessMask =
-        image->imageLayout() == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-    b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-    b.oldLayout = image->imageLayout();
-    b.newLayout = next;
-    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    b.image = image->vkImage();
-    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0,
-                         nullptr, 1, &b);
+    vk::recordImageBarrier(cmd, vk::imageBarrier(image, next));
     image->imageLayout() = next;
 }
 
 // Every object is owned by the SERVICE runtime; GAME only transfers frame ownership.
 class LoadingRenderer {
+    // The loader blends into an RGBA8 canvas. Only the final overlay is floating point.
+    static constexpr VkFormat canvasFormat = VK_FORMAT_R8G8B8A8_UNORM;
+    static constexpr VkFormat overlayFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
+    struct Pass {
+        VkRenderPass renderPass = VK_NULL_HANDLE;
+        VkPipeline pipeline = VK_NULL_HANDLE;
+    };
     struct Texture {
         std::shared_ptr<vk::DeviceLocalImage> image;
         VkDescriptorSet descriptor = VK_NULL_HANDLE;
@@ -73,8 +71,7 @@ class LoadingRenderer {
     VkDescriptorSetLayout descriptorLayout = VK_NULL_HANDLE;
     VkDescriptorPool descriptorPool = VK_NULL_HANDLE;
     VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
-    VkRenderPass clearPass = VK_NULL_HANDLE, loadPass = VK_NULL_HANDLE;
-    VkPipeline pipeline = VK_NULL_HANDLE, copyPipeline = VK_NULL_HANDLE;
+    Pass canvasPass, earlyPass, gamePass;
     VkSampler linearSampler = VK_NULL_HANDLE, nearestSampler = VK_NULL_HANDLE;
     VkSampler linearRepeatSampler = VK_NULL_HANDLE, nearestRepeatSampler = VK_NULL_HANDLE;
     std::map<int, Texture> textures;
@@ -101,7 +98,7 @@ class LoadingRenderer {
         VkFenceCreateInfo fenceInfo{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
         VkFence fence;
         checked(vkCreateFence(device, &fenceInfo, nullptr, &fence), "create loading transfer fence");
-        auto result = vkQueueSubmit(framework->device()->mainVkQueue(), 1, &submit, fence);
+        auto result = framework->device()->submit(framework->device()->mainVkQueue(), 1, &submit, fence);
         if (result == VK_SUCCESS) result = vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX);
         vkDestroyFence(device, fence, nullptr);
         vkFreeCommandBuffers(device, transferPool, 1, &cmd);
@@ -143,11 +140,11 @@ class LoadingRenderer {
         checked(vkCreateFramebuffer(device, &info, nullptr, &result), "create loading framebuffer");
         return result;
     }
-    VkRenderPass renderPass(bool clear) {
+    VkRenderPass renderPass(VkFormat format, VkAttachmentLoadOp load) {
         VkAttachmentDescription attachment{};
-        attachment.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+        attachment.format = format;
         attachment.samples = VK_SAMPLE_COUNT_1_BIT;
-        attachment.loadOp = clear ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+        attachment.loadOp = load;
         attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         attachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
         attachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
@@ -182,7 +179,7 @@ class LoadingRenderer {
         checked(vkCreateShaderModule(device, &info, nullptr, &module), "create loading shader");
         return module;
     }
-    void makePipeline() {
+    void makePipelines() {
         auto vertex = shader("element_vert.spv");
         auto fragment = shader("element_frag.spv");
         VkPipelineShaderStageCreateInfo stages[2]{};
@@ -215,7 +212,6 @@ class LoadingRenderer {
         VkPipelineMultisampleStateCreateInfo samples{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
         samples.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
         VkPipelineColorBlendAttachmentState blend{};
-        blend.blendEnable = VK_TRUE;
         blend.srcColorBlendFactor = blend.srcAlphaBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
         blend.dstColorBlendFactor = blend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
         blend.colorBlendOp = blend.alphaBlendOp = VK_BLEND_OP_ADD;
@@ -238,12 +234,14 @@ class LoadingRenderer {
         info.pColorBlendState = &colour;
         info.pDynamicState = &dynamic;
         info.layout = pipelineLayout;
-        info.renderPass = clearPass;
-        auto result = framework->device()->createGraphicsPipelines(1, &info, nullptr, &pipeline);
-        if (result == VK_SUCCESS) {
-            blend.blendEnable = VK_FALSE;
-            result = framework->device()->createGraphicsPipelines(1, &info, nullptr, &copyPipeline);
-        }
+        auto create = [&](Pass &pass, VkBool32 enableBlend) {
+            blend.blendEnable = enableBlend;
+            info.renderPass = pass.renderPass;
+            return framework->device()->createGraphicsPipelines(1, &info, nullptr, &pass.pipeline);
+        };
+        auto result = create(canvasPass, VK_TRUE);
+        if (result == VK_SUCCESS) result = create(earlyPass, VK_FALSE);
+        if (result == VK_SUCCESS) result = create(gamePass, VK_TRUE);
         vkDestroyShaderModule(device, vertex, nullptr);
         vkDestroyShaderModule(device, fragment, nullptr);
         checked(result, "create loading graphics pipeline");
@@ -254,11 +252,11 @@ class LoadingRenderer {
         if (s.canvas.descriptor) vkFreeDescriptorSets(device, descriptorPool, 1, &s.canvas.descriptor);
         s = {};
     }
-    void beginPass(VkCommandBuffer cmd, VkRenderPass pass, VkFramebuffer fb, int w, int h, uint32_t colour) {
+    void beginPass(VkCommandBuffer cmd, const Pass &pass, VkFramebuffer fb, int w, int h, uint32_t colour) {
         VkClearValue clear{};
         for (int i = 0; i < 4; ++i) clear.color.float32[i] = ((colour >> (8 * i)) & 255) / 255.f;
         VkRenderPassBeginInfo begin{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
-        begin.renderPass = pass;
+        begin.renderPass = pass.renderPass;
         begin.framebuffer = fb;
         begin.renderArea.extent = {uint32_t(w), uint32_t(h)};
         begin.clearValueCount = 1;
@@ -268,7 +266,7 @@ class LoadingRenderer {
         VkRect2D scissor{{0, 0}, {uint32_t(w), uint32_t(h)}};
         vkCmdSetViewport(cmd, 0, 1, &viewport);
         vkCmdSetScissor(cmd, 0, 1, &scissor);
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pass.pipeline);
     }
     void draw(VkCommandBuffer cmd, VkDescriptorSet set, int first, int count, const Parameters &p) {
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout, 0, 1, &set, 0, nullptr);
@@ -318,9 +316,10 @@ class LoadingRenderer {
             sampler.magFilter = sampler.minFilter = VK_FILTER_LINEAR;
             checked(vkCreateSampler(device, &sampler, nullptr, &linearRepeatSampler),
                     "create loading linear repeat sampler");
-            clearPass = renderPass(true);
-            loadPass = renderPass(false);
-            makePipeline();
+            canvasPass.renderPass = renderPass(canvasFormat, VK_ATTACHMENT_LOAD_OP_CLEAR);
+            earlyPass.renderPass = renderPass(overlayFormat, VK_ATTACHMENT_LOAD_OP_CLEAR);
+            gamePass.renderPass = renderPass(overlayFormat, VK_ATTACHMENT_LOAD_OP_LOAD);
+            makePipelines();
             uint32_t white = ~0u;
             upload(-1, 1, 1, &white, false, true);
         } catch (...) {
@@ -334,7 +333,7 @@ class LoadingRenderer {
     void close() {
         if (!device) return;
         if (!mcvr::failure::isDeviceLost()) {
-            const VkResult idleResult = vkDeviceWaitIdle(device);
+            const VkResult idleResult = framework->waitDeviceIdle();
             if (idleResult == VK_ERROR_DEVICE_LOST) {
                 mcvr::failure::record(mcvr::failure::Kind::deviceLost, idleResult,
                                       "vkDeviceWaitIdle(LoadingRenderer::close)");
@@ -343,10 +342,10 @@ class LoadingRenderer {
         for (auto &[i, s] : slots) destroySlot(s);
         slots.clear();
         textures.clear();
-        if (pipeline) vkDestroyPipeline(device, pipeline, nullptr);
-        if (copyPipeline) vkDestroyPipeline(device, copyPipeline, nullptr);
-        if (clearPass) vkDestroyRenderPass(device, clearPass, nullptr);
-        if (loadPass) vkDestroyRenderPass(device, loadPass, nullptr);
+        for (auto pass : {canvasPass, earlyPass, gamePass}) {
+            if (pass.pipeline) vkDestroyPipeline(device, pass.pipeline, nullptr);
+            if (pass.renderPass) vkDestroyRenderPass(device, pass.renderPass, nullptr);
+        }
         if (pipelineLayout) vkDestroyPipelineLayout(device, pipelineLayout, nullptr);
         if (descriptorPool) vkDestroyDescriptorPool(device, descriptorPool, nullptr);
         if (descriptorLayout) vkDestroyDescriptorSetLayout(device, descriptorLayout, nullptr);
@@ -397,21 +396,21 @@ class LoadingRenderer {
         ui->end();
         auto &slot = slots[context->frameIndex];
         if (!slot.canvas.image || slot.canvas.image->width() != cw || slot.canvas.image->height() != ch) {
-            checked(vkDeviceWaitIdle(device), "resize loading canvas");
+            checked(framework->waitDeviceIdle(), "resize loading canvas");
             destroySlot(slot);
             slot.canvas.image = image(cw, ch,
                                       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
                                           VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-                                      VK_FORMAT_R16G16B16A16_SFLOAT);
+                                      canvasFormat);
             slot.canvas.descriptor = descriptor(slot.canvas.image, false);
-            slot.canvasFramebuffer = framebuffer(clearPass, slot.canvas.image);
+            slot.canvasFramebuffer = framebuffer(canvasPass.renderPass, slot.canvas.image);
         }
         if (!slot.vertices || slot.vertices->size() < std::max(size_t(20), bytes))
             slot.vertices = vk::HostVisibleBuffer::create(
                 framework->vma(), framework->device(), std::max(size_t(20), bytes), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
         if (bytes) slot.vertices->uploadToBuffer(const_cast<void *>(vertices), bytes, 0);
         barrier(cmd, slot.canvas.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-        beginPass(cmd, clearPass, slot.canvasFramebuffer, cw, ch, background);
+        beginPass(cmd, canvasPass, slot.canvasFramebuffer, cw, ch, background);
         VkDeviceSize offset = 0;
         vkCmdBindVertexBuffers(cmd, 0, 1, &slot.vertices->vkBuffer(), &offset);
         for (int i = 0; i < count; ++i) {
@@ -426,7 +425,7 @@ class LoadingRenderer {
         if (slot.output != target) {
             if (slot.outputFramebuffer) vkDestroyFramebuffer(device, slot.outputFramebuffer, nullptr);
             slot.output = target;
-            slot.outputFramebuffer = framebuffer(loadPass, target);
+            slot.outputFramebuffer = framebuffer(gamePass.renderPass, target);
         }
         const float w = float(target->width()), h = float(target->height());
         const float scale = (float(cw) / 854.f) * std::min(w / 854.f, h / 480.f) / 2.f;
@@ -462,8 +461,7 @@ class LoadingRenderer {
                                                            VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
         slot.composite->uploadToBuffer(composite.data(), composite.size() * sizeof(Vertex), 0);
         barrier(cmd, target, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-        beginPass(cmd, game ? loadPass : clearPass, slot.outputFramebuffer, int(w), int(h), background);
-        if (!game) vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, copyPipeline);
+        beginPass(cmd, game ? gamePass : earlyPass, slot.outputFramebuffer, int(w), int(h), background);
         vkCmdBindVertexBuffers(cmd, 0, 1, &slot.composite->vkBuffer(), &offset);
         if (canvasFirst) draw(cmd, textures.at(-1).descriptor, 0, canvasFirst, {w, h, 2, opacity});
         draw(cmd, slot.canvas.descriptor, canvasFirst, 6, {w, h, 1, game ? opacity : 1.f});
@@ -496,9 +494,11 @@ class LoadingRenderer {
     }
     std::vector<unsigned char> capture() {
         if (!submitted || !slots.contains(lastSlot)) throw std::runtime_error("No submitted loading frame to capture");
-        checked(vkDeviceWaitIdle(device), "wait loading capture");
+        checked(framework->waitDeviceIdle(), "wait loading capture");
         auto canvas = slots.at(lastSlot).canvas.image;
-        auto size = size_t(canvas->width()) * canvas->height() * 4;
+        const auto size = size_t(canvas->width()) * canvas->height() * vk::formatToByte(canvas->vkFormat());
+        if (canvas->vkFormat() != VK_FORMAT_R8G8B8A8_UNORM || size > size_t(INT32_MAX))
+            throw std::runtime_error("Loading capture requires a Java-sized RGBA8 canvas");
         auto buffer = vk::HostVisibleBuffer::create(framework->vma(), framework->device(), size,
                                                     VK_BUFFER_USAGE_TRANSFER_DST_BIT);
         immediate([&](VkCommandBuffer cmd) {

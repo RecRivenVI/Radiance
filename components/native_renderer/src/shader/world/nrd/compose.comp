@@ -16,7 +16,7 @@ layout(set = 0, binding = 4, rgba16f) uniform readonly image2D clearRadianceImag
 layout(set = 0, binding = 5, rgba16f) uniform readonly image2D baseEmissionImage;
 layout(set = 0, binding = 6, rgba16f) uniform readonly image2D refractionRadianceImage;
 layout(set = 0, binding = 7, rg16f) uniform readonly image2D motionVectorImage;
-layout(set = 0, binding = 8, rgba16f) uniform readonly image2D fogImage;
+layout(set = 0, binding = 8, rgba16f) uniform readonly image2D priorityCompositeImage;
 
 layout(set = 0, binding = 9, rgba16f) uniform readonly image2D reflectionGuideImage;
 layout(set = 0, binding = 10, rgba16f) uniform readonly image2D transmissionGuideImage;
@@ -34,6 +34,8 @@ layout(set = 2, binding = 0) uniform WorldUniform {
 layout(set = 2, binding = 1) uniform SkyUniform {
     SkyUBO skyUBO;
 };
+
+layout(push_constant) uniform Availability { uint transmissionReady; } availability;
 
 void main() {
     ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
@@ -55,15 +57,21 @@ void main() {
     }
     diffRadiance *= diffuseFactor;
     specRadiance *= specularFactor;
-    if (reconstructionGuideValid(imageLoad(transmissionGuideImage, pixel)))
-        specRadiance += REBLUR_BackEnd_UnpackRadianceAndNormHitDist(imageLoad(denoisedTransmissionImage, pixel)).rgb
-            * reconstructionStoredFactor(imageLoad(transmissionMaterialFactorImage, pixel));
+    if (reconstructionGuideValid(imageLoad(transmissionGuideImage, pixel))) {
+        if (availability.transmissionReady != 0u)
+            specRadiance += REBLUR_BackEnd_UnpackRadianceAndNormHitDist(imageLoad(denoisedTransmissionImage, pixel)).rgb
+                * reconstructionStoredFactor(imageLoad(transmissionMaterialFactorImage, pixel));
+        else {
+            vec4 raw = imageLoad(refractionRadianceImage, pixel);
+            if (raw.a > 0.5) specRadiance += max(raw.rgb, vec3(0));
+        }
+    }
 
     vec4 clear = imageLoad(clearRadianceImage, pixel);
     vec3 clearRadiance = clear.rgb * clear.a;
     vec4 emission = imageLoad(baseEmissionImage, pixel);
     vec3 emissionRadiance = emission.rgb * emission.a;
-    vec4 fogData = imageLoad(fogImage, pixel);
+    vec4 fogData = imageLoad(priorityCompositeImage, pixel);
     bool useFogCompose = fogData.a >= 0.0;
     float fogTransmittance = useFogCompose ? clamp(fogData.a, 0.0, 1.0) : 1.0;
     vec3 fogAdditive = useFogCompose ? fogData.rgb : vec3(0.0);

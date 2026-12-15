@@ -6,6 +6,7 @@
 #include "util/ui_primary_visibility.glsl"
 #include "common/query_policy.hpp"
 #include "util/ray_origin.glsl"
+#include "util/opaque_receiver.glsl"
 #define WATER_EXCLUSION_SET 0
 #define WATER_EXCLUSION_BINDING 3
 #include "util/water_clip.glsl"
@@ -78,7 +79,24 @@ void main() {
         | (acceptsUiOwner(0u,1u,primary)?16u:0u)
         | (acceptsUiOwner(2u<<24u,0u,primary)?32u:0u);
     if ((cases[c].w & 0x20000000u) != 0u) {
-        bool valid = queryIncludes(querySelf,queryTransport,true) && !queryIncludes(querySelf,queryDirect,true)
+        // A near, slanted pane in a snapped TLAS. Rounding the new start into
+        // traversal space must leave the surface on either side of the pane.
+        vec3 eyeOffset = vec3(175.08917, 146.74849, 229.22771);
+        vec3 pane = vec3(.034, .041, -.065);
+        vec3 n = normalize(vec3(.85, -.49, .16));
+        vec3 outgoing = (side == 0 ? 1.0 : -1.0) * n;
+        vec3 start = offsetQueryOrigin(pane, n, outgoing, pane + eyeOffset);
+        float separation = dot((eyeOffset + start) - (eyeOffset + pane), outgoing);
+        // The opaque backdrop is 0.0002 beyond the glass. Keep both sides
+        // observable, including a slightly different t from a second BLAS.
+        uint backdrop = side == 0 ? 2u : 4u;
+        vec3 toward = vec3(0, 0, side == 0 ? -1 : 1);
+        float samePlane = uintBitsToFloat(floatBitsToUint(2.0002) + 32u);
+        bool valid = possibleOpaqueReceiver(scene, backdrop, origin, toward, samePlane)
+            && !possibleOpaqueReceiver(scene, backdrop, origin, toward, 2.0)
+            && !possibleOpaqueReceiver(scene, backdrop, origin, toward, 0.0)
+            && queryIncludes(querySelf,queryTransport,true) && !queryIncludes(querySelf,queryDirect,true)
+            && separation > .00004 && separation < .00025
             && queryIncludes(queryReceiveOnly,queryDirect,true) && !queryIncludes(queryReceiveOnly,queryTransport,true)
             && !queryIncludes(queryOverlay,queryDirect,true) && queryIncludes(queryOverlay,queryPriority,true)
             && queryIncludes(queryOverlay,queryTransport,true)

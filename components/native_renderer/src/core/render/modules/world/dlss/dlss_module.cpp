@@ -1,4 +1,6 @@
+#include "core/vulkan/image_sync.hpp"
 #include "core/render/view_frame.hpp"
+#include "core/world_pipeline/scene_service.hpp"
 #include "core/logging.hpp"
 #include "core/world_pipeline/reconstruction_validation_extent.hpp"
 #include "core/render/modules/world/dlss/dlss_module.hpp"
@@ -370,14 +372,8 @@ void DLSSModule::build() {
                                     .build(framework->device());
     }
 
-    auto firstHitDepthShader =
-        vk::Shader::create(framework->device(),
-                           (Renderer::folderPath / "shaders/world/upscaler/upscale_first_hit_depth_comp.spv").string());
-    auto motionShader = vk::Shader::create(
-        framework->device(), (Renderer::folderPath / "shaders/world/upscaler/upscale_motion_vector_comp.spv").string());
-    auto normalRoughnessShader = vk::Shader::create(
-        framework->device(),
-        (Renderer::folderPath / "shaders/world/upscaler/upscale_normal_roughness_comp.spv").string());
+    auto guidesShader = vk::Shader::create(
+        framework->device(), (Renderer::folderPath / "shaders/world/upscaler/upscale_guides_comp.spv").string());
     for (uint32_t i = 0; i < size; i++) {
         motionDescriptorTables_[i] = vk::DescriptorTableBuilder{}
                                          .beginDescriptorLayoutSet()
@@ -426,23 +422,17 @@ void DLSSModule::build() {
                                              .size = sizeof(MotionUpscalePushConstants),
                                          })
                                          .build(framework->device());
+        motionDescriptorTables_[i]->bindImage(firstHitDepthImages_[i], VK_IMAGE_LAYOUT_GENERAL, 0, 0);
+        motionDescriptorTables_[i]->bindImage(upscaledFirstHitDepthImages_[i], VK_IMAGE_LAYOUT_GENERAL, 0, 1);
         motionDescriptorTables_[i]->bindImage(motionVectorImages_[i], VK_IMAGE_LAYOUT_GENERAL, 0, 2);
         motionDescriptorTables_[i]->bindImage(upscaledMotionVectorImages_[i], VK_IMAGE_LAYOUT_GENERAL, 0, 4);
         motionDescriptorTables_[i]->bindImage(normalRoughnessImages_[i], VK_IMAGE_LAYOUT_GENERAL, 0, 5);
         motionDescriptorTables_[i]->bindImage(upscaledNormalRoughnessImages_[i], VK_IMAGE_LAYOUT_GENERAL, 0, 6);
     }
-    firstHitDepthUpscalePipeline_ = vk::ComputePipelineBuilder{}
-                                        .defineShader(firstHitDepthShader)
-                                        .definePipelineLayout(motionDescriptorTables_[0])
-                                        .build(framework->device());
-    motionUpscalePipeline_ = vk::ComputePipelineBuilder{}
-                                 .defineShader(motionShader)
+    guidesUpscalePipeline_ = vk::ComputePipelineBuilder{}
+                                 .defineShader(guidesShader)
                                  .definePipelineLayout(motionDescriptorTables_[0])
                                  .build(framework->device());
-    normalRoughnessUpscalePipeline_ = vk::ComputePipelineBuilder{}
-                                          .defineShader(normalRoughnessShader)
-                                          .definePipelineLayout(motionDescriptorTables_[0])
-                                          .build(framework->device());
 
     contexts_.resize(size);
 
@@ -534,141 +524,34 @@ void DLSSModuleContext::render() {
     if (!module) return;
     const auto dlss = module->acquireDlssView(module->worldPipeline_.lock()->viewForSlot(context->frameIndex));
 
-    auto dispatchUpscaledFirstHitDepth = [&]() {
-        worldCommandBuffer->barriersBufferImage(
-            {}, {{.srcStageMask = VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR |
-                                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-                  .srcAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-                  .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                  .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
-                  .oldLayout = firstHitDepthImage->imageLayout(),
-                  .newLayout = VK_IMAGE_LAYOUT_GENERAL,
-                  .srcQueueFamilyIndex = mainQueueIndex,
-                  .dstQueueFamilyIndex = mainQueueIndex,
-                  .image = firstHitDepthImage,
-                  .subresourceRange = vk::wholeColorSubresourceRange},
-                 {.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-                  .srcAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-                  .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                  .dstAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
-                  .oldLayout = upscaledFirstHitDepthImage->imageLayout(),
-                  .newLayout = VK_IMAGE_LAYOUT_GENERAL,
-                  .srcQueueFamilyIndex = mainQueueIndex,
-                  .dstQueueFamilyIndex = mainQueueIndex,
-                  .image = upscaledFirstHitDepthImage,
-                  .subresourceRange = vk::wholeColorSubresourceRange}});
-
-        firstHitDepthImage->imageLayout() = VK_IMAGE_LAYOUT_GENERAL;
-        upscaledFirstHitDepthImage->imageLayout() = VK_IMAGE_LAYOUT_GENERAL;
-
-        motionDescriptorTable->bindImage(firstHitDepthImage, VK_IMAGE_LAYOUT_GENERAL, 0, 0);
-        motionDescriptorTable->bindImage(upscaledFirstHitDepthImage, VK_IMAGE_LAYOUT_GENERAL, 0, 1);
-
-        MotionUpscalePushConstants pushConstants{
-            static_cast<float>(module->outputWidth_) / static_cast<float>(std::max(1u, module->inputWidth_)),
-            static_cast<float>(module->outputHeight_) / static_cast<float>(std::max(1u, module->inputHeight_)),
+    const auto snapshot =
+        module->worldPipeline_.lock()->contexts().at(context->frameIndex)->sceneForRecording(*context);
+    if (!snapshot) mcvr::failure::invariant("DLSS recording", "Missing current-frame scene snapshot");
+    const auto *worldUBO = static_cast<const vk::Data::WorldUBO *>(snapshot->worldUniform->mappedPtr());
+    auto dispatchUpscaledGuides = [&]() {
+        const std::array inputs{firstHitDepthImage, motionVectorImage, normalRoughnessImage};
+        const std::array outputs{upscaledFirstHitDepthImage, upscaledMotionVectorImage, upscaledNormalRoughnessImage};
+        std::array<vk::CommandBuffer::ImageMemoryBarrier, 6> barriers;
+        for (size_t i = 0; i < inputs.size(); ++i) {
+            barriers[i] = vk::imageBarrierFrom(inputs[i], inputs[i]->imageLayout(), VK_IMAGE_LAYOUT_GENERAL,
+                                               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                                               vk::wholeColorSubresourceRange);
+            barriers[i + inputs.size()] = vk::imageBarrierFrom(
+                outputs[i], outputs[i]->imageLayout(), VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                VK_ACCESS_2_SHADER_WRITE_BIT, vk::wholeColorSubresourceRange);
+        }
+        worldCommandBuffer->barriersBufferImageSpan({}, barriers);
+        for (auto &image : inputs) image->imageLayout() = VK_IMAGE_LAYOUT_GENERAL;
+        for (auto &image : outputs) image->imageLayout() = VK_IMAGE_LAYOUT_GENERAL;
+        const MotionUpscalePushConstants pushConstants{
+            float(module->outputWidth_) / float(std::max(1u, module->inputWidth_)),
+            float(module->outputHeight_) / float(std::max(1u, module->inputHeight_)),
             module->inputWidth_,
             module->inputHeight_,
             module->outputWidth_,
-            module->outputHeight_,
-        };
-
+            module->outputHeight_};
         worldCommandBuffer->bindDescriptorTable(motionDescriptorTable, VK_PIPELINE_BIND_POINT_COMPUTE)
-            ->bindComputePipeline(module->firstHitDepthUpscalePipeline_);
-        vkCmdPushConstants(worldCommandBuffer->vkCommandBuffer(), motionDescriptorTable->vkPipelineLayout(),
-                           VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pushConstants), &pushConstants);
-        vkCmdDispatch(worldCommandBuffer->vkCommandBuffer(), (module->outputWidth_ + 15) / 16,
-                      (module->outputHeight_ + 15) / 16, 1);
-    };
-
-    auto dispatchUpscaledMotion = [&]() {
-        worldCommandBuffer->barriersBufferImage(
-            {}, {{.srcStageMask = VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR |
-                                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-                  .srcAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-                  .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                  .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
-                  .oldLayout = motionVectorImage->imageLayout(),
-                  .newLayout = VK_IMAGE_LAYOUT_GENERAL,
-                  .srcQueueFamilyIndex = mainQueueIndex,
-                  .dstQueueFamilyIndex = mainQueueIndex,
-                  .image = motionVectorImage,
-                  .subresourceRange = vk::wholeColorSubresourceRange},
-                 {.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-                  .srcAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-                  .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                  .dstAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
-                  .oldLayout = upscaledMotionVectorImage->imageLayout(),
-                  .newLayout = VK_IMAGE_LAYOUT_GENERAL,
-                  .srcQueueFamilyIndex = mainQueueIndex,
-                  .dstQueueFamilyIndex = mainQueueIndex,
-                  .image = upscaledMotionVectorImage,
-                  .subresourceRange = vk::wholeColorSubresourceRange}});
-
-        motionVectorImage->imageLayout() = VK_IMAGE_LAYOUT_GENERAL;
-        upscaledMotionVectorImage->imageLayout() = VK_IMAGE_LAYOUT_GENERAL;
-
-        motionDescriptorTable->bindImage(motionVectorImage, VK_IMAGE_LAYOUT_GENERAL, 0, 2);
-        motionDescriptorTable->bindImage(upscaledMotionVectorImage, VK_IMAGE_LAYOUT_GENERAL, 0, 4);
-
-        MotionUpscalePushConstants pushConstants{
-            static_cast<float>(module->outputWidth_) / static_cast<float>(std::max(1u, module->inputWidth_)),
-            static_cast<float>(module->outputHeight_) / static_cast<float>(std::max(1u, module->inputHeight_)),
-            module->inputWidth_,
-            module->inputHeight_,
-            module->outputWidth_,
-            module->outputHeight_,
-        };
-
-        worldCommandBuffer->bindDescriptorTable(motionDescriptorTable, VK_PIPELINE_BIND_POINT_COMPUTE)
-            ->bindComputePipeline(module->motionUpscalePipeline_);
-        vkCmdPushConstants(worldCommandBuffer->vkCommandBuffer(), motionDescriptorTable->vkPipelineLayout(),
-                           VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pushConstants), &pushConstants);
-        vkCmdDispatch(worldCommandBuffer->vkCommandBuffer(), (module->outputWidth_ + 15) / 16,
-                      (module->outputHeight_ + 15) / 16, 1);
-    };
-
-    auto dispatchUpscaledNormalRoughness = [&]() {
-        worldCommandBuffer->barriersBufferImage(
-            {}, {{.srcStageMask = VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR |
-                                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-                  .srcAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-                  .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                  .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
-                  .oldLayout = normalRoughnessImage->imageLayout(),
-                  .newLayout = VK_IMAGE_LAYOUT_GENERAL,
-                  .srcQueueFamilyIndex = mainQueueIndex,
-                  .dstQueueFamilyIndex = mainQueueIndex,
-                  .image = normalRoughnessImage,
-                  .subresourceRange = vk::wholeColorSubresourceRange},
-                 {.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-                  .srcAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-                  .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                  .dstAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
-                  .oldLayout = upscaledNormalRoughnessImage->imageLayout(),
-                  .newLayout = VK_IMAGE_LAYOUT_GENERAL,
-                  .srcQueueFamilyIndex = mainQueueIndex,
-                  .dstQueueFamilyIndex = mainQueueIndex,
-                  .image = upscaledNormalRoughnessImage,
-                  .subresourceRange = vk::wholeColorSubresourceRange}});
-
-        normalRoughnessImage->imageLayout() = VK_IMAGE_LAYOUT_GENERAL;
-        upscaledNormalRoughnessImage->imageLayout() = VK_IMAGE_LAYOUT_GENERAL;
-
-        motionDescriptorTable->bindImage(normalRoughnessImage, VK_IMAGE_LAYOUT_GENERAL, 0, 5);
-        motionDescriptorTable->bindImage(upscaledNormalRoughnessImage, VK_IMAGE_LAYOUT_GENERAL, 0, 6);
-
-        MotionUpscalePushConstants pushConstants{
-            static_cast<float>(module->outputWidth_) / static_cast<float>(std::max(1u, module->inputWidth_)),
-            static_cast<float>(module->outputHeight_) / static_cast<float>(std::max(1u, module->inputHeight_)),
-            module->inputWidth_,
-            module->inputHeight_,
-            module->outputWidth_,
-            module->outputHeight_,
-        };
-
-        worldCommandBuffer->bindDescriptorTable(motionDescriptorTable, VK_PIPELINE_BIND_POINT_COMPUTE)
-            ->bindComputePipeline(module->normalRoughnessUpscalePipeline_);
+            ->bindComputePipeline(module->guidesUpscalePipeline_);
         vkCmdPushConstants(worldCommandBuffer->vkCommandBuffer(), motionDescriptorTable->vkPipelineLayout(),
                            VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pushConstants), &pushConstants);
         vkCmdDispatch(worldCommandBuffer->vkCommandBuffer(), (module->outputWidth_ + 15) / 16,
@@ -677,26 +560,12 @@ void DLSSModuleContext::render() {
 
     auto fallbackBlit = [&]() {
         worldCommandBuffer->barriersBufferImage(
-            {}, {{.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                  .srcAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-                  .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-                  .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT,
-                  .oldLayout = hdrImage->imageLayout(),
-                  .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                  .srcQueueFamilyIndex = mainQueueIndex,
-                  .dstQueueFamilyIndex = mainQueueIndex,
-                  .image = hdrImage,
-                  .subresourceRange = vk::wholeColorSubresourceRange},
-                 {.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                  .srcAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-                  .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-                  .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                  .oldLayout = processedImage->imageLayout(),
-                  .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                  .srcQueueFamilyIndex = mainQueueIndex,
-                  .dstQueueFamilyIndex = mainQueueIndex,
-                  .image = processedImage,
-                  .subresourceRange = vk::wholeColorSubresourceRange}});
+            {}, {vk::imageBarrierFrom(hdrImage, hdrImage->imageLayout(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                      VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
+                                      vk::wholeColorSubresourceRange),
+                 vk::imageBarrierFrom(processedImage, processedImage->imageLayout(),
+                                      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                                      VK_ACCESS_2_TRANSFER_WRITE_BIT, vk::wholeColorSubresourceRange)});
         hdrImage->imageLayout() = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
         processedImage->imageLayout() = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
 
@@ -712,16 +581,8 @@ void DLSSModuleContext::render() {
                        VK_FILTER_LINEAR);
 
         worldCommandBuffer->barriersBufferImage(
-            {}, {{.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-                  .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                  .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                  .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-                  .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                  .newLayout = VK_IMAGE_LAYOUT_GENERAL,
-                  .srcQueueFamilyIndex = mainQueueIndex,
-                  .dstQueueFamilyIndex = mainQueueIndex,
-                  .image = processedImage,
-                  .subresourceRange = vk::wholeColorSubresourceRange}});
+            {}, {vk::imageBarrierFrom(processedImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                                      VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE, vk::wholeColorSubresourceRange)});
         processedImage->imageLayout() = VK_IMAGE_LAYOUT_GENERAL;
         evaluateState.completeFallback();
     };
@@ -733,17 +594,9 @@ void DLSSModuleContext::render() {
             const auto slot = frameworkContext.lock()->frameIndex;
             colorBeforeTransparency = module->colorBeforeTransparencyImages_[slot];
             auto storageBarrier = [](const std::shared_ptr<vk::DeviceLocalImage> &image) {
-                return vk::CommandBuffer::ImageMemoryBarrier{
-                    .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                    .srcAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-                    .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                    .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT,
-                    .oldLayout = image->imageLayout(),
-                    .newLayout = VK_IMAGE_LAYOUT_GENERAL,
-                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                    .image = image,
-                    .subresourceRange = vk::wholeColorSubresourceRange};
+                return vk::imageBarrierFrom(
+                    image, image->imageLayout(), VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                    VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT, vk::wholeColorSubresourceRange);
             };
             auto transparency = module->transparencyImages_[slot];
             worldCommandBuffer->barriersBufferImage(
@@ -759,67 +612,36 @@ void DLSSModuleContext::render() {
             const auto slot = frameworkContext.lock()->frameIndex;
             rrDepth = module->srDepthImages_[slot];
             auto storageBarrier = [](const std::shared_ptr<vk::DeviceLocalImage> &image) {
-                return vk::CommandBuffer::ImageMemoryBarrier{.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                                                             .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
-                                                             .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                                                             .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT |
-                                                                              VK_ACCESS_2_SHADER_WRITE_BIT,
-                                                             .oldLayout = image->imageLayout(),
-                                                             .newLayout = VK_IMAGE_LAYOUT_GENERAL,
-                                                             .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                                                             .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                                                             .image = image,
-                                                             .subresourceRange = vk::wholeColorSubresourceRange};
+                return vk::imageBarrierFrom(
+                    image, image->imageLayout(), VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                    VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT, vk::wholeColorSubresourceRange);
             };
             worldCommandBuffer->barriersBufferImage({}, {storageBarrier(linearDepthImage), storageBarrier(rrDepth)});
             linearDepthImage->imageLayout() = rrDepth->imageLayout() = VK_IMAGE_LAYOUT_GENERAL;
             auto table = module->srDepthTables_[slot];
             worldCommandBuffer->bindDescriptorTable(table, VK_PIPELINE_BIND_POINT_COMPUTE)
                 ->bindComputePipeline(module->srDepthPipeline_);
-            const auto *ubo =
-                static_cast<vk::Data::WorldUBO *>(Renderer::instance().buffers()->worldUniformBuffer()->mappedPtr());
-            const auto &p = ubo->cameraProjMat;
+            const auto &p = worldUBO->cameraProjMat;
             const glm::vec4 coefficients(p[2][2], p[3][2], p[2][3], p[3][3]);
             vkCmdPushConstants(worldCommandBuffer->vkCommandBuffer(), table->vkPipelineLayout(),
                                VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(coefficients), &coefficients);
             vkCmdDispatch(worldCommandBuffer->vkCommandBuffer(), (module->inputWidth_ + 15) / 16,
                           (module->inputHeight_ + 15) / 16, 1);
         }
-        auto sampledInputBarrier = [mainQueueIndex](const std::shared_ptr<vk::DeviceLocalImage> &image) {
-            return vk::CommandBuffer::ImageMemoryBarrier{
-                .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
-                .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-                .oldLayout = image->imageLayout(),
-                .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                .srcQueueFamilyIndex = mainQueueIndex,
-                .dstQueueFamilyIndex = mainQueueIndex,
-                .image = image,
-                .subresourceRange = vk::wholeColorSubresourceRange,
-            };
+        auto sampledInputBarrier = [](const std::shared_ptr<vk::DeviceLocalImage> &image) {
+            return vk::imageBarrierFrom(image, image->imageLayout(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                                        vk::wholeColorSubresourceRange);
         };
 
         worldCommandBuffer->barriersBufferImage(
-            {}, {sampledInputBarrier(hdrImage),
-                 sampledInputBarrier(diffuseAlbedoImage),
-                 sampledInputBarrier(specularAlbedoImage),
-                 sampledInputBarrier(normalRoughnessImage),
-                 sampledInputBarrier(motionVectorImage),
-                 sampledInputBarrier(rrDepth),
+            {}, {sampledInputBarrier(hdrImage), sampledInputBarrier(diffuseAlbedoImage),
+                 sampledInputBarrier(specularAlbedoImage), sampledInputBarrier(normalRoughnessImage),
+                 sampledInputBarrier(motionVectorImage), sampledInputBarrier(rrDepth),
                  sampledInputBarrier(specularHitDepthImage),
-                 {
-                     .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                     .srcAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-                     .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                     .dstAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
-                     .oldLayout = processedImage->imageLayout(),
-                     .newLayout = VK_IMAGE_LAYOUT_GENERAL,
-                     .srcQueueFamilyIndex = mainQueueIndex,
-                     .dstQueueFamilyIndex = mainQueueIndex,
-                     .image = processedImage,
-                     .subresourceRange = vk::wholeColorSubresourceRange,
-                 }});
+                 vk::imageBarrierFrom(processedImage, processedImage->imageLayout(), VK_IMAGE_LAYOUT_GENERAL,
+                                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                                      vk::wholeColorSubresourceRange)});
         hdrImage->imageLayout() = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         diffuseAlbedoImage->imageLayout() = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         specularAlbedoImage->imageLayout() = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -843,8 +665,6 @@ void DLSSModuleContext::render() {
         dlss->setResource(DlssRR::RESOURCE_LINEARDEPTH, rrDepth);
         dlss->setResource(DlssRR::RESOURCE_SPECULAR_HITDISTANCE, specularHitDepthImage);
 
-        auto worldUBOBuffer = Renderer::instance().buffers()->worldUniformBuffer();
-        auto worldUBO = static_cast<vk::Data::WorldUBO *>(worldUBOBuffer->mappedPtr());
         if (worldUBO != nullptr) {
             const mcvr::view::Frame viewFrame{context->frameIndex,
                                               module->worldPipeline_.lock()->viewForSlot(context->frameIndex),
@@ -900,7 +720,5 @@ void DLSSModuleContext::render() {
         throw std::runtime_error("DLSS output was not produced for the current frame");
     }
 
-    dispatchUpscaledFirstHitDepth();
-    dispatchUpscaledMotion();
-    dispatchUpscaledNormalRoughness();
+    dispatchUpscaledGuides();
 }

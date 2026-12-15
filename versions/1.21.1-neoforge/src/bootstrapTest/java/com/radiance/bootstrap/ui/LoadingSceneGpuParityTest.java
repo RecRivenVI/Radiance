@@ -40,7 +40,7 @@ class LoadingSceneGpuParityTest {
                                 System.getenv()
                                         .getOrDefault(
                                                 "RADIANCE_PARITY_OUTPUT",
-                                                "D:/Workspaces/Artifacts/Radiance-SPI-Loading-20260914/parity"))
+                                                "build/test-artifacts/bootstrap/parity"))
                         .toAbsolutePath()
                         .normalize();
         boolean includeMojang = !"false".equalsIgnoreCase(System.getenv("RADIANCE_PARITY_MOJANG"));

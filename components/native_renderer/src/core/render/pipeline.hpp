@@ -75,6 +75,7 @@ class WorldPipeline : public SharedObject<WorldPipeline> {
               VkExtent2D renderExtent = {},
               std::shared_ptr<mcvr::world::SceneService> reusableScene = nullptr);
 
+    bool needsNamedTraversal = false;
     std::vector<std::shared_ptr<WorldModule>> &worldModules();
     std::vector<std::shared_ptr<WorldPipelineContext>> &contexts();
     static std::filesystem::path builtInShader(const std::filesystem::path &path);
@@ -155,7 +156,7 @@ class Pipeline : public SharedObject<Pipeline> {
     ~Pipeline();
 
     void init(std::shared_ptr<Framework> framework);
-    void buildWorldPipelineBlueprint(WorldPipelineBuildParams *params);
+    bool buildWorldPipelineBlueprint(WorldPipelineBuildParams *params, bool runtimeOnly = false);
     void recreate(std::shared_ptr<Framework> framework, bool resizeTargets, bool rebuildWorld, bool deferWorld = false);
     void activatePreparedWorld(std::shared_ptr<Framework> framework, std::shared_ptr<WorldPipeline> prepared);
     void close();

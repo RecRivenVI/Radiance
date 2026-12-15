@@ -188,22 +188,25 @@ Java_com_radiance_client_proxy_vulkan_TextureProxy_isFramebufferTexture(JNIEnv *
 
 JNIEXPORT void JNICALL Java_com_radiance_client_proxy_vulkan_TextureProxy_uploadEmissionTileNative(
     JNIEnv *env, jclass, jint textureId, jlong tileKey, jlong cellsPtr, jint cellCount) {
-    jni::invokeVoid(env, "JNI com.radiance.client.proxy.vulkan.TextureProxy.uploadEmissionTileNative", [&] {
-        auto textures = Renderer::instance().textures();
-        if (textures == nullptr) return;
-        auto emission = textures->emission();
-        if (emission == nullptr) return;
-
-        emission->updateTile(static_cast<uint32_t>(textureId), static_cast<uint64_t>(tileKey),
-                             reinterpret_cast<const EmissionCellUpload *>(cellsPtr), cellCount);
-    });
-}
-
-JNIEXPORT void JNICALL Java_com_radiance_client_proxy_vulkan_TextureProxy_performQueuedUpload(JNIEnv *env, jclass) {
-    jni::invokeVoid(env, "Upload Vulkan textures", [&] {
-        auto textures = Renderer::instance().textures();
-        if (textures == nullptr) return;
-        textures->performQueuedUpload();
-    });
+    constexpr const char *operation = "Update texture emission tile";
+    jni::invokeVoid(
+        env, operation,
+        [&] {
+            // The CPU light index locks its own tiles. Publish before section capture and
+            // before Java releases the cells, even when the pixel upload is deferred.
+            auto update = [&](Textures &textures) {
+                if (auto emission = textures.emission()) {
+                    emission->updateTile(static_cast<uint32_t>(textureId), static_cast<uint64_t>(tileKey),
+                                         reinterpret_cast<const EmissionCellUpload *>(cellsPtr), cellCount);
+                }
+            };
+            auto framework = Renderer::instance().framework();
+            if (auto frame = framework ? framework->deferredTextureContext() : nullptr) {
+                if (auto textures = Renderer::instance().textures(frame.get())) update(*textures);
+                return;
+            }
+            applyTextureInput(operation, update);
+        },
+        jni::BoundaryPolicy::producerOverlay);
 }
 }

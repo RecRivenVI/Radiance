@@ -328,9 +328,26 @@ namespace Data {
         T_VEC4 cameraFireUV;
         // x=alpha, y=scene-linear emission scale, z/w reserved.
         T_VEC4 cameraFireParams;
+        // Native-only GPU suffix; the Java wire prefix remains unchanged.
+        T_VEC4 sceneCameraOffset;
+        T_VEC4 sceneReserved;
     };
+#ifndef __cplusplus
+    vec3 sceneTracePosition(vec3 position, WorldUBO camera) {
+        return position + camera.sceneCameraOffset.xyz;
+    }
+    vec3 sceneCameraPosition(vec3 position, WorldUBO camera) {
+        return position - camera.sceneCameraOffset.xyz;
+    }
+    mat4x3 sceneCameraPose(mat4x3 pose, WorldUBO camera) {
+        pose[3] -= camera.sceneCameraOffset.xyz;
+        return pose;
+    }
+#endif
 #ifdef __cplusplus
-    static_assert(sizeof(WorldUBO) == 704, "WorldUBO layout must match BufferProxy serialization");
+    static_assert(offsetof(WorldUBO, sceneCameraOffset) == mcvr::abi::WORLD_UNIFORM_WIRE_BYTES,
+                  "WorldUBO Java wire prefix must remain stable");
+    static_assert(sizeof(WorldUBO) == mcvr::abi::WORLD_UNIFORM_BYTES, "WorldUBO GPU suffix layout");
     static_assert(offsetof(WorldUBO, samplingFrameIndex) == offsetof(WorldUBO, cameraPos) + 24);
     static_assert(offsetof(WorldUBO, chunkGridInfo) == offsetof(WorldUBO, cameraPos) + 32);
 #endif

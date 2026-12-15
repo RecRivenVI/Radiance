@@ -1,11 +1,42 @@
 #include "core/world_pipeline/world_options.hpp"
+#include "core/render/pipeline_settings.hpp"
 #include "core/render/modules/world/shader_pack/shader_pack.hpp"
 
 #include <cassert>
 #include <filesystem>
 #include <iostream>
 
+static void runtimeChanges() {
+    using namespace mcvr::world;
+    const std::vector<std::string> modules{"render_pipeline.module.tone_mapping.name",
+                                           "render_pipeline.module.fsr_upscaler.name"};
+    const ParameterLists original{{"render_pipeline.module.tone_mapping.attribute.saturation", "1"},
+                                  {"render_pipeline.module.fsr_upscaler.attribute.sharpness", "0.7",
+                                   "render_pipeline.module.fsr_upscaler.attribute.quality_mode", "quality"}};
+    auto edited = original;
+    assert(runtimeEdits(modules, original, edited)->empty());
+    edited[0][1] = "0";
+    edited[1][1] = "0.2";
+    auto patch = runtimeEdits(modules, original, edited);
+    assert(patch && patch->size() == 2 && patch->at(1).index == 1);
+    assert(patch->at(1).pairs.size() == 2 && patch->at(1).pairs[1] == "0.2");
+    edited[1][3] = "performance";
+    assert(!runtimeEdits(modules, original, edited));
+    edited[1][3] = "quality";
+    edited[1][1] = "nan";
+    assert(!runtimeEdits(modules, original, edited));
+    edited[1][1] = "0.2";
+    edited[1][0] = edited[0][0];
+    assert(!runtimeEdits(modules, original, edited));
+    assert(!runtimeEdits(modules, original, {}));
+    assert(!runtimeSetting(modules[1], edited[0][0], "1"));
+    assert(!runtimeSetting(modules[0], "render_pipeline.module.tone_mapping.attribute.unknown", "1"));
+    assert(runtimeSetting("render_pipeline.module.xess_sr.name",
+                          "render_pipeline.module.xess_sr.attribute.pre_exposure", "0.75"));
+}
+
 int main() {
+    runtimeChanges();
     const std::filesystem::path packDir(MCVR_DEFAULT_PACK_DIR);
     assert(std::filesystem::is_directory(packDir));
 
@@ -65,6 +96,25 @@ int main() {
     assert(tempOptions.shaderDefinitions.at("RADIANCE_TRANSMISSION_LIMIT") == "16");
     assert(tempOptions.shaderDefinitions.at("RADIANCE_REFLECTION_LIMIT") == "4");
     assert(!tempOptions.shaderDefinitions.contains("RADIANCE_PHYSICAL_REFRACTION_LIMIT"));
+    const auto guidesDisabled = mcvr::world::BuiltInWorldOptions::fromPackPath(
+        packDir,
+        {
+            "render_pipeline.module.ray_tracing.attribute.optical_guides",
+            "render_pipeline.false",
+        },
+        "en_us");
+    assert(!guidesDisabled.opticalGuides);
+    assert(!guidesDisabled.stagedOpticalGuidesActive());
+    assert(guidesDisabled.shaderDefinitions.at("VPT_RECONSTRUCTION_GUIDES") == "0");
+    const auto stagedDisabled = mcvr::world::BuiltInWorldOptions::fromPackPath(
+        packDir,
+        {
+            "render_pipeline.module.ray_tracing.attribute.staged_optical_guides",
+            "render_pipeline.false",
+        },
+        "en_us");
+    assert(stagedDisabled.opticalGuides);
+    assert(!stagedDisabled.stagedOpticalGuidesActive());
     assert(ExpressionEvaluator::evaluationCount() == 0);
     return 0;
 }

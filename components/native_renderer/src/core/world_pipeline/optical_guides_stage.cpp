@@ -147,8 +147,7 @@ void OpticalGuidesStage::record(const StageFrameContext &frame,
         GpuStageScope gpuScope(frame, name);
         mcvr::profile::Scope profile("pt.pass-raytrace");
         const uint32_t f = frame.frameIndex;
-        scene->setupHitGroupSbt(pass.hitGroupNameToIndex, pass.fallbackHitGroupIndex, pass.shadowHitGroupIndex,
-                                pass.hitGroupLayouts.at(f), frame.commandBuffer, nullptr, pass.sbts.at(f), name);
+        scene->observeStaticHitSbt();
 
         const auto reads = {WorldResourceId::TransLut,           WorldResourceId::SkyCube,
                             WorldResourceId::CloudBasicNoise,    WorldResourceId::CloudDetailNoise,
@@ -194,11 +193,7 @@ void OpticalGuidesStage::record(const StageFrameContext &frame,
     if (coveragePass_.pipeline) trace(coveragePass_, "coverage_background", 1);
 }
 
-void OpticalGuidesStage::releaseWorldScene() {
-    for (auto &layout : guidesPass_.hitGroupLayouts) { layout.reset(); }
-    for (auto &layout : coverageSurfacePass_.hitGroupLayouts) { layout.reset(); }
-    for (auto &layout : coveragePass_.hitGroupLayouts) { layout.reset(); }
-}
+void OpticalGuidesStage::releaseWorldScene() {}
 
 void OpticalGuidesStage::preClose() {
     guidesPass_ = {};

@@ -4,6 +4,7 @@
 #include <chrono>
 #include <thread>
 #include <stdexcept>
+#include <type_traits>
 
 #define REQUIRE(value)                                                                                                 \
     do {                                                                                                               \
@@ -38,22 +39,21 @@ void checkIncrementalDirectory() {
     };
     auto keep = [](const auto &) {};
     auto phase = [](const char *) {};
-    auto patch = [&](std::span<const Filter> rows, std::span<const Publication::Range> ranges, const auto &old,
-                     const auto &reusable) {
+    auto patch = [&](std::span<const Filter> rows, const auto &reusable, std::span<const Publication::Range> copies) {
         auto next = reusable ? reusable : std::make_shared<Buffer>();
-        next->bytes.resize(rows.size_bytes());
-        if (old) std::copy_n(old->bytes.begin(), std::min(old->size(), next->size()), next->bytes.begin());
         auto bytes = std::as_bytes(rows);
-        for (auto [first, last] : ranges) {
-            first *= sizeof(Filter);
-            last *= sizeof(Filter);
-            std::copy(bytes.begin() + first, bytes.begin() + last, next->bytes.begin() + first);
+        next->bytes.resize(std::max(next->bytes.size(), bytes.size()));
+        uint64_t submitted = 0;
+        for (const auto &copy : copies) {
+            const auto offset = copy.start * sizeof(Filter), size = (copy.end - copy.start) * sizeof(Filter);
+            std::memcpy(next->bytes.data() + offset, bytes.data() + offset, size);
+            submitted += size;
         }
-        return next;
+        return Publication::DirectoryTransfer{next, submitted, 0};
     };
     auto run = [&](uint32_t count, int first, int second, int unknown = -1) {
         auto populate = [&](Publication &p, std::string_view mode) {
-            p.begin(mode);
+            p.begin(true);
             auto add = [&](uint64_t owner, const auto &source, double x, int base) {
                 if (base < 0) return;
                 const auto pose = glm::translate(glm::dmat4(1), glm::dvec3(x, 0, 0));
@@ -70,7 +70,7 @@ void checkIncrementalDirectory() {
         populate(directory, "verify");
         populate(full, "0");
         const auto bytes = std::as_bytes(std::span(directory.directory));
-        REQUIRE(full.directoryBuffer->size() == bytes.size());
+        REQUIRE(full.directory.size() == count);
         REQUIRE(std::equal(bytes.begin(), bytes.end(), full.directoryBuffer->bytes.begin()));
     };
     run(256, 100, 102);
@@ -78,8 +78,10 @@ void checkIncrementalDirectory() {
     run(256, 100, 102);
     REQUIRE(directory.directoryRows == 0);
     run(256, 102, 100);
-    REQUIRE(directory.directoryRows == 2);
-    REQUIRE(directory.uploadedBytes == 48 && directory.copiedBytes == 254 * sizeof(Filter));
+    // Swapping equal proof rows produces no device copy, despite logical source changes.
+    REQUIRE(directory.directoryRows == 0);
+    REQUIRE(directory.uploadedBytes == 0 && directory.copiedBytes == 0);
+    REQUIRE(directory.transportBytes == directory.uploadedBytes);
     run(256, 102, 100, 1);
     REQUIRE(directory.directory[102].flags == MEDIUM_FILTER_UNCERTAIN);
     run(256, 102, 100);
@@ -93,8 +95,8 @@ void checkIncrementalDirectory() {
     auto staticOwner = std::make_shared<const int>(1);
     size_t calls = 0;
     const auto staticFrame = [&](const auto &owner, uint32_t base, uint64_t key) {
-        directory.begin("verify");
-        full.begin("0");
+        directory.begin(true);
+        full.begin(true);
         for (auto *p : {&directory, &full}) {
             if (owner)
                 p->staticSources(owner, base, [&](auto add) {
@@ -103,7 +105,8 @@ void checkIncrementalDirectory() {
                 });
             p->publish(128, upload, keep, patch, phase);
         }
-        REQUIRE(std::equal(directory.directoryBuffer->bytes.begin(), directory.directoryBuffer->bytes.end(),
+        REQUIRE(std::equal(directory.directoryBuffer->bytes.begin(),
+                           directory.directoryBuffer->bytes.begin() + 128 * sizeof(Filter),
                            full.directoryBuffer->bytes.begin()));
     };
     staticFrame(staticOwner, 10, 1);
@@ -111,6 +114,7 @@ void checkIncrementalDirectory() {
     REQUIRE(directory.scene.lifetimeVisits == 0 && directory.directoryRows == 0 && calls == 1);
     staticFrame(staticOwner, 11, 1);
     REQUIRE(directory.scene.lifetimeVisits == 0 && directory.directoryRows == 2 && calls == 1);
+    REQUIRE(directory.uploadedBytes == 2 * sizeof(Filter) && directory.copiedBytes == 0);
     staticFrame(std::make_shared<const int>(2), 11, 2);
     REQUIRE(directory.scene.lifetimeVisits == 1 && calls == 2);
     staticFrame(std::shared_ptr<const int>{}, 11, 2);
@@ -121,8 +125,8 @@ void checkIncrementalDirectory() {
         auto first = std::make_shared<const int>(1), second = std::make_shared<const int>(2);
         size_t populated = 0;
         const auto frame = [&](bool includeFirst, uint32_t base) {
-            pages.begin("verify");
-            reference.begin("0");
+            pages.begin(true);
+            reference.begin(true);
             const auto add = [&](const auto &owner, uint32_t offset) {
                 const auto pose = glm::translate(glm::dmat4(1), glm::dvec3(*owner * 8, 0, 0));
                 pages.staticSources(owner, base + offset, [&](auto remember) {
@@ -155,7 +159,7 @@ void checkIncrementalDirectory() {
     withReceiver->opaqueReceiverHints = {{1u}};
     withReceiver->internal.push_back({0, 0, 0, 0});
     const glm::dmat4 identity(1);
-    directory.begin("verify");
+    directory.begin(true);
     directory.scene.add({4, 5, 0}, withReceiver, identity, identity, 0, true, 3, 1);
     directory.scene.add({4, 6, 0}, unbounded, identity, identity, 0, true, 4, 1);
     directory.publish(128, upload, keep, patch, phase);
@@ -186,7 +190,7 @@ void checkSharedDirectory() {
     auto upload = [](std::span<const std::byte> bytes) {
         return std::make_shared<Buffer>(Buffer{{bytes.begin(), bytes.end()}});
     };
-    auto patch = [&](std::span<const Filter> rows, auto, const auto &, const auto &reusable) {
+    auto patch = [&](std::span<const Filter> rows, const auto &reusable, std::span<const Publication::Range> copies) {
         ++uploads;
         auto buffer = reusable;
         if (!buffer) {
@@ -194,13 +198,19 @@ void checkSharedDirectory() {
             buffer = std::make_shared<Buffer>();
         }
         auto bytes = std::as_bytes(rows);
-        buffer->bytes.assign(bytes.begin(), bytes.end());
-        return buffer;
+        buffer->bytes.resize(std::max(buffer->bytes.size(), bytes.size()));
+        uint64_t submitted = 0;
+        for (const auto &copy : copies) {
+            const auto offset = copy.start * sizeof(Filter), size = (copy.end - copy.start) * sizeof(Filter);
+            std::memcpy(buffer->bytes.data() + offset, bytes.data() + offset, size);
+            submitted += size;
+        }
+        return Publication::DirectoryTransfer{buffer, submitted, 0};
     };
     auto keep = [](const auto &) {};
     auto phase = [](const char *) {};
     const auto publish = [&](uint32_t base) {
-        publication.begin("0");
+        publication.begin(true);
         publication.scene.add({0, 1, 0}, mesh, glm::dmat4(1), glm::dmat4(1), 0, true, base, 1);
         publication.publish(128, upload, keep, patch, phase);
     };
@@ -208,7 +218,8 @@ void checkSharedDirectory() {
         const auto slot = frame % frames.size();
         frames[slot].reset();
         publish(1 + uint32_t(frame % 100));
-        REQUIRE(publication.transportBytes == 128 * sizeof(Filter));
+        REQUIRE(publication.transportBytes == (frame < 3 ? 128 : 2) * sizeof(Filter));
+        if (frame >= 3) REQUIRE(publication.comparedRows < 20);
         for (size_t other = 0; other < frames.size(); ++other)
             if (frames[other]) REQUIRE(frames[other]->bytes == recorded[other]);
         frames[slot] = publication.directoryBuffer;
@@ -219,6 +230,121 @@ void checkSharedDirectory() {
         REQUIRE(publication.directoryBuffer == frames[slot]);
     }
     REQUIRE(allocations <= frames.size());
+}
+
+void checkRetiredDirectoryIntervals() {
+    struct Buffer {
+        std::vector<std::byte> bytes;
+        uint64_t bufferAddress() const {
+            return reinterpret_cast<uintptr_t>(bytes.data());
+        }
+        size_t size() const {
+            return bytes.size();
+        }
+    };
+    using Publication = ContactPublication<Buffer>;
+    Publication publication(3);
+    auto mesh = triangle();
+    constexpr uint32_t count = 32768;
+    std::array<std::shared_ptr<Buffer>, 3> frames;
+    std::array<std::vector<std::byte>, 3> recorded;
+    auto upload = [](std::span<const std::byte> bytes) {
+        return std::make_shared<Buffer>(Buffer{{bytes.begin(), bytes.end()}});
+    };
+    auto patch = [](std::span<const Filter> rows, const auto &reusable, std::span<const Publication::Range> copies) {
+        auto result = reusable ? reusable : std::make_shared<Buffer>();
+        uint64_t expected = 0, submitted = 0;
+        if (reusable) {
+            for (size_t row = 0; row < rows.size(); ++row)
+                if (std::memcmp(result->bytes.data() + row * sizeof(Filter), &rows[row], sizeof(Filter)))
+                    expected += sizeof(Filter);
+        } else
+            expected = rows.size_bytes();
+        result->bytes.resize(rows.size_bytes());
+        for (const auto &copy : copies) {
+            const auto bytes = (copy.end - copy.start) * sizeof(Filter);
+            std::memcpy(result->bytes.data() + copy.start * sizeof(Filter), rows.data() + copy.start, bytes);
+            submitted += bytes;
+        }
+        REQUIRE(submitted == expected);
+        REQUIRE(std::memcmp(result->bytes.data(), rows.data(), rows.size_bytes()) == 0);
+        return Publication::DirectoryTransfer{result, submitted, 0};
+    };
+    const std::array<uint32_t, 12> bases{0, 4096, 8192, 0, 6144, 2048, 0, 8192, 4096, 0, 2048, 6144};
+    for (size_t frame = 0; frame < bases.size(); ++frame) {
+        const auto slot = frame % frames.size();
+        frames[slot].reset();
+        publication.begin(true);
+        publication.scene.add({0, 1, 0}, mesh, glm::dmat4(1), glm::dmat4(1), 0, true, bases[frame], count / 2);
+        const auto rows = frame == 4 || frame == 5 || frame == 8 ? count * 2 : count;
+        publication.publish(rows, upload, [](const auto &) {}, patch, [](const char *) {});
+        REQUIRE(publication.priorRangeViews <= 16);
+        if (frame == 3) REQUIRE(publication.uploadedBytes == 0);
+        for (size_t other = 0; other < frames.size(); ++other)
+            if (frames[other]) REQUIRE(frames[other]->bytes == recorded[other]);
+        frames[slot] = publication.directoryBuffer;
+        recorded[slot] = frames[slot]->bytes;
+    }
+}
+
+void checkSparseTransportAndProofLifetime() {
+    struct Buffer {
+        std::vector<std::byte> bytes;
+        uint64_t bufferAddress() const {
+            return reinterpret_cast<uintptr_t>(bytes.data());
+        }
+        size_t size() const {
+            return bytes.size();
+        }
+    };
+    using Publication = ContactPublication<Buffer>;
+    using Snapshot = std::vector<std::shared_ptr<Buffer>>;
+    Publication publication;
+    auto mesh = triangle();
+    mesh->internal.push_back({0, 0, 0, 0});
+    std::shared_ptr<const Snapshot> snapshot, previous;
+    size_t snapshotCalls = 0;
+    auto upload = [](std::span<const std::byte> bytes) {
+        return std::make_shared<Buffer>(Buffer{{bytes.begin(), bytes.end()}});
+    };
+    auto keep = [&](const auto &owner) {
+        if constexpr (std::is_same_v<std::remove_cvref_t<decltype(owner)>, std::shared_ptr<const Snapshot>>) {
+            snapshot = owner;
+            ++snapshotCalls;
+        }
+    };
+    auto patch = [](std::span<const Filter> rows, const auto &reusable, std::span<const Publication::Range> copies) {
+        auto result = reusable ? reusable : std::make_shared<Buffer>();
+        result->bytes.resize(std::max(result->bytes.size(), rows.size_bytes()));
+        uint64_t uploaded = 0;
+        for (const auto &copy : copies) {
+            const auto bytes = (copy.end - copy.start) * sizeof(Filter);
+            std::memcpy(result->bytes.data() + copy.start * sizeof(Filter), rows.data() + copy.start, bytes);
+            uploaded += bytes;
+        }
+        return Publication::DirectoryTransfer{result, uploaded, 0};
+    };
+    const auto frame = [&](int base) {
+        publication.begin();
+        if (base >= 0) publication.scene.add({0, 1, 0}, mesh, glm::dmat4(1), glm::dmat4(1), 0, true, uint32_t(base), 1);
+        snapshotCalls = 0;
+        publication.publish(131072, upload, keep, patch, [](const char *) {});
+        REQUIRE(snapshotCalls == 1);
+        const auto bytes = std::as_bytes(std::span(publication.directory));
+        REQUIRE(std::equal(bytes.begin(), bytes.end(), publication.directoryBuffer->bytes.begin()));
+    };
+    frame(100);
+    REQUIRE(snapshot && !snapshot->empty());
+    previous = snapshot;
+    const std::weak_ptr<Buffer> proof = previous->front();
+    frame(100);
+    REQUIRE(publication.comparedRows == 0 && publication.uploadedBytes == 0 && snapshot == previous);
+    frame(101);
+    REQUIRE(publication.comparedRows <= 8 && publication.uploadedBytes == 2 * sizeof(Filter));
+    frame(-1);
+    REQUIRE(snapshot->empty() && !proof.expired());
+    previous.reset();
+    REQUIRE(proof.expired());
 }
 
 void checkOpaqueReceiverHints() {
@@ -253,6 +379,8 @@ void checkOpaqueReceiverHints() {
 int main() {
     checkIncrementalDirectory();
     checkSharedDirectory();
+    checkRetiredDirectoryIntervals();
+    checkSparseTransportAndProofLifetime();
     checkOpaqueReceiverHints();
     auto a = triangle(), b = triangle();
     REQUIRE(contacts(*a, *b, glm::dmat4(1)).size() == 1);

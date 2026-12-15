@@ -42,6 +42,8 @@
  */
 
 #include "dlss_wrapper.hpp"
+#include "core/diagnostics/device_loss_trace.hpp"
+#include "core/vulkan/image_access.hpp"
 #include "core/render/renderer.hpp"
 #include "core/render/view_frame.hpp"
 #include "core/vulkan/all_core_vulkan.hpp"
@@ -306,6 +308,10 @@ NVSDK_NGX_Result DlssRR::denoise(std::shared_ptr<vk::CommandBuffer> cmd,
             i != RESOURCE_LINEARDEPTH)
             continue;
         auto &image = *m_images[i];
+        if (mcvr::diagnostics::device_loss::enabled() && m_lastFrame == UINT32_MAX)
+            mcvr::log::info("DlssWrapper") << "reconstruction public resource viewport=" << m_viewport << " index=" << i
+                                           << " image=0x" << std::hex << uint64_t(image.vkImage()) << std::dec
+                                           << " extent=" << image.width() << 'x' << image.height() << std::endl;
         auto &r = resources[i];
         r = sl::Resource(sl::ResourceType::eTex2d, (void *)image.vkImage(), nullptr, (void *)image.vkImageView(),
                          image.imageLayout());
@@ -325,6 +331,14 @@ NVSDK_NGX_Result DlssRR::denoise(std::shared_ptr<vk::CommandBuffer> cmd,
     const sl::BaseStructure *inputs[]{&viewport};
     const auto evaluateResult = sl.slEvaluateFeature(m_rayReconstruction ? sl::kFeatureDLSS_RR : sl::kFeatureDLSS,
                                                      *token, inputs, 1, (sl::CommandBuffer *)cmd->vkCommandBuffer());
+    for (unsigned i = 0; i < RESOURCE_NUM; ++i) {
+        if (!m_images[i]) continue;
+        if (!m_rayReconstruction && i != RESOURCE_COLOR_IN && i != RESOURCE_COLOR_OUT && i != RESOURCE_MOTIONVECTOR &&
+            i != RESOURCE_LINEARDEPTH)
+            continue;
+        auto &image = *m_images[i];
+        image.noteAccess(vk::externalComputeAccess(image.imageLayout()));
+    }
     if (!mcvr::streamlineEvaluationCompleted(evaluateResult))
         return recordFailure("reconstruction evaluate", evaluateResult, uint32_t(*token));
     // The SDK already logs its budget warning. Retain successful output/history

@@ -4,6 +4,34 @@ else()
     add_compile_options(-UNDEBUG)
 endif()
 
+add_executable(mcvr_staging_ring_ranges_test staging_ring_ranges_test.cpp)
+target_compile_features(mcvr_staging_ring_ranges_test PRIVATE cxx_std_23)
+target_include_directories(mcvr_staging_ring_ranges_test PRIVATE "${PROJECT_SOURCE_DIR}/src")
+add_test(NAME mcvr.staging-ring-ranges COMMAND mcvr_staging_ring_ranges_test)
+add_executable(mcvr_primary_relocations_test primary_relocations_test.cpp)
+target_compile_features(mcvr_primary_relocations_test PRIVATE cxx_std_23)
+target_include_directories(mcvr_primary_relocations_test PRIVATE "${PROJECT_SOURCE_DIR}/src")
+add_test(NAME mcvr.primary-relocations COMMAND mcvr_primary_relocations_test)
+add_executable(mcvr_spaces_snapshot_test spaces_snapshot_test.cpp)
+target_compile_features(mcvr_spaces_snapshot_test PRIVATE cxx_std_23)
+target_include_directories(mcvr_spaces_snapshot_test PRIVATE "${PROJECT_SOURCE_DIR}/src" "${GLM_INCLUDE_DIR}")
+add_test(NAME mcvr.spaces-snapshot COMMAND mcvr_spaces_snapshot_test)
+add_executable(mcvr_partitioned_scene_layout_test partitioned_scene_layout_test.cpp)
+target_compile_features(mcvr_partitioned_scene_layout_test PRIVATE cxx_std_23)
+target_include_directories(mcvr_partitioned_scene_layout_test PRIVATE "${PROJECT_SOURCE_DIR}/src" "${GLM_INCLUDE_DIR}")
+add_test(NAME mcvr.partitioned-scene-layout COMMAND mcvr_partitioned_scene_layout_test)
+
+add_executable(mcvr_replay_hit_partitions_test replay_hit_partitions_test.cpp)
+target_compile_features(mcvr_replay_hit_partitions_test PRIVATE cxx_std_23)
+target_include_directories(mcvr_replay_hit_partitions_test PRIVATE "${PROJECT_SOURCE_DIR}/src")
+target_link_libraries(mcvr_replay_hit_partitions_test PRIVATE nlohmann_json::nlohmann_json)
+add_test(NAME mcvr.replay-hit-partitions COMMAND mcvr_replay_hit_partitions_test)
+
+add_executable(mcvr_model_partitions_test model_partitions_test.cpp)
+target_compile_features(mcvr_model_partitions_test PRIVATE cxx_std_23)
+target_include_directories(mcvr_model_partitions_test PRIVATE "${PROJECT_SOURCE_DIR}/src")
+add_test(NAME mcvr.model-partitions COMMAND mcvr_model_partitions_test)
+
 add_executable(mcvr_contract_test contract_test.cpp)
 add_executable(mcvr_display_profile_test display_profile_test.cpp)
 target_compile_features(mcvr_display_profile_test PRIVATE cxx_std_23)
@@ -27,6 +55,11 @@ target_compile_features(mcvr_overlay_buffer_reuse_test PRIVATE cxx_std_23)
 target_include_directories(mcvr_overlay_buffer_reuse_test PRIVATE "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(mcvr_overlay_buffer_reuse_test PRIVATE Vulkan::Vulkan)
 add_test(NAME mcvr.overlay-buffer-reuse COMMAND mcvr_overlay_buffer_reuse_test)
+
+add_executable(mcvr_buffer_range_test buffer_range_test.cpp)
+target_compile_features(mcvr_buffer_range_test PRIVATE cxx_std_23)
+target_include_directories(mcvr_buffer_range_test PRIVATE "${PROJECT_SOURCE_DIR}/src" "${PROJECT_SOURCE_DIR}/third_party/vulkan_headers/include")
+add_test(NAME mcvr.buffer-range COMMAND mcvr_buffer_range_test)
 target_compile_features(mcvr_contract_test PRIVATE cxx_std_23)
 target_include_directories(mcvr_contract_test PRIVATE
     "${PROJECT_SOURCE_DIR}/src"
@@ -243,6 +276,13 @@ add_test(NAME mcvr.framebuffer-gpu
     "${PROJECT_BINARY_DIR}/src/shader/shaders/overlay/framebuffer_depth_blit_frag.spv"
 )
 set_tests_properties(mcvr.framebuffer-gpu PROPERTIES SKIP_RETURN_CODE 77)
+add_test(NAME mcvr.fg-slot-isolation-gpu
+    COMMAND mcvr_framebuffer_gpu_test
+        "${PROJECT_BINARY_DIR}/src/shader/shaders/overlay/clear_vert.spv"
+        "${PROJECT_BINARY_DIR}/src/shader/shaders/overlay/clear_frag.spv"
+        "${PROJECT_BINARY_DIR}/src/shader/shaders/overlay/clear_2_frag.spv"
+        --slot-isolation unused)
+set_tests_properties(mcvr.fg-slot-isolation-gpu PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu)
 add_test(NAME mcvr.post-color-sync-gpu
     COMMAND mcvr_framebuffer_gpu_test
         "${PROJECT_BINARY_DIR}/src/shader/shaders/overlay/clear_vert.spv"
@@ -257,6 +297,16 @@ add_test(NAME mcvr.jni-coverage
         -DMCVR_JNI_INCLUDE_DIR=${MCVR_JNI_INCLUDE_DIR}
         -DMCVR_MIDDLEWARE_DIR=${PROJECT_SOURCE_DIR}/src/core/middleware
         -P ${CMAKE_CURRENT_SOURCE_DIR}/verify_jni_coverage.cmake
+)
+add_test(NAME mcvr.queue-quiescence-contract
+    COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tools/verify_queue_quiescence.py ${PROJECT_SOURCE_DIR}
+)
+add_test(NAME mcvr.persistent-buffer-ownership-contract
+    COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tools/verify_persistent_buffer_ownership.py ${PROJECT_SOURCE_DIR}
+)
+add_test(NAME mcvr.vulkan-spec-hygiene
+    COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tools/verify_vulkan_spec_hygiene.py
+        --root ${PROJECT_SOURCE_DIR}/../..
 )
 add_test(NAME mcvr.shaders
     COMMAND ${CMAKE_COMMAND}
@@ -357,7 +407,7 @@ endforeach()
 
 add_executable(mcvr_scene_scope_test scene_scope_test.cpp)
 target_compile_features(mcvr_scene_scope_test PRIVATE cxx_std_23)
-target_include_directories(mcvr_scene_scope_test PRIVATE "${PROJECT_SOURCE_DIR}/src")
+target_include_directories(mcvr_scene_scope_test PRIVATE "${PROJECT_SOURCE_DIR}/src" "${GLM_INCLUDE_DIR}")
 add_test(NAME mcvr.scene-scope COMMAND mcvr_scene_scope_test)
 add_executable(mcvr_scene_camera_test scene_camera_test.cpp)
 target_compile_features(mcvr_scene_camera_test PRIVATE cxx_std_23)
@@ -427,11 +477,6 @@ add_executable(mcvr_external_chunk_handle_test external_chunk_handle_test.cpp)
 target_compile_features(mcvr_external_chunk_handle_test PRIVATE cxx_std_23)
 target_include_directories(mcvr_external_chunk_handle_test PRIVATE "${PROJECT_SOURCE_DIR}/src")
 add_test(NAME mcvr.external-chunk-handle COMMAND mcvr_external_chunk_handle_test)
-add_test(NAME mcvr.ponder-resource-contract
-    COMMAND ${CMAKE_COMMAND}
-        -DMCVR_SOURCE_DIR=${PROJECT_SOURCE_DIR}
-        -P ${CMAKE_CURRENT_SOURCE_DIR}/verify_ponder_resource_contract.cmake
-)
 add_test(NAME mcvr.failure-state-contract COMMAND mcvr_failure_state_contract_test)
 if(MSVC)
     target_compile_options(mcvr_failure_state_contract_test PRIVATE /UNDEBUG)
@@ -522,6 +567,7 @@ add_custom_command(OUTPUT "${MATERIAL_FACES_SPIRV}"
         "${PROJECT_SOURCE_DIR}/src/shader/util/source_draw_colour.glsl"
         "${PROJECT_SOURCE_DIR}/src/shader/util/ui_primary_visibility.glsl"
         "${PROJECT_SOURCE_DIR}/src/shader/util/ray_origin.glsl"
+        "${PROJECT_SOURCE_DIR}/src/shader/util/opaque_receiver.glsl"
         "${PROJECT_SOURCE_DIR}/src/shader/util/water_clip.glsl"
         "${PROJECT_SOURCE_DIR}/src/common/query_policy.hpp" VERBATIM)
 add_executable(mcvr_material_faces_gpu_test material_faces_gpu_test.cpp "${MATERIAL_FACES_SPIRV}")
@@ -593,11 +639,19 @@ set_tests_properties(mcvr.chunk-trace-disabled PROPERTIES ENVIRONMENT "RADIANCE_
 add_test(NAME mcvr.chunk-trace-enabled COMMAND mcvr_chunk_trace_test)
 set_tests_properties(mcvr.chunk-trace-enabled PROPERTIES ENVIRONMENT "RADIANCE_CHUNK_TRACE=1")
 
+set(PREVIEW_COVERAGE_SPIRV "${CMAKE_CURRENT_BINARY_DIR}/shaders/preview_coverage.spv")
+add_custom_command(OUTPUT "${PREVIEW_COVERAGE_SPIRV}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/shaders"
+    COMMAND "${MCVR_TEST_GLSLANG}" -V "${CMAKE_CURRENT_SOURCE_DIR}/shaders/preview_coverage.comp"
+        --target-env vulkan1.2 -o "${PREVIEW_COVERAGE_SPIRV}"
+    DEPENDS shaders/preview_coverage.comp VERBATIM)
+add_custom_target(mcvr_preview_coverage_shader DEPENDS "${PREVIEW_COVERAGE_SPIRV}")
+add_dependencies(mcvr_framebuffer_gpu_test mcvr_preview_coverage_shader)
 add_test(NAME mcvr.ponder-coverage-gpu COMMAND mcvr_framebuffer_gpu_test
     "${PROJECT_BINARY_DIR}/src/shader/shaders/overlay/clear_vert.spv"
     "${PROJECT_BINARY_DIR}/src/shader/shaders/overlay/clear_frag.spv"
     "${PROJECT_BINARY_DIR}/src/shader/shaders/overlay/clear_2_frag.spv"
-    --ponder-coverage "${PROJECT_BINARY_DIR}/src/shader/shaders/preview/ponder_composite_comp.spv")
+    --ponder-coverage "${PREVIEW_COVERAGE_SPIRV}")
 set_tests_properties(mcvr.ponder-coverage-gpu PROPERTIES SKIP_RETURN_CODE 77)
 
 add_executable(mcvr_ui_history_retirement_test ui_history_retirement_test.cpp)
@@ -616,7 +670,7 @@ add_custom_command(OUTPUT "${DIAGRAM_SURFACE_SPIRV}"
     COMMAND "${MCVR_TEST_GLSLANG}" -V "${CMAKE_CURRENT_SOURCE_DIR}/shaders/diagram_surface.comp"
         "-I${PROJECT_SOURCE_DIR}/src/shader" "-I${PROJECT_SOURCE_DIR}/src" --target-env vulkan1.2 -o "${DIAGRAM_SURFACE_SPIRV}"
     DEPENDS "${PROJECT_SOURCE_DIR}/src/common/render_abi.hpp" "${PROJECT_SOURCE_DIR}/src/common/render_abi.def"
-        shaders/diagram_surface.comp "${PROJECT_SOURCE_DIR}/src/shader/util/diagram_math.glsl"
+        shaders/diagram_surface.comp shaders/diagram_math.glsl
         "${PROJECT_SOURCE_DIR}/src/common/final_position.hpp"
         "${PROJECT_SOURCE_DIR}/src/shader/util/primitive_history.glsl"
         "${PROJECT_SOURCE_DIR}/src/shader/util/material_decode.glsl"
@@ -827,13 +881,7 @@ target_compile_features(mcvr_platform_scene_test PRIVATE cxx_std_23)
 target_include_directories(mcvr_platform_scene_test PRIVATE "${PROJECT_SOURCE_DIR}/src")
 add_test(NAME mcvr.platform-scene COMMAND mcvr_platform_scene_test)
 
-add_executable(mcvr_effect_spirv_test effect_spirv_test.cpp)
-target_compile_features(mcvr_effect_spirv_test PRIVATE cxx_std_23)
-target_include_directories(mcvr_effect_spirv_test PRIVATE "${PROJECT_SOURCE_DIR}/src")
-target_link_libraries(mcvr_effect_spirv_test PRIVATE mcvr_spirv_reflect)
-add_dependencies(mcvr_effect_spirv_test shaders)
-add_test(NAME mcvr.effect-spirv COMMAND mcvr_effect_spirv_test
-    "${PROJECT_BINARY_DIR}/src/shader/shaders/overlay/post/invert_frag.spv")
+
 
 add_executable(mcvr_shader_definition_dependencies_test shader_definition_dependencies_test.cpp)
 target_compile_features(mcvr_shader_definition_dependencies_test PRIVATE cxx_std_23)
@@ -953,4 +1001,89 @@ foreach(CONTRACT_TARGET IN ITEMS mcvr_world_options_test mcvr_algorithm_pack_con
         target_compile_options(${CONTRACT_TARGET} PRIVATE -UNDEBUG)
     endif()
     target_link_libraries(${CONTRACT_TARGET} PRIVATE core)
+endforeach()
+
+set(MCVR_PAIRED_HIT_SPIRV "")
+foreach(STAGE IN ITEMS rgen rmiss rchit)
+    set(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/paired_hit.${STAGE}")
+    set(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/shaders/paired_hit_${STAGE}.spv")
+    add_custom_command(OUTPUT "${OUTPUT}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/shaders"
+        COMMAND "${MCVR_TEST_GLSLANG}" -V "${SOURCE}" --target-env vulkan1.2 -o "${OUTPUT}"
+        DEPENDS "${SOURCE}" VERBATIM)
+    list(APPEND MCVR_PAIRED_HIT_SPIRV "${OUTPUT}")
+endforeach()
+add_custom_target(mcvr_paired_hit_shaders DEPENDS ${MCVR_PAIRED_HIT_SPIRV})
+add_executable(mcvr_paired_hit_gpu_test paired_hit_gpu_test.cpp)
+target_compile_features(mcvr_paired_hit_gpu_test PRIVATE cxx_std_23)
+target_link_libraries(mcvr_paired_hit_gpu_test PRIVATE core volk::volk)
+add_dependencies(mcvr_paired_hit_gpu_test mcvr_paired_hit_shaders)
+if(MSVC)
+    target_compile_options(mcvr_paired_hit_gpu_test PRIVATE /utf-8 /UNDEBUG)
+endif()
+add_test(NAME mcvr.paired-hit-sbt-gpu COMMAND mcvr_paired_hit_gpu_test ${MCVR_PAIRED_HIT_SPIRV})
+set_tests_properties(mcvr.paired-hit-sbt-gpu PROPERTIES LABELS gpu
+    ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${PROJECT_SOURCE_DIR}/third_party/xess/bin;PATH=path_list_prepend:${MCVR_INSTALL_LIB_DIR};PATH=path_list_prepend:$<TARGET_FILE_DIR:core>")
+
+add_executable(mcvr_ui_mrt_source_test ui_mrt_source_test.cpp)
+target_compile_features(mcvr_ui_mrt_source_test PRIVATE cxx_std_23)
+target_include_directories(mcvr_ui_mrt_source_test PRIVATE "${PROJECT_SOURCE_DIR}/src")
+add_test(NAME mcvr.ui-mrt-source COMMAND mcvr_ui_mrt_source_test)
+
+add_executable(mcvr_queue_staging_gpu_test queue_staging_gpu_test.cpp)
+target_compile_features(mcvr_queue_staging_gpu_test PRIVATE cxx_std_23)
+target_link_libraries(mcvr_queue_staging_gpu_test PRIVATE core volk::volk)
+if(MSVC)
+    target_compile_options(mcvr_queue_staging_gpu_test PRIVATE /utf-8 /UNDEBUG)
+endif()
+add_test(NAME mcvr.queue-staging-gpu COMMAND mcvr_queue_staging_gpu_test
+    "${PROJECT_BINARY_DIR}/src/shader/shaders/world/scene_static_instance_assemble_comp.spv"
+    "${PROJECT_BINARY_DIR}/src/shader/shaders/world/upscaler/upscale_first_hit_depth_comp.spv"
+    "${PROJECT_BINARY_DIR}/src/shader/shaders/world/upscaler/upscale_motion_vector_comp.spv"
+    "${PROJECT_BINARY_DIR}/src/shader/shaders/world/upscaler/upscale_normal_roughness_comp.spv"
+    "${PROJECT_BINARY_DIR}/src/shader/shaders/world/upscaler/upscale_guides_comp.spv")
+set_tests_properties(mcvr.queue-staging-gpu PROPERTIES LABELS gpu SKIP_RETURN_CODE 77
+    ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${PROJECT_SOURCE_DIR}/third_party/xess/bin;PATH=path_list_prepend:${MCVR_INSTALL_LIB_DIR};PATH=path_list_prepend:$<TARGET_FILE_DIR:core>")
+
+add_executable(mcvr_ui_mrt_gpu_test ui_mrt_gpu_test.cpp)
+target_compile_features(mcvr_ui_mrt_gpu_test PRIVATE cxx_std_23)
+target_link_libraries(mcvr_ui_mrt_gpu_test PRIVATE core volk::volk)
+if(MSVC)
+    target_compile_options(mcvr_ui_mrt_gpu_test PRIVATE /utf-8 /UNDEBUG)
+endif()
+add_test(NAME mcvr.ui-mrt-gpu COMMAND mcvr_ui_mrt_gpu_test
+    "${CMAKE_CURRENT_SOURCE_DIR}/shaders/ui_mrt.vert" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/ui_mrt.frag")
+set_tests_properties(mcvr.ui-mrt-gpu PROPERTIES LABELS gpu SKIP_RETURN_CODE 77
+    ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${PROJECT_SOURCE_DIR}/third_party/xess/bin;PATH=path_list_prepend:${MCVR_INSTALL_LIB_DIR};PATH=path_list_prepend:$<TARGET_FILE_DIR:core>")
+
+add_executable(mcvr_nrd_activity_gpu_test nrd_activity_gpu_test.cpp)
+target_compile_features(mcvr_nrd_activity_gpu_test PRIVATE cxx_std_23)
+target_link_libraries(mcvr_nrd_activity_gpu_test PRIVATE core volk::volk)
+if(MSVC)
+    target_compile_options(mcvr_nrd_activity_gpu_test PRIVATE /utf-8 /UNDEBUG)
+endif()
+add_test(NAME mcvr.nrd-activity-gpu COMMAND mcvr_nrd_activity_gpu_test "${PROJECT_SOURCE_DIR}/src/shader/world/nrd/activity.comp")
+set_tests_properties(mcvr.nrd-activity-gpu PROPERTIES LABELS gpu SKIP_RETURN_CODE 77
+    ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${PROJECT_SOURCE_DIR}/third_party/xess/bin;PATH=path_list_prepend:${MCVR_INSTALL_LIB_DIR};PATH=path_list_prepend:$<TARGET_FILE_DIR:core>")
+
+if(WIN32)
+    add_executable(mcvr_swapchain_acquire_gpu_test swapchain_acquire_gpu_test.cpp)
+    target_compile_features(mcvr_swapchain_acquire_gpu_test PRIVATE cxx_std_23)
+    target_compile_definitions(mcvr_swapchain_acquire_gpu_test PRIVATE VK_NO_PROTOTYPES)
+    target_include_directories(mcvr_swapchain_acquire_gpu_test PRIVATE "${PROJECT_SOURCE_DIR}/src")
+    target_link_libraries(mcvr_swapchain_acquire_gpu_test PRIVATE volk::volk user32)
+    if(MSVC)
+        target_compile_options(mcvr_swapchain_acquire_gpu_test PRIVATE /utf-8)
+    endif()
+    add_test(NAME mcvr.swapchain-acquire-gpu COMMAND mcvr_swapchain_acquire_gpu_test)
+    set_tests_properties(mcvr.swapchain-acquire-gpu PROPERTIES LABELS gpu TIMEOUT 60)
+endif()
+
+# Validation diagnostics must fail GPU tests even when their pixel assertions pass.
+get_property(MCVR_ALL_TEST_NAMES DIRECTORY PROPERTY TESTS)
+foreach(MCVR_TEST_NAME IN LISTS MCVR_ALL_TEST_NAMES)
+    if(MCVR_TEST_NAME MATCHES "-gpu$")
+        set_property(TEST ${MCVR_TEST_NAME} APPEND PROPERTY FAIL_REGULAR_EXPRESSION
+            "Validation Error" "SYNC-HAZARD-")
+    endif()
 endforeach()

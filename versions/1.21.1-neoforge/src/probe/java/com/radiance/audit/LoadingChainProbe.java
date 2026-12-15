@@ -169,10 +169,12 @@ public final class LoadingChainProbe {
                 if (teleport.join() != 1)
                     throw new IllegalStateException("Teleport command failed");
                 // Vanilla Vec3 command arguments center integer X/Z on the target block.
-                if (mc.player.position().distanceToSqr(0.5, 512, 0.5) > 1e-6) {
+                if (mc.player.position().distanceToSqr(0.5, 512, 0.5) > 1e-6
+                        || Math.abs(mc.player.getYRot() + 90.0f) > 1e-4
+                        || Math.abs(mc.player.getXRot() - 90.0f) > 1e-4) {
                     if (now - start > 30_000_000_000L)
                         throw new IllegalStateException(
-                                "Teleport did not reach its vanilla block-center destination");
+                                "Teleport did not reach its vanilla block-center position and rotation");
                 } else {
                     cameraFixedAt = now;
                     record(mc, now, "camera-fixed", null);

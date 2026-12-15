@@ -135,7 +135,11 @@ void vk::Framework::present(std::shared_ptr<Context> context) {
     presentInfo.pSwapchains = &swapchain_->vkSwapchain();
     presentInfo.pImageIndices = &context->frameIndex;
 
-    VkResult res = vkQueuePresentKHR(device_->mainVkQueue(), &presentInfo);
+    VkResult res;
+    {
+        std::lock_guard queue(device_->mainQueueMutex());
+        res = vkQueuePresentKHR(device_->mainVkQueue(), &presentInfo);
+    }
 
     // TODO: recreate swapchain
     if (res != VK_SUCCESS) {

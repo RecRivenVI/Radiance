@@ -24,9 +24,10 @@ public final class BenchmarkChunkState {
     }
 
     static void captureJava(Class<?> source, Properties out) throws ReflectiveOperationException {
-        for (String name : new String[] {"columnQueue", "rebuildQueue"}) {
+        for (String name : new String[] {"sectionColumnQueue", "rebuildQueue"}) {
             Collection<?> queue = (Collection<?>) value(source, name);
-            out.setProperty("chunk.java." + name, Integer.toString(queue.size()));
+            String metric = name.equals("sectionColumnQueue") ? "columnQueue" : name;
+            out.setProperty("chunk.java." + metric, Integer.toString(queue.size()));
         }
         for (String name : new String[] {"importantBuildsInFlight", "normalBuildsInFlight"})
             out.setProperty(

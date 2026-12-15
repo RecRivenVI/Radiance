@@ -19,6 +19,22 @@ import org.spongepowered.asm.mixin.injection.At;
 @Mixin(EntityRenderer.class)
 public abstract class EntityRendererMixins<T extends Entity> {
 
+    @org.spongepowered.asm.mixin.injection.ModifyArg(
+            method = "render",
+            at =
+                    @At(
+                            value = "INVOKE",
+                            target =
+                                    "Lnet/neoforged/neoforge/client/event/RenderNameTagEvent;<init>(Lnet/minecraft/world/entity/Entity;Lnet/minecraft/network/chat/Component;Lnet/minecraft/client/renderer/entity/EntityRenderer;Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/MultiBufferSource;IF)V"),
+            index = 4)
+    private MultiBufferSource radiance$eventBuffers(MultiBufferSource output) {
+        return output
+                        instanceof
+                        com.radiance.adapter.vanilla.VanillaEntityReplacement.NameOutput names
+                ? names.eventBuffers()
+                : output;
+    }
+
     @WrapOperation(
             method = "render",
             at =

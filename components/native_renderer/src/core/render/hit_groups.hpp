@@ -2,6 +2,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <array>
+#include <atomic>
 #include <memory>
 #include <map>
 #include <tuple>
@@ -16,6 +18,50 @@
 namespace mcvr::hitgroups {
 
 using Id = uint32_t;
+inline constexpr std::array<std::string_view, 12> builtinNames{"shadow",
+                                                               "default",
+                                                               "entity_solid_z_offset_forward",
+                                                               "clouds",
+                                                               "end_gateway",
+                                                               "end_portal",
+                                                               "world_no_reflect",
+                                                               "text",
+                                                               "text_background",
+                                                               "transparent_only",
+                                                               "priority_outline",
+                                                               "world_layers"};
+static_assert(builtinNames.size() <= 16);
+
+// Only program-identical built-in aliases collapse. Unknown external names stay
+// intact, and an external pass's exact name binding takes precedence at resolution.
+inline std::string_view canonicalize(std::string_view name) {
+    constexpr std::array outline{
+        "priority_outline_black",     "priority_outline_dark_blue",    "priority_outline_dark_green",
+        "priority_outline_dark_aqua", "priority_outline_dark_red",     "priority_outline_dark_purple",
+        "priority_outline_gold",      "priority_outline_gray",         "priority_outline_dark_gray",
+        "priority_outline_blue",      "priority_outline_green",        "priority_outline_aqua",
+        "priority_outline_red",       "priority_outline_light_purple", "priority_outline_yellow"};
+    constexpr std::array text{"text_intensity", "text_see_through", "text_intensity_see_through", "text_polygon_offset",
+                              "text_intensity_polygon_offset"};
+    constexpr std::array transparent{"lightning",    "beacon_beam", "entity_translucent_emissive",
+                                     "energy_swirl", "dragon_rays", "crumbling"};
+    if (std::ranges::find(outline, name) != outline.end()) return "priority_outline";
+    if (std::ranges::find(text, name) != text.end()) return "text";
+    if (name == "text_background_see_through") return "text_background";
+    if (std::ranges::find(transparent, name) != transparent.end()) return "transparent_only";
+    return name;
+}
+
+inline std::string_view builtinRole(std::string_view name) {
+    const auto canonical = canonicalize(name);
+    const auto found = std::ranges::find(builtinNames, canonical);
+    return found != builtinNames.end() ? *found : "default";
+}
+inline uint32_t builtinIndex(std::string_view name) {
+    const auto role = builtinRole(name);
+    return uint32_t(std::ranges::find(builtinNames, role) - builtinNames.begin());
+}
+
 // Instance records start with this group; the SBT maps it to the pass's shadow hit group.
 inline constexpr Id shadow = 0;
 
@@ -29,6 +75,7 @@ class Registry {
     static constexpr size_t limit = 65536;
 
     Registry() {
+        for (auto &pair : builtinPairs_) pair.store(unpublishedPair, std::memory_order_relaxed);
         internLocked("shadow");
     }
 
@@ -45,23 +92,12 @@ class Registry {
         if (id >= names_.size()) throw std::out_of_range("Unknown hit-group id");
         return names_[id];
     }
-    // Table indexed by Id: shadow -> shadowIndex, a name present in the pass -> its index,
-    // anything else -> fallbackIndex. Exactly the per-name rule of the former string lookup.
-    template <class NameToIndex>
-    std::vector<uint32_t> resolve(const NameToIndex &nameToIndex, uint32_t fallbackIndex, uint32_t shadowIndex) const {
-        std::lock_guard lock(mutex_);
-        std::vector<uint32_t> table(names_.size(), fallbackIndex);
-        for (size_t id = 0; id < names_.size(); ++id) {
-            if (id == shadow) {
-                table[id] = shadowIndex;
-                continue;
-            }
-            auto found = nameToIndex.find(names_[id]);
-            if (found != nameToIndex.end()) table[id] = found->second;
-        }
-        return table;
+    uint32_t builtinPairOffset(Id id) const {
+        if (id >= limit) throw std::out_of_range("Unknown hit-group id");
+        const auto pair = builtinPairs_[id].load(std::memory_order_acquire);
+        if (pair == unpublishedPair) throw std::out_of_range("Unknown hit-group id");
+        return pair;
     }
-
     static Registry &global() {
         static Registry registry;
         return registry;
@@ -80,8 +116,12 @@ class Registry {
         const auto id = static_cast<Id>(names_.size());
         names_.emplace_back(name);
         ids_.emplace(names_.back(), id);
+        builtinPairs_[id].store(uint8_t(2 * builtinIndex(name)), std::memory_order_release);
         return id;
     }
+    static constexpr uint8_t unpublishedPair = UINT8_MAX;
+    static_assert(std::atomic<uint8_t>::is_always_lock_free);
+    std::array<std::atomic<uint8_t>, limit> builtinPairs_{};
     mutable std::mutex mutex_;
     std::vector<std::string> names_;
     std::unordered_map<std::string, Id, Hash, std::equal_to<>> ids_;
@@ -90,75 +130,47 @@ class Registry {
 inline Id intern(std::string_view name) {
     return Registry::global().intern(name);
 }
+inline uint32_t builtinPairOffset(Id id) {
+    return Registry::global().builtinPairOffset(id);
+}
 
 using Layout = std::shared_ptr<const std::vector<Id>>;
-using ResolvedIndices = std::shared_ptr<const std::vector<uint32_t>>;
-
-// Matching immutable pass mappings share resolution across passes and recording slots.
-// Each recording keeps its accepted indices and palette together. Another
-// slot/pass resolving or resetting the shared cache cannot rewrite that view.
-class ResolvedLayout {
-    struct Resolution {
-        Layout source;
-        ResolvedIndices indices;
-        std::vector<uint32_t> palette;
-    };
-    struct State {
-        std::mutex mutex;
-        std::shared_ptr<const Resolution> current;
-    };
-    std::shared_ptr<State> state_ = std::make_shared<State>();
-    std::shared_ptr<const Resolution> accepted_;
+// One class table is shared by every pass of an external pack. Exact names
+// precede built-in aliases; absent names select default. Built-in tables contain
+// only the twelve program classes, independent of scene size and raw registry growth.
+class Palette {
+    std::vector<std::string> names_;
+    std::unordered_map<std::string, uint32_t> indices_;
 
   public:
-    static ResolvedLayout
-    shared(const std::unordered_map<std::string, uint32_t> &mapping, uint32_t fallback, uint32_t shadowIndex) {
-        using Key = std::tuple<std::map<std::string, uint32_t>, uint32_t, uint32_t>;
-        static std::mutex mutex;
-        static std::map<Key, std::weak_ptr<State>> states;
-        std::lock_guard lock(mutex);
-        std::erase_if(states, [](const auto &entry) { return entry.second.expired(); });
-        auto &entry = states[Key{{mapping.begin(), mapping.end()}, fallback, shadowIndex}];
-        ResolvedLayout result;
-        if (auto existing = entry.lock())
-            result.state_ = std::move(existing);
-        else
-            entry = result.state_;
+    Palette() {
+        for (auto name : builtinNames) add(name);
+    }
+    void add(std::string_view name) {
+        if (indices_.contains(std::string(name))) return;
+        if (names_.size() >= (1u << 23u)) throw std::length_error("Paired SBT exceeds TLAS offset width");
+        indices_.emplace(name, uint32_t(names_.size()));
+        names_.emplace_back(name);
+    }
+    uint32_t index(std::string_view name) const {
+        auto found = indices_.find(std::string(name));
+        if (found == indices_.end()) found = indices_.find(std::string(canonicalize(name)));
+        return found == indices_.end() ? indices_.at("default") : found->second;
+    }
+    const auto &names() const {
+        return names_;
+    }
+    template <class Mapping>
+    std::vector<uint32_t> records(const Mapping &mapping, uint32_t fallback, uint32_t shadowIndex) const {
+        std::vector<uint32_t> result;
+        result.reserve(names_.size() * 2);
+        for (const auto &name : names_) {
+            auto found = mapping.find(name);
+            if (found == mapping.end()) found = mapping.find(std::string(canonicalize(name)));
+            result.push_back(shadowIndex);
+            result.push_back(found == mapping.end() ? fallback : found->second);
+        }
         return result;
-    }
-    template <class Palette>
-    ResolvedIndices resolve(const Layout &source, Palette &&palette) {
-        if (!source || source->empty()) throw std::invalid_argument("Empty hit-group layout");
-        auto &state = *state_;
-        std::lock_guard lock(state.mutex);
-        const auto &previous = state.current;
-        if (previous && (previous->source == source || *previous->source == *source)) {
-            accepted_ = previous;
-            return accepted_->indices;
-        }
-        auto table = palette();
-        std::vector<uint32_t> indices;
-        indices.reserve(source->size());
-        for (auto group : *source) {
-            if (group >= table.size()) throw std::logic_error("Hit-group id was interned after SBT resolution");
-            indices.push_back(table[group]);
-        }
-        auto accepted = previous && *previous->indices == indices ?
-                            previous->indices :
-                            std::make_shared<const std::vector<uint32_t>>(std::move(indices));
-        auto next = std::make_shared<const Resolution>(Resolution{source, std::move(accepted), std::move(table)});
-        state.current = next;
-        accepted_ = std::move(next);
-        return accepted_->indices;
-    }
-    const std::vector<uint32_t> &palette() const {
-        static const std::vector<uint32_t> empty;
-        return accepted_ ? accepted_->palette : empty;
-    }
-    void reset() noexcept {
-        accepted_.reset();
-        std::lock_guard lock(state_->mutex);
-        state_->current.reset();
     }
 };
 

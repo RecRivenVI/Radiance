@@ -1,6 +1,5 @@
 #pragma once
 #include "scene_instances.hpp"
-#include "core/render/surface_layers.hpp"
 
 #include "core/render/world_mesh_audit.hpp"
 #include "core/render/submitted_geometry_cache.hpp"
@@ -10,6 +9,7 @@
 #include "core/render/rigid_geometry.hpp"
 #include "core/render/material_faces.hpp"
 #include "core/render/hit_groups.hpp"
+#include "core/render/geometry_partitions.hpp"
 #include "core/render/cpu_preparation_batch.hpp"
 
 #include "common/shared.hpp"
@@ -124,7 +124,6 @@ struct EntityBuildData : public SharedObject<EntityBuildData> {
     std::vector<VkDeviceAddress> surfaceLayerAddresses;
     bool surfaceLayerOwner = false;
     std::vector<uint8_t> surfaceLayerQualification;
-    std::vector<std::vector<std::vector<mcvr::surface::LayerSourceTriangle>>> surfaceLayers;
     uint64_t auditId = 0;
     uint64_t lineLayoutKey = 0;
     int hashCode;
@@ -163,6 +162,7 @@ struct EntityBuildData : public SharedObject<EntityBuildData> {
     std::vector<VkDeviceAddress> positionBufferAddresses;
     std::vector<VkDeviceAddress> materialBufferAddresses;
     std::shared_ptr<vk::BLAS> blas;
+    std::vector<mcvr::ModelBlasPartition> blasPartitions;
 
     EntityBuildData(int hashCode,
                     double x,
@@ -223,8 +223,6 @@ struct Entity : public SharedObject<Entity> {
         return static_cast<uint32_t>(hashCode);
     }
     glm::mat4 instanceTransform{1.0f};
-    uint32_t uiSceneOwner = 0;
-    std::vector<std::vector<glm::vec4>> waterExclusions;
     std::vector<uint32_t> geometryMaterialFlags;
     std::shared_ptr<const mcvr::medium::Mesh> mediumMesh;
     std::vector<glm::vec4> geometryDrawColours;
@@ -247,6 +245,7 @@ struct Entity : public SharedObject<Entity> {
     std::shared_ptr<std::vector<std::string>> materialKeys;
 
     std::shared_ptr<vk::BLAS> blas;
+    std::vector<mcvr::ModelBlasPartition> blasPartitions;
     std::shared_ptr<std::vector<VkDeviceAddress>> indexBufferAddresses;
     std::shared_ptr<std::vector<VkDeviceAddress>> positionBufferAddresses;
     std::shared_ptr<std::vector<VkDeviceAddress>> materialBufferAddresses;
@@ -264,7 +263,15 @@ struct Entity : public SharedObject<Entity> {
 };
 
 struct EntityBatch : public SharedObject<EntityBatch> {
+    struct WaterExclusion {
+        World::Coordinates coordinate;
+        glm::dvec3 origin;
+        uint64_t worldToken, frameToken, resourceGeneration;
+        std::vector<glm::vec4> planes;
+    };
+
     EntityBatch() = default;
+    std::vector<WaterExclusion> exclusions;
     std::vector<std::shared_ptr<Entity>> entities;
 
     std::shared_ptr<vk::DeviceLocalBuffer> indexBuffer;
@@ -298,8 +305,9 @@ struct EntityPostBatch : public SharedObject<EntityPostBatch> {
 struct RigidModelResource {
     std::shared_ptr<const mcvr::RigidGeometryContent> geometryContent;
     std::shared_ptr<RigidModelResource> geometryOwner;
+    bool sharedBlas = false;
     RigidModelResource &geometryResource() {
-        return geometryOwner ? *geometryOwner : *this;
+        return sharedBlas ? geometryOwner->geometryResource() : *this;
     }
     std::shared_ptr<EntityBatch> batch;
     std::shared_ptr<EntityBuildDataBatch> build;
@@ -309,6 +317,7 @@ struct RigidModelResource {
     uint64_t lastRecordingSerial = 0;
     // Immutable after creation; derived once from the single converted geometry.
     std::shared_ptr<vk::BLAS> blas;
+    std::vector<mcvr::ModelBlasPartition> blasPartitions;
     mcvr::hitgroups::Id groupId = 0;
     uint32_t materialFlags = 0;
     mcvr::faces::ModelRules faces{std::span<const uint32_t>{}};
@@ -509,9 +518,6 @@ class Entities : public SharedObject<Entities> {
     // which world frames would otherwise refresh.
     void releaseScene();
     std::shared_ptr<EntityBatch> entityBatch();
-    void publishCachedEntities(std::vector<std::shared_ptr<Entity>> entities);
-    // UI triangle captures may animate material data without changing topology.
-    std::shared_ptr<Entity> buildUiMaterialUpdate(const std::shared_ptr<Entity> &previous);
     std::shared_ptr<EntityPostBatch> entityPostBatch();
     std::shared_ptr<vk::BLASBatchBuilder> blasBatchBuilder();
 
@@ -529,7 +535,7 @@ class Entities : public SharedObject<Entities> {
         std::shared_ptr<RigidModelResource> resource;
         RigidInstance placement;
     };
-    mcvr::scene::InstanceStore<ResidentInstance> persistentInstances_;
+    mcvr::scene::PersistentInstanceEngine<ResidentInstance> persistentInstances_;
     mcvr::scene::ResourcePins<const RigidModelResource *> persistentModelPins_{64u * 1024 * 1024};
     std::vector<const ResidentInstance *> rigidSelectionScratch_;
     mcvr::scene::RetainedSelections<ResidentInstance, std::shared_ptr<const RetainedRigidPlacements>>

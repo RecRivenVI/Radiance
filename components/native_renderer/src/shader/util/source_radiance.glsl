@@ -3,9 +3,7 @@
 // A material's radiance is independent of which path discovers it. Retain both
 // configured gains, applying their product once to every PBR emission consumer.
 float materialEmissionStrength() {
-#if defined(ADV_DIRECT_LIGHT_STRENGTH) && defined(ADV_INDIRECT_LIGHT_STRENGTH)
-    return max(0.0, float(ADV_DIRECT_LIGHT_STRENGTH) * float(ADV_INDIRECT_LIGHT_STRENGTH));
-#elif defined(VPT_DIRECT_LIGHT_STRENGTH) && defined(VPT_INDIRECT_LIGHT_STRENGTH)
+#if defined(VPT_DIRECT_LIGHT_STRENGTH) && defined(VPT_INDIRECT_LIGHT_STRENGTH)
     return max(0.0, float(VPT_DIRECT_LIGHT_STRENGTH) * float(VPT_INDIRECT_LIGHT_STRENGTH));
 #else
     return 1.0;

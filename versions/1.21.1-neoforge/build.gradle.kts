@@ -1,8 +1,11 @@
 import groovy.json.JsonOutput
 import io.github.recrivenvi.conventions.configuration.RepositoryConfiguration
 import io.github.recrivenvi.conventions.platform.TargetExtension
+import java.io.OutputStream
+import java.security.DigestOutputStream
 import java.security.MessageDigest
 import java.util.zip.ZipFile
+import org.gradle.api.artifacts.component.ProjectComponentIdentifier
 import org.gradle.api.attributes.Category
 import org.gradle.api.attributes.LibraryElements
 import org.gradle.api.attributes.Usage
@@ -32,23 +35,6 @@ val automaticClientProfile =
     )
 val sources = extensions.getByType<SourceSetContainer>()
 val main = sources.named("main").get()
-val generatedRenderAbi = layout.buildDirectory.dir("generated/sources/renderAbi/java")
-val generateRenderAbi =
-    tasks.register<Exec>("generateRenderAbi") {
-        val source = rootProject.file("components/native_renderer/src/common/render_abi.def")
-        val generator = rootProject.file("components/native_renderer/tools/generate_java_abi.py")
-        inputs.files(source, generator)
-        outputs.dir(generatedRenderAbi)
-        commandLine(
-            "python",
-            generator,
-            source,
-            generatedRenderAbi.get().file("com/radiance/render/contract/RenderAbi.java").asFile,
-        )
-    }
-
-main.java.srcDir(generateRenderAbi)
-
 val probe = sources.named("probe").get()
 val bootstrapResources = layout.buildDirectory.dir("generated/bootstrapResources")
 val bootstrap =
@@ -103,7 +89,15 @@ configurations.named("probeTestRuntimeOnly") {
     extendsFrom(configurations.getByName("testRuntimeOnly"))
 }
 
-val nativeProducts = configurations.getByName("productComponents")
+val products = configurations.getByName("productComponents")
+val contractClasses = "com/radiance/render/contract/**"
+val contractProducts =
+    products.incoming
+        .artifactView {
+            componentFilter { it is ProjectComponentIdentifier && it.projectName == "render_api" }
+        }
+        .files
+val nativeProducts = products.minus(contractProducts)
 val diagnosticNative =
     configurations.create("diagnosticNativeArtifacts") {
         isCanBeConsumed = false
@@ -141,46 +135,49 @@ tasks.named<ProcessResources>(probe.processResourcesTaskName) {
     from(provider { diagnosticNative.map { zipTree(it) } }) { include("META-INF/natives/**") }
 }
 
-val nativeRuntime = layout.buildDirectory.dir("native-runtime")
-val prepareRuntime =
-    tasks.register<Sync>("prepareRuntime") {
-        dependsOn(nativeProducts)
-        includeEmptyDirs = false
-        from(provider { nativeProducts.map { zipTree(it) } })
-        exclude("META-INF/MANIFEST.MF")
-        into(nativeRuntime)
-    }
+// Index the component archives directly. Only processBootstrapResources expands the native payload.
 val generateBootstrapRuntimeIndex =
     tasks.register("generateBootstrapRuntimeIndex") {
-        dependsOn(prepareRuntime)
-        inputs.dir(nativeRuntime)
+        inputs.files(nativeProducts)
         val output = bootstrapResources.map { it.file("META-INF/radiance/runtime.index") }
         outputs.file(output)
         doLast {
-            val root = nativeRuntime.get().asFile
-            val entries =
-                root
-                    .walkTopDown()
-                    .filter { it.isFile }
-                    .sortedBy { it.relativeTo(root).invariantSeparatorsPath }
-                    .map {
-                        val hash =
-                            MessageDigest.getInstance("SHA-256")
-                                .digest(it.readBytes())
-                                .joinToString("") { b -> "%02x".format(b) }
-                        "$hash  ${it.relativeTo(root).invariantSeparatorsPath}"
+            val entries = sortedMapOf<String, String>()
+            for (artifact in nativeProducts) {
+                ZipFile(artifact).use { archive ->
+                    for (entry in archive.entries()) {
+                        if (entry.isDirectory || entry.name == "META-INF/MANIFEST.MF") continue
+                        check(!entry.name.endsWith(".class")) {
+                            "Java class in native runtime: $entry"
+                        }
+                        val digest = MessageDigest.getInstance("SHA-256")
+                        archive.getInputStream(entry).use { input ->
+                            input.copyTo(
+                                DigestOutputStream(OutputStream.nullOutputStream(), digest),
+                            )
+                        }
+                        val hash = digest.digest().joinToString("") { b -> "%02x".format(b) }
+                        check(entries.put(entry.name, hash) == null) {
+                            "Duplicate runtime entry: $entry"
+                        }
                     }
-                    .toList()
+                }
+            }
+            check(entries.isNotEmpty())
             output.get().asFile.apply {
                 parentFile.mkdirs()
-                writeText(entries.joinToString("\n", postfix = "\n"))
+                writeText(
+                    entries.entries.joinToString("\n", postfix = "\n") { (name, hash) ->
+                        "$hash  $name"
+                    },
+                )
             }
         }
     }
 
 tasks.named<ProcessResources>("processBootstrapResources") {
     dependsOn(generateBootstrapRuntimeIndex)
-    from(nativeRuntime)
+    from(provider { nativeProducts.map { zipTree(it) } }) { exclude("META-INF/MANIFEST.MF") }
 }
 
 val jniOutput = layout.buildDirectory.dir("generated/jni")
@@ -232,7 +229,10 @@ val gameJar =
     tasks.named<Jar>("jar") {
         destinationDirectory.set(layout.buildDirectory.dir("intermediates/radiance-game"))
         archiveFileName.set("Radiance-${version}.jar")
+        // Pure contracts belong to SERVICE. Both Radiance and its GAME consumers
+        // must resolve the same types, including during the early window handoff.
         exclude(
+            contractClasses,
             "core.dll",
             "core.lib",
             "libcore.so",
@@ -305,7 +305,8 @@ val generateLauncherMetadata =
     }
 val distributedJar =
     tasks.register<Jar>("distributedJar") {
-        dependsOn(generateEmbeddedGameMetadata, generateLauncherMetadata)
+        dependsOn(generateEmbeddedGameMetadata, generateLauncherMetadata, contractProducts)
+        from(provider { contractProducts.map { zipTree(it) } }) { include(contractClasses) }
         includeEmptyDirs = false
         from(bootstrap.output)
         from(launcherDirectory)
@@ -412,12 +413,98 @@ val lineJniTest =
 
 tasks.named("check") { dependsOn(lineJniTest) }
 
+// Keep the remaining host integrations off the public compilation path. A nested type
+// always travels with its owner, including anonymous classes emitted by javac.
+fun isRenderApi(path: String): Boolean {
+    if (!path.startsWith("com/radiance/api/") || !path.endsWith(".class")) return false
+    if (path.startsWith("com/radiance/api/render/internal/")) return false
+    return when (path.substringAfterLast('/').substringBefore('$').removeSuffix(".class")) {
+        "BlockEntityPublications",
+        "EntityResidentTracker",
+        "RasterDraws" -> false
+        else -> true
+    }
+}
+
+val renderHostJar =
+    tasks.register<Jar>("renderHostJar") {
+        archiveClassifier.set("host")
+        destinationDirectory.set(layout.buildDirectory.dir("intermediates/render-host"))
+        includeEmptyDirs = false
+        from(main.output.classesDirs) { exclude { !it.isDirectory && isRenderApi(it.path) } }
+    }
+
+val renderApiJar =
+    tasks.register<Jar>("renderApiJar") {
+        dependsOn(contractProducts)
+        archiveBaseName.set("radiance-api")
+        destinationDirectory.set(layout.buildDirectory.dir("intermediates/render-api"))
+        duplicatesStrategy = DuplicatesStrategy.FAIL
+        includeEmptyDirs = false
+        from(provider { contractProducts.map { zipTree(it) } }) { include(contractClasses) }
+        from(main.output.classesDirs) { exclude { !it.isDirectory && !isRenderApi(it.path) } }
+    }
+
 val verifyDistributedJar =
     tasks.register("verifyDistributedJar") {
-        dependsOn(distributedJar)
+        dependsOn(distributedJar, renderApiJar, renderHostJar)
+        inputs.file(renderHostJar.flatMap { it.archiveFile })
         inputs.file(distributedJar.flatMap { it.archiveFile })
+        inputs.file(renderApiJar.flatMap { it.archiveFile })
         doLast {
             ZipFile(distributedJar.get().archiveFile.get().asFile).use { outer ->
+                ZipFile(renderApiJar.get().archiveFile.get().asFile).use { api ->
+                    ZipFile(gameJar.get().archiveFile.get().asFile).use { game ->
+                        val classes =
+                            api.entries()
+                                .asSequence()
+                                .filter { it.name.endsWith(".class") }
+                                .toList()
+                        check(
+                            classes.any {
+                                it.name == "com/radiance/render/contract/RenderAbi.class"
+                            },
+                        )
+                        val names = classes.mapTo(mutableSetOf()) { it.name }
+                        check("com/radiance/api/render/WorldScene.class" in names)
+                        check("com/radiance/api/render/SourceIntegration.class" in names)
+                        check(
+                            names.all {
+                                it.startsWith("com/radiance/render/contract/") || isRenderApi(it)
+                            },
+                        )
+                        ZipFile(renderHostJar.get().archiveFile.get().asFile).use { host ->
+                            check(host.getEntry("META-INF/accesstransformer.cfg") == null)
+                            for (entry in
+                                game.entries().asSequence().filter { it.name.endsWith(".class") }) {
+                                check(
+                                    (entry.name in names) xor (host.getEntry(entry.name) != null),
+                                ) {
+                                    "GAME class must belong to exactly one development artifact: $entry"
+                                }
+                            }
+                        }
+                        for (entry in classes) {
+                            val contract = entry.name.startsWith("com/radiance/render/contract/")
+                            val source = if (contract) outer else game
+                            val other = if (contract) game else outer
+                            check(other.getEntry(entry.name) == null) {
+                                "Duplicate API across class loaders: $entry"
+                            }
+                            val shipped =
+                                checkNotNull(source.getEntry(entry.name)) {
+                                    "API missing in runtime: $entry"
+                                }
+                            check(
+                                api.getInputStream(entry)
+                                    .readBytes()
+                                    .contentEquals(source.getInputStream(shipped).readBytes()),
+                            ) {
+                                "API differs from runtime: $entry"
+                            }
+                        }
+                    }
+                }
                 check(outer.getEntry("META-INF/neoforge.mods.toml") == null) {
                     "SERVICE JAR must not declare a GAME mod"
                 }
@@ -502,9 +589,20 @@ tasks.named("check") {
 }
 
 publishing {
+    publications.create<MavenPublication>("renderApi") {
+        artifactId = "radiance-api"
+        artifact(renderApiJar)
+        pom {
+            name.set("Radiance render contracts")
+            description.set(
+                "Compile-only render API. Runtime types are supplied by the Radiance mod.",
+            )
+        }
+    }
     publications.create<MavenPublication>("mavenJava") {
         artifactId = "Radiance-game"
         from(components["java"])
+        artifact(renderHostJar)
         pom {
             name.set("Radiance GAME development artifact")
             description.set(
@@ -522,14 +620,20 @@ val probeDevelopmentJar =
         from(probe.output)
     }
 
+val gameAccess = file("src/main/resources/META-INF/accesstransformer.cfg")
+
 publishing.publications.create<MavenPublication>("probeDevelopment") {
     artifactId = "Radiance-probe"
     artifact(probeDevelopmentJar)
+    artifact(gameAccess) {
+        classifier = "access"
+        extension = "cfg"
+    }
 }
 
 neoForge {
     accessTransformers.from(
-        file("src/main/resources/META-INF/accesstransformer.cfg"),
+        gameAccess,
         file("src/probe/resources/META-INF/accesstransformer.cfg"),
     )
     mods.create("radianceBootstrap") { sourceSet(bootstrap) }

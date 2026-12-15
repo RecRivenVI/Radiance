@@ -81,7 +81,7 @@ public class MinecraftClientMixins {
 
     @WrapMethod(method = "useAmbientOcclusion")
     private static boolean radiance$ambientOcclusion(Operation<Boolean> original) {
-        return com.radiance.client.render.RasterPreviewScope.useAmbientOcclusion(original::call);
+        return com.radiance.api.render.RasterPreviewScope.useAmbientOcclusion(original::call);
     }
 
     @Redirect(
@@ -129,7 +129,6 @@ public class MinecraftClientMixins {
         int[] currentTotal = {0};
         BootstrapState.tickLoading();
         try {
-            Pipeline.loadPipeline();
             Pipeline.build();
             RendererProxy.warmupCurrentPipeline(
                     (phase, completed, total) -> {

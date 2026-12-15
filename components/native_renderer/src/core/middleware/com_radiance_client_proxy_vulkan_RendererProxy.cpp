@@ -468,61 +468,19 @@ JNIEXPORT jint JNICALL Java_com_radiance_client_proxy_vulkan_RendererProxy_setGu
                                                                                           jclass,
                                                                                           jint role) {
     jint previous = 0;
-    jni::invokeVoid(env, "GUI draw role", [&] {
-        if (role < 0 || role > 2) throw std::invalid_argument("Unknown GUI draw role");
-        auto framework = Renderer::instance().framework();
-        if (!framework || !framework->isRunning()) return;
-        auto context = framework->safeAcquireCurrentContext();
-        if (!context) return;
-        previous = static_cast<jint>(context->fgGuiRole);
-        context->fgGuiRole = static_cast<mcvr::ui::GuiRole>(role);
-    });
+    jni::invokeVoid(
+        env, "GUI draw role",
+        [&] {
+            if (role < 0 || role > 2) throw std::invalid_argument("Unknown GUI draw role");
+            auto framework = Renderer::instance().framework();
+            if (!framework || !framework->isRunning()) return;
+            auto context = framework->acquireOverlayContext();
+            if (!context) return;
+            previous = static_cast<jint>(context->fgGuiRole);
+            context->fgGuiRole = static_cast<mcvr::ui::GuiRole>(role);
+        },
+        jni::BoundaryPolicy::producerOverlay);
     return previous;
-}
-
-JNIEXPORT jboolean JNICALL Java_com_radiance_client_proxy_vulkan_RendererProxy_postBlur(JNIEnv *env, jclass) {
-    jboolean recorded = JNI_FALSE;
-    jni::invokeVoid(env, "Post blur", [&] {
-        auto framework = Renderer::instance().framework();
-        if (framework == nullptr || !framework->isRunning()) return;
-        auto context = framework->safeAcquireCurrentContext();
-        if (context == nullptr) return;
-        auto pipelineContext = framework->pipeline()->acquirePipelineContext(context);
-        if (pipelineContext != nullptr && pipelineContext->uiModuleContext != nullptr) {
-            // This entry is the full-screen Screen background blur, not an
-            // arbitrary off-screen filter. Its menu frame must not generate.
-            context->fgGui.fullScreenBlur = true;
-            pipelineContext->uiModuleContext->postBlur(6);
-            recorded = JNI_TRUE;
-        }
-    });
-    return recorded;
-}
-
-JNIEXPORT jboolean JNICALL Java_com_radiance_client_proxy_vulkan_RendererProxy_postEntityEffect(JNIEnv *env,
-                                                                                                jclass,
-                                                                                                jint effect) {
-    jboolean recorded = JNI_FALSE;
-    jni::invokeVoid(env, "Vanilla entity post effect", [effect, &recorded] {
-        OverlayPostPipelineType type;
-        switch (effect) {
-            case 0: type = CREEPER; break;
-            case 1: type = SPIDER; break;
-            case 2: type = INVERT; break;
-            default: throw std::invalid_argument("Unknown vanilla entity post-effect id");
-        }
-
-        auto framework = Renderer::instance().framework();
-        if (framework == nullptr || !framework->isRunning()) return;
-        auto context = framework->safeAcquireCurrentContext();
-        if (context == nullptr) return;
-        auto pipelineContext = framework->pipeline()->acquirePipelineContext(context);
-        if (pipelineContext != nullptr && pipelineContext->uiModuleContext != nullptr) {
-            pipelineContext->uiModuleContext->postEntityEffect(type);
-            recorded = JNI_TRUE;
-        }
-    });
-    return recorded;
 }
 
 JNIEXPORT jint JNICALL Java_com_radiance_client_proxy_vulkan_RendererProxy_beginGpuProfile(JNIEnv *env, jclass) {

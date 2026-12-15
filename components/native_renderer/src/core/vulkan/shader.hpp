@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/all_extern.hpp"
+#include "core/core_export.hpp"
 
 #include <cstdint>
 #include <filesystem>
@@ -101,12 +102,13 @@ class Shader : public SharedObject<Shader> {
     Shader(std::shared_ptr<Device> device, CompileResult compileResult);
     ~Shader();
 
-    static CompileResult compileGlslToSpv(std::string sourcePath,
-                                          VkShaderStageFlagBits stage,
-                                          std::unordered_map<std::string, std::string> definitions = {},
-                                          std::vector<std::string> includeDirectories = {},
-                                          std::string injectedSource = "",
-                                          const std::filesystem::path &cacheDir = {});
+    static MCVR_CORE_API CompileResult compileGlslToSpv(std::string sourcePath,
+                                                        VkShaderStageFlagBits stage,
+                                                        std::unordered_map<std::string, std::string> definitions = {},
+                                                        std::vector<std::string> includeDirectories = {},
+                                                        std::string injectedSource = "",
+                                                        const std::filesystem::path &cacheDir = {},
+                                                        std::string sourceOverride = "");
 
     VkShaderModule &vkShaderModule();
 

@@ -867,6 +867,10 @@ bool prepareSurfaceDirectLight(out PendingCelestialLight pending, SampledSurface
 
 void main() {
 #if VPT_SECONDARY_ONLY
+    if (rayReconstructionQuery(mainRay)) {
+        mainRay.hitT = gl_HitTEXT;
+        return;
+    }
     uint firstDielectricSample = mainRay.pad0;
 #endif
     uint instanceID = gl_InstanceCustomIndexEXT;
@@ -892,13 +896,13 @@ void main() {
         p0, p1, p2, m0, m1, m2);
     if (!selectMainSurfaceLayer(mainRay,geometryBufferIndex,gl_PrimitiveID,
         vec3(1.0-attribs.x-attribs.y,attribs),gl_HitKindEXT==gl_HitKindFrontFacingTriangleEXT,
-        gl_WorldRayOriginEXT,gl_WorldRayDirectionEXT,worldUBO.seed,gl_HitTEXT,
-        mat3(gl_ObjectToWorldEXT),p0,p1,p2,m0,m1,m2)) { raySetStop(mainRay, true); return; }
+        sceneCameraPosition(gl_WorldRayOriginEXT, worldUBO),gl_WorldRayDirectionEXT,worldUBO.seed,gl_HitTEXT,
+        mat3(sceneCameraPose(gl_ObjectToWorldEXT, worldUBO)),p0,p1,p2,m0,m1,m2)) { raySetStop(mainRay, true); return; }
 
 
     vec3 baryCoords = vec3(1.0 - (attribs.x + attribs.y), attribs.x, attribs.y);
     interpolateColourField(m0,m1,m2,baryCoords);
-    vec3 planeHitWorldPos = gl_WorldRayOriginEXT + gl_WorldRayDirectionEXT * gl_HitTEXT;
+    vec3 planeHitWorldPos = sceneCameraPosition(gl_WorldRayOriginEXT, worldUBO) + gl_WorldRayDirectionEXT * gl_HitTEXT;
     vec3 baseViewDir = -mainRay.direction;
 
     uint packedData = m0.packedData;
@@ -937,7 +941,7 @@ void main() {
     vec3 dposdv = vec3(0.0, 1.0, 0.0);
     bool hasHeightMapSurface = false;
     float maxDepthWorld = 0.0;
-    mat3 objectToWorld = mat3(gl_ObjectToWorldEXT);
+    mat3 objectToWorld = mat3(sceneCameraPose(gl_ObjectToWorldEXT, worldUBO));
     mat3 normalMatrix = mat3(gl_WorldToObject3x4EXT);
     vec3 baseGeoNormal =
         normalizeF(normalMatrix * cross(p1.pos - p0.pos, p2.pos - p0.pos), vec3(0.0, 1.0, 0.0));
@@ -1073,7 +1077,6 @@ void main() {
     rayStoreMaterial(mainRay, surface.albedoValue, surface.mat.f0, surface.mat.roughness, surface.mat.metallic,
                      surface.mat.transmission, surface.mat.ior, surface.mat.emission);
     rayStoreCoverage(mainRay, surface.coverageAlpha, isCoverageAlphaMode(alphaMode) && surface.mat.transmission <= EPS);
-    rayStoreAux(mainRay, isWaterMaterial ? vec2(VPT_FFT_WATER_ORIGIN_BIAS, 1.0) : vec2(0.0));
 
     if (prepareImagingMedium(mainRay, surface.mat.transmission, surface.mat.ior, surface.albedoValue,
         instanceAppearances.values[geometryBufferIndex].materialFlags,
@@ -1082,13 +1085,13 @@ void main() {
         baryCoords.x*p0.pos+baryCoords.y*p1.pos+baryCoords.z*p2.pos,
         max(vec3(0.000001),0.000000476837158203125 *
             (abs(p0.pos)*baryCoords.x+abs(p1.pos)*baryCoords.y+abs(p2.pos)*baryCoords.z)),
-        baseGeoNormal, gl_HitTEXT)) {
+        baseGeoNormal, gl_HitTEXT, gl_WorldRayOriginEXT, gl_WorldRayDirectionEXT)) {
         if ((mainRay.boundaryFlags & mediumOpaqueProbePending) == mediumOpaqueProbePending) {
-            dmat3 linear = dmat3(mat3(gl_ObjectToWorldEXT));
-            dvec3 a = linear * dvec3(p0.pos) + dvec3(gl_ObjectToWorldEXT[3]);
+            dmat3 linear = dmat3(mat3(sceneCameraPose(gl_ObjectToWorldEXT, worldUBO)));
+            dvec3 a = linear * dvec3(p0.pos) + dvec3(sceneCameraPose(gl_ObjectToWorldEXT, worldUBO)[3]);
             dvec3 n = normalize(cross(linear * (dvec3(p1.pos) - dvec3(p0.pos)),
                                       linear * (dvec3(p2.pos) - dvec3(p0.pos))));
-            dvec3 hit = dvec3(gl_WorldRayOriginEXT) + double(gl_HitTEXT) * dvec3(gl_WorldRayDirectionEXT);
+            dvec3 hit = dvec3(sceneCameraPosition(gl_WorldRayOriginEXT, worldUBO)) + double(gl_HitTEXT) * dvec3(gl_WorldRayDirectionEXT);
             // Preserve only the small perpendicular correction in the pending payload.
             mainRay.prevScenePos = vec3(dot(a - hit, n) * n);
         }
@@ -1108,18 +1111,22 @@ void main() {
             vec3 local = baryCoords.x * p0.pos + baryCoords.y * p1.pos + baryCoords.z * p2.pos;
             vec3 localDisplacement = baryCoords.x * (previousLocal0 - p0.pos) +
                 baryCoords.y * (previousLocal1 - p1.pos) + baryCoords.z * (previousLocal2 - p2.pos);
-            mainRay.prevScenePos = reconstructionInterfaceDisplacement(gl_ObjectToWorldEXT, previousTransform, local,
-                localDisplacement);
+            mainRay.prevScenePos = reconstructionInterfaceDisplacement(gl_ObjectToWorldEXT, previousTransform,
+                worldUBO.sceneCameraOffset.xyz, local, localDisplacement);
             mainRay.hasPrevScenePos |= reconstructionInterfaceDisplacementBit;
         }
         if (deltaSurface) {
             vec3 previousNormal = reconstructionPreviousNormal(surface.shadingNormal,
-                mat3(gl_ObjectToWorldEXT) * (p1.pos - p0.pos), mat3(gl_ObjectToWorldEXT) * (p2.pos - p0.pos),
+                mat3(sceneCameraPose(gl_ObjectToWorldEXT, worldUBO)) * (p1.pos - p0.pos), mat3(sceneCameraPose(gl_ObjectToWorldEXT, worldUBO)) * (p2.pos - p0.pos),
                 mat3(previousTransform) * (previousLocal1 - previousLocal0),
                 mat3(previousTransform) * (previousLocal2 - previousLocal0));
             // Quantize the change, so a stationary tilted normal keeps the same
             // precision on both sides of the temporal reconstruction.
+#if VPT_SPARSE_GUIDE_READER
+            mainRay.directLightRadiance = previousNormal - mainRay.normal;
+#else
             imageStore(rayMaterialStateImage, rayMaterialStateCoord(3), vec4(previousNormal - mainRay.normal, 0.0));
+#endif
             mainRay.hasPrevScenePos |= reconstructionPreviousNormalBit;
         }
     }
@@ -1186,11 +1193,18 @@ void main() {
 #else
             float branchFloor = VPT_TRANSPARENT_SPLIT_MODE == VPT_TRANSPARENT_SPLIT_MODE_BALANCED &&
                 rayDirectImage(mainRay) && rayBounce(mainRay) == 0u ? VPT_TRANSPARENT_BRANCH_FLOOR : 0.0;
+            // Equal quotas in each 2x2 preserve reflected highlights. The BSDF
+            // still applies Fresnel / probability and excludes impossible lobes.
+            if (branchFloor > 0.0 && balancedSmoothInterface(currentSurface.mat.roughness,
+                    currentSurface.mat.f0.r, mainRay.boundaryEta)) branchFloor = 0.5;
             float selection = branchFloor > 0.0 ?
                 dielectricBalancedSelection(gl_LaunchIDEXT.xy, worldUBO.samplingFrameIndex, worldUBO.samplingSeed) : -1.0;
 #endif
+            bool totalReflection;
             bsdf = sampleDielectricWithSelection(currentSurface.mat, -currentViewDir, currentSurface.shadingNormal, currentSurface.geometricNormal,
-                mainRay.boundaryEta, branchFloor, selection, mainRay.seed, sampleDir, pdf, lobeType);
+                mainRay.boundaryEta, branchFloor, selection, mainRay.seed, sampleDir, pdf, lobeType, totalReflection);
+            if (cameraInternalStep(mainRay, totalReflection, uint(RADIANCE_REFLECTION_LIMIT)))
+                mainRay.stateBits |= rayInternalChainBit;
         } else {
             bsdf = DisneySample(currentSurface.mat, currentViewDir, currentSurface.shadingNormal, sampleDir, pdf,
                                 mainRay.seed, lobeType);
@@ -1217,9 +1231,8 @@ void main() {
 #endif
         {
             if (hasFftWaterSurface) {
-                vec3 exitNormal = dot(sampleDir, currentSurface.geometricNormal) >= 0.0 ? currentSurface.geometricNormal :
-                                                                                           -currentSurface.geometricNormal;
-                mainRay.origin = offsetQueryOrigin(planeHitWorldPos, baseGeoNormal, sampleDir);
+                mainRay.origin = offsetQueryOrigin(planeHitWorldPos, baseGeoNormal, sampleDir,
+                    sceneTracePosition(planeHitWorldPos, worldUBO));
 #if !VPT_SECONDARY_ONLY
             } else if (hasHeightMapSurface) {
                 vec3 exitBasePos =
@@ -1269,8 +1282,7 @@ void main() {
         shadowRay.throughput = vec3(1.0);
         shadowRay.queryPadding = 0u;
         shadowRay.pad0 = pendingLight.source;
-        traceRayEXT(topLevelAS, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT, pendingLight.mask, 0, 0, 0,
-                    pendingLight.origin, 0.0001, pendingLight.direction, 1000.0, 1);
+        traceRayEXT(topLevelAS, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT, pendingLight.mask, 0, 0, 0,sceneTracePosition(pendingLight.origin, worldUBO), 0.0001, pendingLight.direction, 1000.0, 1);
         vec3 directLight = shadowRay.radiance * pendingLight.weight;
         mainRay.directLightRadiance = directLight;
         mainRay.radiance += directLight;

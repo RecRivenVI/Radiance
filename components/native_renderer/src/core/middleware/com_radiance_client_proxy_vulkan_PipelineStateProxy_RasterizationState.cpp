@@ -8,21 +8,6 @@
 #include "core/render/renderer.hpp"
 
 extern "C" {
-JNIEXPORT void JNICALL Java_com_radiance_client_proxy_vulkan_PipelineStateProxy_00024RasterizationState_setLineWidth(
-    JNIEnv *env, jclass, jfloat lineWidth) {
-    jni::invokeVoid(
-        env, "JNI com.radiance.client.proxy.vulkan.PipelineStateProxy$RasterizationState.setLineWidth",
-        [&] {
-            auto framework = Renderer::instance().framework();
-            if (framework == nullptr) return;
-            auto context = framework->acquireOverlayContext();
-            auto pipelineContext = framework->pipeline()->acquirePipelineContext(context);
-            mcvr::state_audit::context();
-            pipelineContext->uiModuleContext->setOverlayLineWidth(lineWidth);
-        },
-        jni::BoundaryPolicy::producerOverlay);
-}
-
 JNIEXPORT void JNICALL
 Java_com_radiance_client_proxy_vulkan_PipelineStateProxy_00024RasterizationState_vkSetPolygonMode(JNIEnv *env,
                                                                                                   jclass,

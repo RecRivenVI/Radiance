@@ -116,7 +116,7 @@ class PaintingModelCaptureTest {
         assertEquals(3, queries[0]);
         assertEquals(0, PaintingModelCapture.light(null, BlockPos.ZERO, () -> ++queries[0]));
         assertEquals(3, queries[0]);
-        try (var preview = com.radiance.client.render.RasterPreviewScope.enter()) {
+        try (var preview = com.radiance.api.render.RasterPreviewScope.enter()) {
             assertEquals(4, PaintingModelCapture.light(null, BlockPos.ZERO, () -> ++queries[0]));
         }
     }
@@ -145,7 +145,7 @@ class PaintingModelCaptureTest {
                         PaintingModelCapture.renderLit(
                                 null, null, lights, null, (pose, consumer) -> {}));
         assertEquals(0, PaintingModelCapture.light(null, BlockPos.ZERO, () -> 19));
-        try (var preview = com.radiance.client.render.RasterPreviewScope.enter()) {
+        try (var preview = com.radiance.api.render.RasterPreviewScope.enter()) {
             assertEquals(19, PaintingModelCapture.light(null, BlockPos.ZERO, () -> 19));
         }
     }

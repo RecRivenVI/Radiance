@@ -5,7 +5,6 @@ import com.radiance.client.vertex.RigidModelCapture;
 import com.radiance.mixin_related.SourceCompatibility;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.function.IntSupplier;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.block.model.ItemOverrides;
 import net.minecraft.client.renderer.entity.EntityRenderer;
@@ -19,6 +18,8 @@ import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.neoforged.bus.EventBus;
 import net.neoforged.bus.ListenerList;
+import net.neoforged.neoforge.client.event.RenderItemInFrameEvent;
+import net.neoforged.neoforge.client.event.RenderLivingEvent;
 import net.neoforged.neoforge.client.event.RenderNameTagEvent;
 import net.neoforged.neoforge.client.extensions.common.IClientItemExtensions;
 import net.neoforged.neoforge.common.NeoForge;
@@ -31,6 +32,7 @@ public final class EntityResidentTracker {
         void radiance$residentEntity(Entry entry);
     }
 
+    // The retained PT body has no lightmap inputs. Live callbacks sample light separately.
     public record Inputs(
             Class<?> renderer,
             double x,
@@ -38,7 +40,6 @@ public final class EntityResidentTracker {
             double z,
             float yaw,
             float pitch,
-            int light,
             Object appearance) {}
 
     public static final class Entry {
@@ -71,34 +72,46 @@ public final class EntityResidentTracker {
         generation = frame == null ? -1 : frame.resourceGeneration();
     }
 
-    public static boolean nameTagsCanUseRendererEvents() {
-        // This loader has no public listener-count query. If its implementation differs, use the
-        // ordinary renderer so all listeners still receive the original event and its buffers.
-        var listeners = NameTagListeners.LIST;
-        return listeners == null || listeners.getListeners().length != 0;
+    // Listener lists stay live across registration/removal. Only callbacks that can
+    // replace or cancel a body disqualify that kind of body from reuse.
+    private static final ListenerList NAMES = listeners(RenderNameTagEvent.class);
+    private static final ListenerList ITEMS = listeners(RenderItemInFrameEvent.class);
+    private static final ListenerList PRE = listeners(RenderLivingEvent.Pre.class);
+    private static final ListenerList POST = listeners(RenderLivingEvent.Post.class);
+
+    private static ListenerList listeners(Class<?> type) {
+        try {
+            if (!(NeoForge.EVENT_BUS instanceof EventBus bus)) return null;
+            var method = EventBus.class.getDeclaredMethod("getListenerList", Class.class);
+            if (!method.trySetAccessible()) return null;
+            return (ListenerList) method.invoke(bus, type);
+        } catch (ReflectiveOperationException | RuntimeException ignored) {
+            return null;
+        }
     }
 
-    private static final class NameTagListeners {
-        static final ListenerList LIST = resolve();
+    private static boolean active(ListenerList list) {
+        return list == null || list.getListeners().length != 0;
+    }
 
-        private static ListenerList resolve() {
-            try {
-                if (!(NeoForge.EVENT_BUS instanceof EventBus bus)) return null;
-                var method = EventBus.class.getDeclaredMethod("getListenerList", Class.class);
-                if (!method.trySetAccessible()) return null;
-                return (ListenerList) method.invoke(bus, RenderNameTagEvent.class);
-            } catch (ReflectiveOperationException | RuntimeException ignored) {
-                return null;
-            }
-        }
+    public boolean liveNames() {
+        return active(NAMES);
+    }
+
+    public static boolean moving(Entity entity) {
+        return entity.xOld != entity.getX()
+                || entity.yOld != entity.getY()
+                || entity.zOld != entity.getZ()
+                || entity.yRotO != entity.getYRot()
+                || entity.xRotO != entity.getXRot();
     }
 
     public Inputs describe(
             Minecraft client,
             Entity entity,
             EntityRenderer<?> renderer,
-            float partial,
-            IntSupplier light) {
+            com.radiance.adapter.vanilla.VanillaLayerAdapter.Description layers,
+            float partial) {
         if (generation < 0
                 || !(entity instanceof Source)
                 || entity.isRemoved()
@@ -113,11 +126,7 @@ public final class EntityResidentTracker {
                         .getName()
                         .startsWith("net.minecraft.client.renderer.entity.")
                 || !SourceCompatibility.producer(renderer.getClass())
-                || entity.xOld != entity.getX()
-                || entity.yOld != entity.getY()
-                || entity.zOld != entity.getZ()
-                || entity.yRotO != entity.getYRot()
-                || entity.xRotO != entity.getXRot()) return null;
+                || moving(entity)) return null;
 
         Object appearance;
         if (entity.getClass() == Painting.class) {
@@ -126,17 +135,31 @@ public final class EntityResidentTracker {
         } else if (entity.getClass() == ItemFrame.class
                 || entity.getClass() == net.minecraft.world.entity.decoration.GlowItemFrame.class) {
             var frame = (ItemFrame) entity;
+            if (!frame.getItem().isEmpty() && active(ITEMS)
+                    || frame.getItem().has(net.minecraft.core.component.DataComponents.MAP_ID))
+                return null;
             var item = staticItem(client, frame.getItem());
             if (item == null) return null;
             appearance = List.of(frame.getDirection(), frame.getRotation(), item);
         } else if (entity.getClass() == ArmorStand.class) {
             var stand = (ArmorStand) entity;
-            if (stand.level().getGameTime() - stand.lastHit < 5
+            // The layer list can change while the entity and equipment stay identical.
+            if (!(renderer
+                            instanceof
+                            net.minecraft.client.renderer.entity.ArmorStandRenderer actual)
+                    || !layers.compatible()
+                    || layers.hasIndependentLayers()
+                    || !SourceCompatibility.producer(actual.getModel().getClass())
+                    || active(PRE)
+                    || active(POST)
+                    || stand.level().getGameTime() - stand.lastHit < 5
                     || stand.hurtTime != 0
                     || stand.deathTime != 0
                     || stand.yBodyRot != stand.yBodyRotO
                     || stand.yHeadRot != stand.yHeadRotO) return null;
             var content = new ArrayList<>();
+            content.add(actual.getModel());
+            content.add(layers.inputs());
             content.add(stand.isSmall());
             content.add(stand.isShowArms());
             content.add(stand.isNoBasePlate());
@@ -171,7 +194,8 @@ public final class EntityResidentTracker {
                     if (stack == null) return null;
                     appearance = List.of(state, itemState.itemTransform(), stack);
                 }
-                case Display.TextDisplay text when text.textRenderState() != null ->
+                // This source draws its name into the text display's own split output.
+                case Display.TextDisplay text when !liveNames() && text.textRenderState() != null ->
                         appearance = List.of(state, text.textRenderState());
                 default -> {
                     return null;
@@ -186,7 +210,6 @@ public final class EntityResidentTracker {
                 entity.getZ(),
                 entity.getYRot(),
                 entity.getXRot(),
-                light.getAsInt(),
                 appearance);
     }
 

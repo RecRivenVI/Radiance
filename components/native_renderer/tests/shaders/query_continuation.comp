@@ -18,6 +18,7 @@ struct MockWorld {
     float fadeStart;
     float fadeEnd;
 };
+vec3 sceneTracePosition(vec3 position, MockWorld camera) { return position; }
 MockWorld worldUBO;
 MainRay mainRay;
 uint mode, eventCount;
@@ -91,6 +92,16 @@ bool splitDispatch(bool firstPerson) {
     bool useTransparentSplit=true;
     int startBounce=1,isHand=0;
     mainRay.geometricNormal=firstHitNormal;
+    // Sibling rays start from independent streams and continue after their VNDF sample.
+    for (uint branch = 0u; branch < 2u; ++branch) {
+        uint salt = branch == 0u ? 0x9E3779B9u : 0x3C6EF372u;
+        uint expected = xxhash32(uvec3(mainRay.seed, salt, worldUBO.seed));
+        rand(expected);
+        rand(expected);
+        MainRay child;
+        if (!initTransparent(mainRay, firstHitMat.roughness, firstHitIncomingDirection, firstHitNormal,
+                firstHitWorldPos, salt, branch == 0u, child) || child.seed != expected) return false;
+    }
     // PRODUCTION_SPLIT
     return hasTransparentReflection && hasTransparentRefraction
         && transparentReflectionRadiance.x==2.0 && transparentReflectionRadiance.y==0.0

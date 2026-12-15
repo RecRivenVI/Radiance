@@ -1,3 +1,4 @@
+#include "core/render/primary_relocations.hpp"
 #include "core/render/chunk_trace.hpp"
 #include "core/world_pipeline/section_admission.hpp"
 #include "com_radiance_client_proxy_world_ChunkProxy.h"
@@ -286,25 +287,38 @@ JNIEXPORT void JNICALL Java_com_radiance_client_proxy_world_ChunkProxy_markChunk
         jni::BoundaryPolicy::frameHandoff);
 }
 
-JNIEXPORT void JNICALL Java_com_radiance_client_proxy_world_ChunkProxy_relocateSingle(
-    JNIEnv *env, jclass, jlong index, jint originX, jint originY, jint originZ, jlong generation) {
-    const auto handled = jni::invoke<bool>(
-        env, "Prepare primary section relocation", false,
+extern "C" JNIEXPORT void JNICALL Java_com_radiance_client_proxy_world_ChunkProxy_relocateBatch(JNIEnv *env,
+                                                                                                jclass,
+                                                                                                jlongArray records) {
+    std::vector<mcvr::PrimaryRelocation> pending;
+    jni::invokeVoid(
+        env, "Stage primary section relocation batch",
         [&] {
+            if (!records) throw std::invalid_argument("Null primary relocation records");
+            std::vector<jlong> words(size_t(env->GetArrayLength(records)));
+            if (words.empty()) return;
+            env->GetLongArrayRegion(records, 0, jsize(words.size()), words.data());
+            if (env->ExceptionCheck()) return;
+            const auto decoded = mcvr::decodePrimaryRelocations(std::span(words));
+            pending.reserve(decoded.size());
             auto &renderer = Renderer::instance();
             auto chunks = renderer.sectionInput();
-            const glm::ivec3 origin(originX, originY, originZ);
-            if (!chunks || chunks->settleUnpublishedPrimary(index, generation, origin)) return true;
-            auto *slot = renderer.framework()->producerWorldInput();
-            return slot && chunks->stagePrimaryRelocation(*slot, index, generation, origin);
+            if (!chunks) return;
+            auto *slot = renderer.framework() ? renderer.framework()->producerWorldInput() : nullptr;
+            for (const auto &row : decoded) {
+                const glm::ivec3 origin(row.origin[0], row.origin[1], row.origin[2]);
+                if (chunks->settleUnpublishedPrimary(row.index, row.generation, origin)) continue;
+                if (slot && chunks->stagePrimaryRelocation(*slot, row.index, row.generation, origin)) continue;
+                pending.push_back(row);
+            }
         },
         jni::BoundaryPolicy::frameHandoff);
-    if (handled || env->ExceptionCheck()) return;
-
-    jni::invokeVoid(env, "JNI com.radiance.client.proxy.world.ChunkProxy.relocateSingle", [&] {
+    if (pending.empty() || env->ExceptionCheck()) return;
+    jni::invokeVoid(env, "Publish primary section relocation batch", [&] {
         auto world = Renderer::instance().world();
-        if (world == nullptr) return;
-        world->chunks()->relocateChunk(index, originX, originY, originZ, generation);
+        if (!world) return;
+        for (const auto &row : pending)
+            world->chunks()->relocateChunk(row.index, row.origin[0], row.origin[1], row.origin[2], row.generation);
     });
 }
 

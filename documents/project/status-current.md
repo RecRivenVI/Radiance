@@ -1,49 +1,69 @@
 # 当前项目状态
 
-## 当前交接锚点
+## 交接锚点
 
-- 2026-12-06，用户正式批准19:08:30事件精确恢复，允许继续构建/重放/实机；新登记recovery-190830-32gib.json，原标记与safety-stop.json不改写。长期策略改为提交硬线32 GiB、启动建议42 GiB，物理硬线20 GiB、automaticRetry=false及deviceLost即停不变。
-- 原件在performance-vanilla/result/phase1-performance-closeout/wave0-clean-city-flight-a-TIMED-r32-1440-20261206-190703；本次许可只覆盖该SHA对应事件，不批准未来新故障。见[本轮实验](../research/experiment-phase1_performance_closeout.md)。
-- [SER扩展](backlog-ser_expansion.md)为独立跨阶段任务，不属于Phase1/2/3，暂停至驱动或相关运行环境更新后另行评估。本轮禁止SHaRC、optical-guides和其他新管线SER，只保留secondary/coverage。Step3原始故障现场与safety-stop.json不改写。
-- 3.0目录共享保留：按视图不可变版本、有界退休池、无外部引用才复用持久staging/设备缓冲。每槽独立SBT解析快照和区域视图不改；media20通过，动态快飞未证实CPU/分配缩减（A三份、B四份2MiB）。
-- 3A两原型已完成18窗中的12窗对照，但无两景共同收益；三份着色器精确恢复到开工状态，新增helper已回收，P0/P1-1b/Step2旧改动保留。SHaRC SER仅离线包试验，未进入正式默认。
+- [Phase 1 已签收](phase-1.1-native_overhaul.md)。玩家已在 Prism 试玩[Java 渲染平台](milestone-java_platform.md)主包 `b863cc669cf13416`、配套包 `4a3c88349d7ac0c8`。平台的 19 个隔离运行与画面对照见 `build/platform/review.html`。
+- 玩家确认[屋顶生物群](milestone-java_platform.md#屋顶生物群)帧率恢复。Prism 主包已更新至 `29b185398d8745a7`，修复移动平台附近按 `F3+B` 崩溃，原生库 `ae4745241b76bff5` 与配套包不变。存档副本连续切换六次通过。旋风人风圈铺满画面时，单只也会显著增加透明分裂开销，保留现有效果。验证见 `build/horde/f3b/`，符号见 `build/platform/link-symbols-horde1/current.json`。
+- 半透明下一步先在同一机位对比随机覆盖和分层重建。单只旋风人风圈铺满画面时，分层重建约 24 FPS，隐藏风圈约 43 FPS。后者只用于定位开销，尚无同机位随机覆盖成绩。普通半透明和玻璃的采样选项分别控制。
+- 2026-12-15 整理前两仓占用 19.801 GiB。构件身份、验证和回收清单见本机 `build/checkpoint-20261215/`。大构建或隔离运行前按[清理规程](../development/procedure-build.md#测试环境与清理)核对空间。需要完整安装目录时从构建任务恢复依赖。
+- 光学密点、跑图与首次物品栏专项暂告一段落。主线不改玩家当前的介质预算、前后景混合方式或重建设置。
 
-## 构件与验证
+## 跑图与创造物品栏
 
-- Step2为基线A，原 `build/step2-frametime-stability/identity.json`、safety-stop.json不变；新位置见 `build/step3-gpu-hotpaths/baseline-relocation.json`。
-- 3.0原离线收据retained-runtime-identity.json保留不改；其中normal路径为可变链接输出，不将其当作冻结身份。原件与停止证据继续保留。
-- 最终候选B已冻结于build/phase1-performance-closeout/identity.json，JAR/DLL/算法包/Probe完整SHA与符号以该文件为准；Normal/Replay为PDB age455/453，均256项Audit。双Pass、spotlessApply check verifyRelease、88/88 Host及29/29 GPU通过，20热点SPIR-V与3%守卫通过。旧160项Replay只用于已结束Audit=0原型，不混用布局。
-- 最终B与同链A的RR media20均通过，20点位并排已查看；RR/NRD optical-motion各四组8帧通过并逐帧目检。流体/实体动画相位有差异，不宣称逐像素等价。最终120个非加载正式窗/40组夹逼、完整加载三窗及五组sparse运动截图已完成。
-- closeout-receipt.json保留19:08停止时状态，后续恢复不改写该收据。失败实例944文件经SHA核对保存在stopped-instance.zip或冻结输入引用，原标记/日志不动；可重建实例已入回收站，Native增量缓存保留。
-- 新32/42守卫9项测试通过。8个干净Wave0窗齐全：城市/城堡TIMED快飞16.199/18.202ms，P99为38.917/42.354ms，提交最低52.69/46.59GiB。新Top10把主要等待进一步定位到持久光栅缓冲分配/释放及纹理寻址配置，尚未改动其同步。
-- 幕墙Audit完成689帧：引导平均3.47次trace/像素、最长11次，全像素分支/入队1.00006；coverageJobs/cameraQueries/薄壁接触均0，Wave1C跳过。4+2预算幕墙队列净省1.313ms、漂移0.212ms；独立主lobe原型两景队列净省0.320/0.541ms。两项已进入候选，coverage仍6+6、NRD仍分离lobe，待最终门禁。
-- RR/NRD各四组8帧预算运动门禁及capture=false真实RR斜视幕墙运动图已查看，样本未见明显新增撕裂/发黑；原生Capture强制输出分离引导，不用于证明RR主lobe选择。CPU候选含3ms FIFO时间片、同批光照邻区通知合并、均匀材质属性复用及原生long键；未形成稳定快飞CPU净益，单个长任务仍可超过预算。
-- 最终B两图独立JFR已齐，光照大映射克隆仍居Render thread分配前列；城市/城堡GC暂停62/120次，最长37.134/22.260ms。未改光照发布并发边界或Native同步；诊断不计正式性能。原型浮点重复读回已回收，关键图/统计、冻结A及故障原件保留。
-- 重放显式使用identity中的冻结Replay路径，runtime重复Replay DLL/PDB已回收；normal runtime为可变链接输出，不能当冻结身份。Native增量缓存、最终A/B、配套符号、P1-1b、S5及故障原件保留。
+- 2026-12-14 玩家已体验跑图版，反馈帧时间更稳定，首次开物品栏无明显波动。当时使用主包 `46689597041abc64`，Extra `d166906ffd9b3a44`，core `0e296d7bd4bf8c94`，PDB age 510。当前原生库的构件与符号索引见 `build/platform/current-native.json`。
+- 当前开发候选包含创造物品栏候选 `a1ed9904dd6225ab` 的改动。模组会在资源重载后替换同名着色器，故在创造模式进图时预热当时生效的实体实心材质。带模组的隔离存档使用同一探针，机械动力主分类 203 件物品，首次绘制帧间隔从 147.0 降至 29.0 ms，再次打开为 15.8 ms。记录见 `build/sunrise/inventory.json`。
+- 移动时复用重合区段，减少构建队列、面遮挡键和光照快照的分配。仍逐面执行可见性判断。动画纹理只跳过内容未变的辅助贴图上传，保留动态发光。修复复用顶层加速结构时，场景实例在读取采样键前就已释放的问题。
+- 资源重载后预热常用的物品栏着色器。创造模式在接收世界画面关闭时按连接的内容和权限准备标签页与搜索，进入世界时会多做这部分工作。
+- RTX 4080 SUPER，RTX Remix Castle 32 视距快飞 60 秒。SPBR、DLSS-RR 均衡 2K、12 次反射、8 次折射，关闭补帧。光学试玩版 / 新版 / 光学试玩版复跑，平均 42.6 / 54.0 / 43.1 FPS，最慢一秒 23.5 / 38.0 / 21.8 FPS，P99 为 50.28 / 34.58 / 53.06 ms。超过 33.3 ms 的有 433 / 41 / 448 帧，超过 50 ms 的有 27 / 1 / 33 帧。停飞后首次观测到积压清空为 26.3 / 16.1 / 16.1 秒。
+- 单独实测预热改动时，创造物品栏首次打开与首绘共两个帧间隔。无客户端缓存时为 454 / 82 / 462 ms，有缓存时为 144 / 67 / 199 ms。后者进世界时加载界面关闭事件增加约 67 ms。最终包另带模组验证，首次约 51 ms，后三次中位约 32 ms。图表与身份见 `build/playability/review/index.html`、`build/playability/final-identity.json`。
+- 带 Extra、Create、Sable、Aeronautics 的城堡和城市快飞抽查 5,030 段、10,048,852 个顶点，逐段比对绘制层、方块实体和顶点内容，未发现差异。两图均为常规地图，未单独验证运动子世界。
+- VVL 1.4.370 同步校验下的介质、帧执行、光照重载、光照索引与区段快照均通过，未见校验错误或设备丢失。每窗 10 条存储图像格式警告与签收版同名、同格式。此次校验使用 NRD 与 FSR3，未复核 DLSS-RR 私有资源。
 
-## 默认与既有边界
+## 光学专项
 
-- 保持4/3/8、sparse_diffuse_indirect=false、worker=1、slots=3、SER auto；正式默认仍只启用已保留的secondary/coverage路径。出厂coverage=stochastic，对照显式layered，FG/Reflex/Audit关闭，无Voxy。
-- Step2 FRAME_ONLY城市/城堡均值净省0.707/0.496 ms；加载准备9.193 ms、P99净差−0.683 ms、持续安静未达等残余已并入本轮Wave2，不能以旧结果宣称终局达标。
-- contact-faces/VQ-02经用户批准撤出Step2及架构定版前阻断门禁。旧Step1 A和flags=3右半条同样缺面，旧阈值漏检；原图与探针不删，未宣称修复。
-- 第一阶段S5不含Voxy已于12-03封板，见[终局验收](../research/experiment-final_render_matrix.md)。Voxy近远景/LoD、两份故障原件、Sable残差入口、三景输入继续保留。
-- 无commit/push/reset，不触碰Prism；周额度常规30%暂停线、Standard、[当前守卫策略](../development/debugging-gpu_diagnostics.md#错误收尾)，不自动重试。
+- 玩家已体验光学版 `7a6a913c6d7993d4`，认可本次取舍。后续跑图版沿用相同的着色器。保留当前介质质量，待整体性能明确后再评估提高预算。
+- 2026-12-14 复核 Newport City 倾斜塔楼晨光机位。均衡采样在浅蓝染色玻璃上交错追踪明亮反射和较暗透射。在同次进图的 6 次转头中，有 2 次停下 80 帧后仍能看到点阵。排除自身模型仍可复现，固定分裂对照未见同类点阵。与倾斜面重复命中、玩家倒影细线分别处理。未改动光学默认值。原图对照见 `build/sunrise/index.html`。
+- RTX 4080 SUPER，2K 光线重建均衡，关闭插帧和读回，反射 12 次、折射 8 次。按均衡采样、随机散布、固定分裂的顺序列出平均 FPS，晨光原位 71.1/74.5/43.7，塔楼街道 42.0/41.0/21.2，街道放大 45.1/42.7/21.9，蓝玻璃内部 41.8/44.7/23.1。同一进程往返切换，街道起测时尚有区块收尾，20 个固定机位短窗见 `build/sunrise/split-summary.json`。
+- 候选 JAR `7a6a913c6d7993d4`，core `3d267b4f747b45f4`，default `e2d384ac1f7bb80b`，core PDB age 508。构件、[光学验证](../../validations/conformance-takeover/validation.md)、36 组原图对照、三版清晰度对比与理想平面光路图见 `build/optics-balance/` 下的 `final-identity-r4.json`、`optics-summary.json`、`review/index.html` 和 `review/light-path.html`。签收版按 `build/optics-quality/phase1-signed/signed-access.json` 复原。
+- RTX 4080 SUPER、32 视距、SPBR、DLSS-RR 均衡 1485×835 → 2560×1440、HDR、分层覆盖、8 次折射、关闭补帧。每机位预热 120 帧，分别采整帧和 GPU 分项各 4 秒。整帧 FPS 按 A1 / 候选 / A2 列出，短窗可见宿主漂移。
+- 同一倾斜塔楼的蓝玻璃内部，12 次反射相对试玩版为 19.76 / 40.81 / 20.70 FPS，相对签收版为 38.77 / 45.88 / 38.88 FPS。后一组用同一探针，P99 为 27.16 / 22.82 / 26.89 ms，引导约少 4.16 ms。分组数据见 `timings/anchor12.json`。两组采样时间和探针版本有差别，收益只在各组内比较。
+- 原配置 4 次反射，独立城市放大幕墙相对试玩版为 17.85 / 42.46 / 17.69 FPS。同窗孔换材质时，候选的 7 × 5 浅蓝染色窗较空窗多 1.10 ms，整面多 4.53 ms。普通玻璃为镂空对照。整面玻璃仍明显掉帧。产品默认次数不变。
+- 修正倾斜面近零距离重复命中、重建引导偏移与光线重排后的反射标记。12 次反射下，左侧弧线区域的 78,764 个像素中，反射命中距离小于万分之一格的像素数为试玩版 37,605 / 候选 0 / 试玩版复测 37,755。红框机位连续 48 帧对比，墙面亮度波动从 2.82 降到 0.28，暗部从 7.89 降到 0.68，单位为 RGB8 亮度级。白框两侧暗块来自介质内路径过早耗尽，4 次档对起始介质内连续全反射最多额外追 8 步，12 次档无额外步数。理想平面光路只用于归因。
+- 浅蓝玻璃横移时折射引导误差 P95 为 0.003 输入像素。放大静帧的灯块明暗振幅为签收版 3.02、试玩版 5.99、候选 4.59。远处不足一个输入像素的倒角与书脊细节仍可能变软。Newport City 幕墙中部连续转头的对齐亮度波动为 2.013，落在签收版的 1.847～2.186 之间，未证实普通城市转头时的残影稳定改善。
+- 同一候选以 12 / 4 / 12 复核。上限从 4 增至 12，倾斜塔楼内部的次级光线抽样段数增加 8.32%，楼外街道与放大幕墙分别增加 2.86% 与 3.10%。塔楼内部的 SHaRC 更新段数增加 25.82%。另两组关闭统计的计时显示，塔楼内部的更新耗时分别增加 0.90、0.87 ms，整帧分别增加 1.06、2.59 ms。计数与计时见 `timings/r4-depth-segments.json`、`timings/r4-repeat.json`。
+- 4 次反射分别用 SER 关闭、只用命中对象、自动重排检查，12 次另验两遍自动重排。共抽查 11,095,084 次返回，玻璃反射标记与像素坐标错配均为 0。独立关闭计数时，4 次反射机位的 SER 关 / 自动 / 关为 30.37 / 41.98 / 31.50 FPS。记录见 `ser-optics-r4.json`、`frame-comparison.json` 和上面的分段统计。
+- 薄玻璃内的黄绿长线与大片倒影分开检查。平法线下，诊断包让次级光线忽略玩家时，黄绿色检测从 392 行降至 0 行。正式候选保留玩家。两次复测各有 4、5 行局部细线，1,093,680 个输入像素的几何对照均无远离真实边角的过短命中。保留首次把大片反射计为细线的检查结果及两次运动探针退出超时的原件。探针改为等待原版区块保存结束，不再主动取消任务。
+- 放大双层半透明时，分层覆盖与随机覆盖的八帧亮度标准差均值分别为 0.132 与 0.312，随机覆盖仍有颗粒。未改动前后景混合。
+- 本地发行核验、97 项常规与 35 项 GPU 测试、七道门禁通过，20 个热路径变体最大体积增幅 1.16%。DLSS-RR 与 NRD＋FSR3 分别通过 4 组光学运动和 20 个介质视角。NRD 两窗开启 VVL 1.4.370 同步校验，0 错误，每窗仍有 10 条已有的存储图像格式警告。DLSS-RR 仅测功能、画面与性能，SDK 310.9.16 私有资源的两条同步错误仍单列。
+- 本轮保留 34 个主对照、功能与诊断窗口的汇总，另有 6 个签收版对照窗口。通过的历史观测日志中 452 份经逐文件 SHA-256 回读校验后归入 `validations/performance-vanilla/result/successful-observations-lossless.tar.zst`，按同名清单恢复。本轮中间产物经回收站退役，保留原始故障证据、冻结场景、关键帧和增量构建缓存。两仓约 15.8 GiB，仍超过 15 GiB 软线。
+- 最高依据：[渲染架构宪法](../design/principle-rendering_constitution.md)、[终极架构定案](../design/adr-16-final_architecture.md)、[现行文档入口](../design/overview-documentation.md)。
 
-## 下一顺位
+## 2026-12-11 签收基线
 
-1. 统一B已冻结；深层玻璃俄盘原型已淘汰。最终冻结城市队列净省0.200ms、漂移0.178ms；重玻璃仅补一组后净省1.908ms、漂移−0.011ms，原漂移组保留，不择优替换原记录。
-2. 终局快飞18窗完成：城市2K FRAME_ONLY净慢0.063ms，城堡净省0.502ms，但P99未改善，未达“不掉帧”；首组城市TIMED清理干扰单列。两图4K Perf快飞均无明确收益。真实RR玻璃墙各8帧及静态A/B已目检，无明显新增发黑/重影；截图停顿不计性能。
-3. 标准36窗及3组漂移各一次复核齐：B两图2K均值14.267/13.499ms、P99为22.825/27.261ms，尾帧未达16.67ms。幕墙2K TIMED净省0.907ms，4K FRAME_ONLY/TIMED净省1.419/1.989ms；4K两侧Probe仅修预热起算范围。三档尺寸证实双管线/SER2及11/21输出，部分漂移组不裁决稳定收益。
-4. 360s加载统一gzip Probe补采三窗齐：整帧16.748/16.634/16.813ms、P99为33.477/31.017/32.423ms，净省0.147ms；B的持续安静仍未完成，prepare未获净益。全部帧完整，旧容量无效窗原件保留。57项Probe/17项分析测试通过，流式分析与真实A1/B旧结果逐项一致，四个交付构件不变。
-5. sparse及必要一次复核齐：City/Remix 4K Perf FRAME_ONLY开启为16.809/16.683ms；City Balanced为48.83FPS，Remix稳定复核45.87FPS，尾帧均未达标。幕墙FO稳定复核净省1.455ms，City干净TIMED快飞净慢0.505ms。静态和五组80帧均已查看，无明显新增结构缺面或染色层次坍塌；截图停顿不作连续运动或用户验收证明，默认false不变。
+- 签收 JAR 38b7fa26bafd8691、core 15441ec1b8fe0ac2、replay 67c89b4fd7c37cbd、default b18d8dd46e44cd14；普通/重放 PDB age 502/501 匹配。完整冻结身份见 build/phase1-native-overhaul/phase11-stabilization/final-identity.json，签收与当前归档符号位置见同目录 accepted-identity.json。
+- 双 Pass、两仓完整检查/发行校验/严格合规、JNI、97 项 Native、35 项 GPU、七道门禁、20 变体 SPIR-V 通过。普通收据 normal-final-r8、重放 replay-build-r7、Extra extra-final-r6；终局文档两仓均为 0 失败/0 警告，收据 docs-final-main-r1 / docs-final-extra-r1。
 
-## 当前交付与决策点
+## Phase 1.1 实证与边界
 
-- 交付为同一冻结B及完整实测矩阵，五项性能目标未全部达成，不作性能封板。2K普通均值70.09/74.08FPS，但P99为22.825/27.261ms；默认4K Perf约48/53FPS，Balanced约43FPS；快飞1% Low仅23.70/21.10FPS，幕墙2K/4K约41/26FPS。
-- 更改光照大映射的不可变发布所有权或拆分单个长任务，涉及新的架构边界，需用户拍板；3ms排队预算不能抢占包内工作。未用降低玻璃透明度、采样预算或改默认来凑指标。sparse仅作为可选4K性能预设候选，连续运动及预设定义待用户验收。
-- 完整全尺寸静态原图、80帧无损WebP、指标、环境和慢帧仍保留。三景Native输入及旧A/S5 JAR转为逐字节SHA验证冷归档，重跑前按本轮实验的恢复命令取回；最终B及符号可直接使用。Native增量缓存和全部故障原件未清退，详见[本轮收尾记录](../research/experiment-phase1_performance_closeout.md#终局安全点退役范围)。
-- 两仓最终Markdown/严格离线合规均0失败0警告，状态页少于100行；现役存储口径两仓约14.955GiB、仓外4.851GiB。最终最小源检查通过，未重编未变的Native；四构件SHA及19:08停止原件SHA再次核对不变。
+- 常规帧跳过捕获布局与静态 HitGroup 拷贝，Id 使用无锁配对偏移；SceneTable 跳过空洞、复用静态前缀与历史；介质 dirty 日志增量追平、proof 快照一次 keep；批量拷贝一次保留租约、一次记录真实描述符。
+- 六个上游 VVL 1.4.370 聚焦窗通过：设置写入/冷启、palette、media 20、frame-execution、optical-motion 四组；0 Validation Error、0 deviceLost、0 GPU 事件。18 个性能/诊断实例期间也为 0 系统 GPU 事件/LiveKernelEvent。
+- optical-motion 一次外部读回工具并发回收返回 120，原停测件与整个失败实例已保全；仅工具串行 STA 回收后该窗重跑通过，64 帧原断言保留。正式性能不用测试进程扩展点隔离、不启用 VVL。
+- 2026-12-12 确认 Windows 的 NVIDIA 功能统一围绕 [Streamline](../reference/dependency-rendering.md) 开发，取消 Windows 直连 NGX 的迁移计划。Linux 路线独立保留。
+- 签收版 DLSS-RR 310.9.16 保持不变。`nv.ngx.dlssd.resource` 的两条私有资源 WAW 仍单列为上游闭源 SDK 阻断，待 SDK 演进时复核。保留原始证据和全部校验消息，RR 的 VVL 结果未达零错误，不影响 Phase 1 签收。
+- 五组同源 A1/B/A2 已齐，FG/Reflex/Audit/VVL 关、32 视距、1485×835→2560×1440 Balanced、layered、4/3/8、sparse=false、SER auto(enabled=2)、worker=1/slots=3。
+- 零透射 world_prepare：5.581/5.006/5.595 ms，B 净降 0.582 ms；旧 B 为 8.748 ms。worker 6.479 ms 留作非阻断已知基线。
+- 完整加载 streaming-route 均值：16.471/15.504/16.343 ms，P99：27.770/26.289/27.956 ms；B 净降 0.903/1.574 ms，旧 B 为 17.756/41.115 ms。
+- GUI producer-blocked P99：0.694/0.399/0.860 ms；B 仍有 10.488 ms 最大阻塞及 170.416 ms 最大整帧间隔，整帧 P99 未改善。Java FRAME_OTHER/GAME_RENDER_OTHER 计时桶的约 170 ms 尖刺移交 Phase 2 Java 平台重构，非本阶段签收阻断。
+- 空闲/加载交互：62.651/61.706/61.030 ms 与 80.791/80.744/78.250 ms，B 净差 −0.134/+1.223 ms。加载记录到完成观测净差 +0.465 ms；36 条非空链均在后续两次提交后观测完成，无新增排一帧证据，未改 Timeline 打点。
+- 短加载 TIMED 的 B metadata 上传 934,232 B/帧、介质上传 323,789 B/帧、proof-retain 0.0013 ms；运行期 Hit SBT 结构恒 0。FRAME_ONLY 未采 Native 上传计数，不能把缺失样本填成 0。
+- 短加载 TIMED world_prepare 8.205/10.749/8.331 ms、目录运输与 metadata-upload 留作非阻断已知基线；不冒称全部分项转绿。完整加载 A1/B 到时未完成二十秒安静期，A2 完成，不冒称三窗收敛。
+- 34 个禁区文件 0 Streamline 引用；棘轮 API 5、核心/Extra 179、宽屏障 0、阶段开关 2，诊断域 21；无新增门禁豁免，SPIR-V 最大增长 0.46%，原基线不变。169 个默认包内容条目未变。
+- D-015/D-022/D-024、名称牌、默认画质语义未改；Voxy/contact-faces/Sable 延后。人工运动目视、真实交互手感和 FG 真插帧留待用户抽检，不作 Phase 1.2。
 
-## 2026-11-28 R2.3.4 断点
+## 签收时的保护与存储
 
-22:13内存守卫与22:28设备丢失原件保留在 `validations/conformance-takeover/result/r234-contact-faces-20261128/`。旧批准按原始标记登记，本次新停止按当前交接锚点执行。
+- 签收时冻结 2,277 个源码/工具文件，4 份生成字节码另列；1,276 个保护文件与 7,610 项退役保护清单 SHA 不变，2 份明确授权的旧中间产物单列退役。其余 Phase 0/grand-closeout、研究、模板、X-10/X-11 与两份 Voxy 原件保留。
+- 授权历史 43 文件共 2.610 GiB 已经回收站；中间实验 1,542 份轻量文件复核未变，当前 p11b 完整原始数据与所有失败原件保留。字节去重与无损像素转码均有 SHA 校验，未永久删除、未清空回收站。
+- Phase 1 签收时两仓合计 14.902 GiB、仓外 4.879 GiB，满足当时小于 15 GiB 的收口目标。用户精确批准的 28 个链接 PDB 原位副本共 1.133 GiB 已按清单进入回收站；两份归档与 SHA 清单保留，其余 7,925 个 Native 缓存文件 SHA 不变。清单与收据位于本轮 build 目录；恢复旧链接 PDB 时按对应归档清单核对 SHA，不覆盖不同内容的新文件。当前符号入口见交接锚点与跑图章节。
+- 旧 Phase 1 光学预留不足曾达 23.943 GiB 的原事件 smoke/storage-preestimate-incident.json 保留；本轮不抹去该历史超线事实。
+- 32/42/20 GiB 与 automaticRetry=false 不变。签收收口仅清退精确 PDB 副本、刷新文档并做文档与配置检查。签收时的存储读数只对应当次收口。后续光学专项单列在交接锚点。

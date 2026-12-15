@@ -5,7 +5,29 @@
 #include <memory>
 #include <iostream>
 int main() {
-    mcvr::scene::InstanceStore<std::shared_ptr<int>> scene;
+    mcvr::scene::PersistentInstanceEngine<std::shared_ptr<int>> scene;
+    {
+        struct Record {
+            uint64_t id;
+            int bias, pose;
+        };
+        mcvr::scene::PersistentInstanceEngine<Record> engine;
+        const auto compare = [](const auto &a, const auto &b) { return a.bias < b.bias; };
+        engine.put(1, {1, 20, 0});
+        engine.put(2, {2, 10, 0});
+        const auto &first = engine.ordered(compare);
+        if (first[0]->id != 2 || engine.orderRebuilds() != 1) throw std::runtime_error("Persistent order");
+        const auto *storage = first.data();
+        for (int frame = 1; frame <= 1000; ++frame) {
+            engine.put(1, {1, 20, frame}, false);
+            const auto &rows = engine.ordered(compare);
+            if (rows.data() != storage || rows[1]->pose != frame || engine.orderRebuilds() != 1)
+                throw std::runtime_error("Pose updates must not allocate or sort membership");
+        }
+        engine.remove(2);
+        if (engine.ordered(compare).size() != 1 || engine.orderRebuilds() != 2)
+            throw std::runtime_error("Removed persistent owner remains selected");
+    }
     auto owner = std::make_shared<int>(1);
     std::weak_ptr<int> weak = owner;
     scene.put(17, owner);
@@ -46,7 +68,7 @@ int main() {
     {
         // A retained group stays selected without per-frame input, follows replaced versions
         // and never keeps a removed version alive.
-        mcvr::scene::InstanceStore<int> store;
+        mcvr::scene::PersistentInstanceEngine<int> store;
         mcvr::scene::RetainedSelections<int> retained;
         const auto sum = [&] {
             int total = 0;
@@ -102,7 +124,7 @@ int main() {
         if (retained.groups() || retained.members()) return 31;
     }
     {
-        mcvr::scene::InstanceStore<int> store;
+        mcvr::scene::PersistentInstanceEngine<int> store;
         mcvr::scene::RetainedSelections<int, std::shared_ptr<int>> retained;
         store.put(1, 10);
         store.put(2, 20);
@@ -185,7 +207,7 @@ int main() {
     } catch (const std::invalid_argument &) { rejected = true; }
     if (!rejected) return 6;
     mcvr::effects::validate(mcvr::effects::single(BLUR, 256));
-    mcvr::effects::Plan composed{{{512, 1, {0}}, {513, 2, {1}}}, mcvr::effects::Stage::GuiPost};
+    mcvr::effects::Plan composed{{{INVERT, 1, {0}}, {BLUR, 2, {1}}}, mcvr::effects::Stage::GuiPost};
     composed.targets = {{2, 2}, {1, 1}};
     composed.output = 2;
     mcvr::effects::validate(composed);

@@ -44,6 +44,7 @@
 #include "core/all_extern.hpp"
 
 #include <NRD.h>
+#include "nrd_activity.hpp"
 
 #include "core/render/render_framework.hpp"
 
@@ -93,7 +94,11 @@ class NrdWrapper : public SharedObject<NrdWrapper> {
      * and write to the 'OUT_' images specified by the denoiser.
      * Refer to NRDDescs.h for the per-denoiser input and output textures.
      */
-    void denoise(const nrd::Identifier *denoisers, uint32_t denoisersNum, VkCommandBuffer &commandBuffer);
+    void denoise(const nrd::Identifier *denoisers,
+                 uint32_t denoisersNum,
+                 VkCommandBuffer &commandBuffer,
+                 const mcvr::nrd_activity::Gate *gate = nullptr,
+                 const mcvr::nrd_activity::Inputs *activity = nullptr);
 
     /* When the NRD library is compiled, it is hardcoded to a specific Normal/Roughness encoding.
      * It requires to use a specific image format to store the encoded values.
@@ -106,6 +111,8 @@ class NrdWrapper : public SharedObject<NrdWrapper> {
         VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
         VkDescriptorSetLayout resourceDescriptorLayout = VK_NULL_HANDLE;
         uint32_t numBindings = 0;
+        std::array<uint32_t, 4> resetWords{};
+        bool resettable = false;
     };
 
     NrdWrapper(const NrdWrapper &) = delete;
@@ -114,7 +121,11 @@ class NrdWrapper : public SharedObject<NrdWrapper> {
     std::shared_ptr<vk::DeviceLocalImage> createTexture(const nrd::TextureDesc &tDesc, uint16_t width, uint16_t height);
     void createPipelines();
     void setDenoiserSettings(nrd::Identifier identifier, const void *settings);
-    void dispatch(VkCommandBuffer commandBuffer, const nrd::DispatchDesc &dispatchDesc);
+    void dispatch(VkCommandBuffer commandBuffer,
+                  const nrd::DispatchDesc &dispatchDesc,
+                  const mcvr::nrd_activity::Gate *gate,
+                  const mcvr::nrd_activity::Inputs *activity,
+                  uint32_t dispatchIndex);
 
     std::weak_ptr<Framework> framework_;
     nrd::Instance *m_instance = nullptr;

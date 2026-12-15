@@ -2,6 +2,7 @@
 #include "core/logging.hpp"
 #include "core/diagnostics/frame_profile.hpp"
 #include "core/diagnostics/table_delta.hpp"
+#include "core/vulkan/staged_copies.hpp"
 #include "core/render/material_faces.hpp"
 #include "core/render/scene_scope.hpp"
 #include "core/render/scene_space.hpp"
@@ -53,14 +54,6 @@ bool compactHistoryEnabled() {
     return enabled;
 }
 
-bool assembleStaticOnDevice() {
-    static const bool enabled = [] {
-        const auto *value = std::getenv("RADIANCE_S4_STATIC_ASSEMBLY");
-        return value && std::string_view(value) == "1";
-    }();
-    return enabled;
-}
-
 bool reuseRigidSelection() {
     static const bool enabled = [] {
         const auto *value = std::getenv("RADIANCE_S3_RIGID_SELECTION_REUSE");
@@ -69,13 +62,6 @@ bool reuseRigidSelection() {
     return enabled;
 }
 
-std::string_view mediumDirectoryMode() {
-    static const std::string_view mode = [] {
-        const auto *value = std::getenv("RADIANCE_S2_MEDIUM_DIRECTORY");
-        return value ? std::string_view(value) : std::string_view("0");
-    }();
-    return mode;
-}
 } // namespace
 
 WorldPrepare::WorldPrepare() {}
@@ -114,6 +100,7 @@ void WorldPrepare::releaseScene() {
         previousInstanceTransforms_.clear();
     }
     previousRigidHistory_.clear();
+    partitionLayouts_.clear();
     rigidSlots_.clear();
     rigidColumns_.clear();
     previousLodHistory_.clear();
@@ -143,15 +130,22 @@ void WorldPrepare::releaseScene() {
         context->historyUploadTable = nullptr;
         context->historyUpload = {};
         context->hitGroups.clear();
-        context->hitGroupLayout.reset();
-        context->stableHitRanges.clear();
+        context->namedInput.reset();
+        context->partitionDirectories = {};
+        context->staticInstanceSource.reset();
+        context->staticInstanceOffsets = {};
+        context->staticInstanceKeys = {};
+        context->staticSampleBase.reset();
+        context->staticSampleGeometries = 0;
+        context->staticIdentityHistory.reset();
+        context->staticIdentityDirectory.reset();
+        context->partitionLayout = {};
         context->metadataScratch = {};
         std::vector<WorldPrepareContext::ChunkFrameItem>().swap(context->chunkFrameScratch);
         for (auto &table : context->observedMetadata) std::vector<uint8_t>().swap(table);
         context->metadataProfileEpoch = 0;
         context->metadataRecordedFrame = 0;
         for (auto &table : context->metadataTables) table.reset();
-        context->metadataStaging = {};
         context->metadataCapacity = {};
     }
 }
@@ -164,18 +158,18 @@ bool WorldPrepareContext::uploadHistory(std::span<const glm::mat4> matrices,
                                         bool completedExclusiveSlot,
                                         VkBufferUsageFlags usage,
                                         glm::uvec2 staticHistory,
-                                        bool staticOnDevice) {
+                                        glm::uvec2 sourceStaticHistory) {
     static_assert(sizeof(VkAccelerationStructureInstanceKHR) == 64 &&
                   offsetof(VkAccelerationStructureInstanceKHR, transform) == 0);
-    if (matrices.empty()) return false;
+    if (sourceStaticHistory.x > matrices.size() || sourceStaticHistory.y > matrices.size() - sourceStaticHistory.x)
+        throw std::out_of_range("Static history source outside metadata rows");
+    const auto rows = matrices.size() - sourceStaticHistory.y + staticHistory.y;
+    if (!rows) return false;
     mcvr::profile::Scope timing("pt.metadata.history-transport");
-    const auto instanceInput =
-        staticHistory.y && tlasBuilder ? tlasBuilder->beginInstanceBuilder().instanceBuffer : nullptr;
-    if (staticOnDevice && !instanceInput) throw std::logic_error("Missing assembled static TLAS history");
-    if (!instanceInput) staticHistory = glm::uvec2(0);
-    historyUpload.encode(matrices, staticHistory.x, staticHistory.y);
+    historyUpload.encode(matrices, sourceStaticHistory.x, sourceStaticHistory.y);
     const auto bytes = historyUpload.words.size() * sizeof(glm::uvec4);
-    if (bytes >= matrices.size_bytes() && !staticOnDevice) return false;
+    const auto outputBytes = rows * sizeof(glm::mat4);
+    if (bytes >= outputBytes && !staticHistory.y) return false;
 
     auto context = frameworkContext.lock();
     auto framework = context->framework.lock();
@@ -189,9 +183,8 @@ bool WorldPrepareContext::uploadHistory(std::span<const glm::mat4> matrices,
         packed =
             vk::HostVisibleBuffer::create(framework->vma(), device, std::bit_ceil(std::max(bytes, sizeof(glm::uvec4))),
                                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-    if (!output || output->size() < matrices.size_bytes())
-        output =
-            vk::DeviceLocalBuffer::create(framework->vma(), device, false, std::bit_ceil(matrices.size_bytes()), usage);
+    if (!output || output->size() < outputBytes)
+        output = vk::DeviceLocalBuffer::create(framework->vma(), device, false, std::bit_ceil(outputBytes), usage);
     if (bytes) packed->uploadToBuffer(historyUpload.words.data(), bytes, 0);
     if (!table) {
         table = vk::DescriptorTableBuilder{}
@@ -201,18 +194,12 @@ bool WorldPrepareContext::uploadHistory(std::span<const glm::mat4> matrices,
                         {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT})
                     .defineDescriptorLayoutSetBinding(
                         {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT})
-                    .defineDescriptorLayoutSetBinding(
-                        {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT})
                     .endDescriptorLayoutSetBinding()
                     .endDescriptorLayoutSet()
                     .definePushConstant({VK_SHADER_STAGE_COMPUTE_BIT, 0, 16})
                     .build(device);
     }
     table->bindBuffer(packed, 0, 0)->bindBuffer(output, 0, 1);
-    if (instanceInput)
-        table->bindBuffer(instanceInput, 0, 2);
-    else
-        table->bindBuffer(packed, 0, 2);
     if (!owner->historyUploadPipeline_) {
         auto shader =
             vk::Shader::create(device, (Renderer::folderPath / "shaders/world/scene_history_unpack_comp.spv").string());
@@ -223,26 +210,13 @@ bool WorldPrepareContext::uploadHistory(std::span<const glm::mat4> matrices,
     keep.retain(packed);
     keep.retain(output);
     keep.retain(table);
-    if (instanceInput) {
-        keep.retain(instanceInput);
-        command->barriersBufferImage(
-            {{.srcStageMask =
-                  staticOnDevice ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT : VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-              .srcAccessMask = staticOnDevice ? VK_ACCESS_2_SHADER_WRITE_BIT : VK_ACCESS_2_TRANSFER_WRITE_BIT,
-              .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-              .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
-              .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-              .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-              .buffer = instanceInput}},
-            {});
-    }
     const auto cmd = command->vkCommandBuffer();
     const auto timestamp = context->auditGpu.begin(cmd, "scene-history-unpack-gpu");
     command->bindComputePipeline(owner->historyUploadPipeline_);
     const auto set = table->descriptorSet().front();
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, table->vkPipelineLayout(), 0, 1, &set, 0, nullptr);
     const auto limit = framework->physicalDevice()->properties().limits.maxComputeWorkGroupCount[0];
-    const auto count = static_cast<uint32_t>(matrices.size());
+    const auto count = static_cast<uint32_t>(rows);
     for (uint64_t first = 0; first < count;) {
         const uint32_t groups = static_cast<uint32_t>(std::min<uint64_t>((count - first + 63) / 64, limit));
         const uint32_t push[]{static_cast<uint32_t>(first), count, staticHistory.x, staticHistory.y};
@@ -349,6 +323,64 @@ void WorldPrepareContext::assembleStaticInstances(const std::shared_ptr<const mc
     context->auditGpu.end(cmd, timestamp);
 }
 
+std::shared_ptr<const mcvr::SceneTable::Directory>
+WorldPrepareContext::partitionDirectory(size_t column,
+                                        size_t stride,
+                                        const std::shared_ptr<const mcvr::SceneTable::Directory> &fixed,
+                                        const std::shared_ptr<const mcvr::SceneTable::Directory> &rigid,
+                                        size_t reservedRows) {
+    auto &cached = partitionDirectories.at(column);
+    const size_t capacity = reservedRows * stride;
+    const size_t used = fixed ? fixed->bytes : 0;
+    if (used > capacity) throw std::logic_error("Static scene directory exceeded its reserved prefix");
+    if (cached.combined && cached.fixed == fixed && cached.rigid == rigid && cached.capacity == capacity &&
+        cached.fixedBytes == used)
+        return cached.combined;
+    auto directory = std::make_shared<mcvr::SceneTable::Directory>();
+    if (fixed) directory->addDirectory(fixed);
+    directory->reserve(capacity);
+    if (rigid) directory->addDirectory(rigid);
+    cached.fixed = fixed;
+    cached.rigid = rigid;
+    cached.capacity = capacity;
+    cached.fixedBytes = used;
+    cached.combined = std::move(directory);
+    return cached.combined;
+}
+
+void WorldPrepareContext::prepareStaticInstanceColumns(const std::shared_ptr<const mcvr::StaticChunkScene> &scene,
+                                                       std::optional<glm::uvec2> sampleBase) {
+    const auto count = scene ? scene->instanceCount : 0;
+    if (staticInstanceSource != scene) {
+        staticInstanceOffsets.resize(count);
+        staticInstanceKeys.resize(count);
+        staticSampleGeometries = 0;
+        uint32_t row = 0, base = 0;
+        if (scene)
+            for (const auto &page : scene->pages) {
+                for (size_t i = 0; i < page->offsets.size(); ++i) {
+                    staticInstanceOffsets.set(row++, base + page->offsets[i]);
+                    const auto &model = page->instanceModels[i];
+                    staticSampleGeometries += model ? uint32_t(model->sourceGeometries.size()) : 0;
+                }
+                base += uint32_t(page->indices.size());
+            }
+        staticInstanceSource = scene;
+        staticSampleBase.reset();
+    }
+    if (sampleBase && staticSampleBase != sampleBase) {
+        uint32_t row = 0, geometry = sampleBase->y;
+        if (scene)
+            for (const auto &page : scene->pages)
+                for (const auto &model : page->instanceModels) {
+                    staticInstanceKeys.set(row, {sampleBase->x + row, geometry});
+                    geometry += model ? uint32_t(model->sourceGeometries.size()) : 0;
+                    ++row;
+                }
+        staticSampleBase = sampleBase;
+    }
+}
+
 void WorldPrepareContext::uploadBuffer(std::vector<uint32_t> &blasOffsets,
                                        std::vector<uint64_t> &indexBufferAddrs,
                                        std::vector<uint64_t> &positionBufferAddrs,
@@ -363,7 +395,8 @@ void WorldPrepareContext::uploadBuffer(std::vector<uint32_t> &blasOffsets,
                                        std::span<const glm::uvec2> sampleKeys,
                                        const mcvr::RigidSceneColumns::Publication &rigid,
                                        std::optional<glm::uvec2> packedStaticHistory,
-                                       bool staticOnDevice) {
+                                       bool partitionedInstances,
+                                       glm::uvec2 sourceStaticHistory) {
     mcvr::profile::Phases profile("pt.metadata.allocate-copy");
     auto context = frameworkContext.lock();
     auto framework = context->framework.lock();
@@ -407,7 +440,7 @@ void WorldPrepareContext::uploadBuffer(std::vector<uint32_t> &blasOffsets,
         }
         // Rebase immutable ranges into the completed slot's spare buffer.
         mcvr::profile::Scope selectionTime("pt.metadata.select-content");
-        std::shared_ptr<vk::HostVisibleBuffer> staging;
+        bool staged = false;
         std::vector<VkBufferCopy> uploads;
         const auto selection = metadataTables[table].acquirePatched(
             data,
@@ -427,21 +460,16 @@ void WorldPrepareContext::uploadBuffer(std::vector<uint32_t> &blasOffsets,
                 {
                     mcvr::profile::Scope copy(copyTime);
                     if (patch.uploadBytes) {
-                        staging = completedExclusiveSlot ? metadataStaging[table] : nullptr;
-                        if (!staging || staging->size() < patch.uploadBytes)
-                            staging = vk::HostVisibleBuffer::create(
-                                vma, device, std::bit_ceil(std::max<size_t>(patch.uploadBytes, 4096)),
-                                VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
-                        if (completedExclusiveSlot) metadataStaging[table] = staging;
-                        auto *target = static_cast<std::byte *>(staging->mappedPtr());
-                        size_t offset = 0;
-                        for (const auto &upload : patch.uploads) {
-                            std::memcpy(target + offset, upload.bytes.data(), upload.bytes.size());
-                            uploads.push_back({offset, upload.target, upload.bytes.size()});
-                            offset += upload.bytes.size();
-                        }
-                        staging->flush();
-                        framework->frameResourceRetainer().retain(staging);
+                        buffer->writeToStagingBuffer(patch.uploadBytes, [&](void *destination, size_t) {
+                            auto *target = static_cast<std::byte *>(destination);
+                            size_t offset = 0;
+                            for (const auto &upload : patch.uploads) {
+                                std::memcpy(target + offset, upload.bytes.data(), upload.bytes.size());
+                                uploads.push_back({offset, upload.target, upload.bytes.size()});
+                                offset += upload.bytes.size();
+                            }
+                        });
+                        staged = true;
                     }
                 }
                 if (observing) {
@@ -483,9 +511,7 @@ void WorldPrepareContext::uploadBuffer(std::vector<uint32_t> &blasOffsets,
                     vkCmdCopyBuffer(cmdBuffer->vkCommandBuffer(), source->vkBuffer(), buffer->vkBuffer(),
                                     uint32_t(copies.size()), copies.data());
                 }
-                if (staging)
-                    vkCmdCopyBuffer(cmdBuffer->vkCommandBuffer(), staging->vkBuffer(), buffer->vkBuffer(),
-                                    uint32_t(uploads.size()), uploads.data());
+                if (staged) vk::recordStagedCopies(*buffer, cmdBuffer->vkCommandBuffer(), uploads);
                 // Make the changed table ranges visible to the world passes.
                 const vk::CommandBuffer::BufferMemoryBarrier barrier{
                     .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
@@ -513,13 +539,26 @@ void WorldPrepareContext::uploadBuffer(std::vector<uint32_t> &blasOffsets,
     const VkBufferUsageFlags addressUsage = VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
                                             VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR |
                                             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    const size_t staticGeometries = partitionedInstances ? partitionLayout.staticGeometries : 0;
+    const size_t staticInstances = partitionedInstances ? partitionLayout.staticInstances : 0;
     auto addresses = [&](const auto &values, auto member, size_t column) {
-        auto table = staticScene ? staticScene->table<uint64_t>(values, staticGeometryPrefix, member) :
-                                   mcvr::sceneTable<uint64_t>(values);
-        table.leading = rigid[column];
+        auto table = mcvr::sceneTable<uint64_t>(values);
+        const auto fixed = staticScene ? staticScene->table<uint64_t>({}, 0, member).directory : nullptr;
+        table.leading = partitionDirectory(column, sizeof(uint64_t), fixed, rigid[column], staticGeometries);
         return table;
     };
-    blasOffsetsBuffer = prepare(mcvr::sceneTable<uint32_t>(blasOffsets), 0, "metadata.offsets.changed", addressUsage);
+    const auto instanceTable = [&](auto values) {
+        mcvr::SceneTable table;
+        table.prefix = std::as_bytes(values.first(sourceStaticHistory.x));
+        table.suffix = std::as_bytes(values.subspan(size_t(sourceStaticHistory.x) + sourceStaticHistory.y));
+        return table;
+    };
+    auto offsets = instanceTable(std::span(blasOffsets));
+    if (partitionedInstances)
+        offsets.leading = partitionDirectory(
+            6, sizeof(uint32_t), staticInstanceOffsets.publish(staticScene ? staticScene->instanceCount : 0), {},
+            staticInstances);
+    blasOffsetsBuffer = prepare(offsets, 0, "metadata.offsets.changed", addressUsage);
     indexBufferAddr = prepare(addresses(indexBufferAddrs, &mcvr::StaticChunkPage::indices, 0), 1,
                               "metadata.indices.changed", addressUsage);
     positionBufferAddr = prepare(addresses(positionBufferAddrs, &mcvr::StaticChunkPage::positions, 1), 2,
@@ -531,28 +570,43 @@ void WorldPrepareContext::uploadBuffer(std::vector<uint32_t> &blasOffsets,
     lastPositionBufferAddr = prepare(addresses(lastPositionBufferAddrs, &mcvr::StaticChunkPage::lastPositions, 4), 5,
                                      "metadata.last-positions.changed", addressUsage);
     if (!packedStaticHistory || !uploadHistory(lastObjToWorldMats, completedExclusiveSlot, addressUsage,
-                                               *packedStaticHistory, staticOnDevice)) {
+                                               *packedStaticHistory, sourceStaticHistory)) {
         historyUploadTable.reset();
-        lastObjToWorldMat =
-            prepare(mcvr::sceneTable<glm::mat4>(lastObjToWorldMats), 6, "metadata.transforms.changed", addressUsage);
+        auto history = instanceTable(std::span(lastObjToWorldMats));
+        if (staticInstances) {
+            if (!staticIdentityHistory || staticIdentityHistory->size() != staticInstances) {
+                staticIdentityHistory = std::make_shared<const std::vector<glm::mat4>>(staticInstances, glm::mat4(1));
+                auto leading = std::make_shared<mcvr::SceneTable::Directory>();
+                leading->add({std::as_bytes(std::span(*staticIdentityHistory)), staticIdentityHistory});
+                staticIdentityDirectory = std::move(leading);
+            }
+            history.leading = staticIdentityDirectory;
+        }
+        lastObjToWorldMat = prepare(history, 6, "metadata.transforms.changed", addressUsage);
     }
     static_assert(uint64_t(UINT32_MAX) / sizeof(vk::VertexFormat::InstanceAppearance) < (1u << 24u));
-    const auto totalGeometry = instanceAppearances.size() + (staticScene ? staticScene->geometryCount : 0) +
+    const auto totalGeometry = instanceAppearances.size() + staticGeometries +
                                (rigid[5] ? rigid[5]->bytes / sizeof(vk::VertexFormat::InstanceAppearance) : 0);
     if (totalGeometry >= (1u << 24u)) throw std::overflow_error("Surface cache geometry tag capacity");
-    auto appearance = staticScene ?
-                          staticScene->table<vk::VertexFormat::InstanceAppearance>(
-                              instanceAppearances, staticGeometryPrefix, &mcvr::StaticChunkPage::appearances) :
-                          mcvr::sceneTable<vk::VertexFormat::InstanceAppearance>(instanceAppearances);
-    appearance.leading = rigid[5];
+    auto appearance = mcvr::sceneTable<vk::VertexFormat::InstanceAppearance>(instanceAppearances);
+    const auto fixedAppearance =
+        staticScene ?
+            staticScene->table<vk::VertexFormat::InstanceAppearance>({}, 0, &mcvr::StaticChunkPage::appearances)
+                .directory :
+            nullptr;
+    appearance.leading = partitionDirectory(5, sizeof(vk::VertexFormat::InstanceAppearance), fixedAppearance, rigid[5],
+                                            staticGeometries);
     instanceAppearanceBuffer = prepare(appearance, 7, "metadata.appearances.changed",
                                        VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     waterExclusionBuffer = prepare(mcvr::sceneTable<glm::vec4>(waterExclusions), 8, "metadata.water.changed",
                                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     static const std::array<glm::uvec2, 1> legacySampleKeys{glm::uvec2(UINT32_MAX)};
-    if (sampleKeys.empty()) sampleKeys = legacySampleKeys;
-    sceneSampleKeys = prepare(mcvr::sceneTable<glm::uvec2>(sampleKeys), 9, "metadata.sample-keys.changed",
-                              VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    auto keys = sampleKeys.empty() ? mcvr::sceneTable<glm::uvec2>(legacySampleKeys) : instanceTable(sampleKeys);
+    if (!sampleKeys.empty() && partitionedInstances)
+        keys.leading = partitionDirectory(7, sizeof(glm::uvec2),
+                                          staticInstanceKeys.publish(staticScene ? staticScene->instanceCount : 0), {},
+                                          staticInstances);
+    sceneSampleKeys = prepare(keys, 9, "metadata.sample-keys.changed", VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     if (!pendingUploads.empty()) {
         mcvr::profile::Scope record(recordTime);
         cmdBuffer->barriersBufferImage(std::move(pendingUploads), {});
@@ -564,7 +618,7 @@ void WorldPrepareContext::uploadBuffer(std::vector<uint32_t> &blasOffsets,
     }
 }
 
-void WorldPrepareContext::render(bool advanceChunkBuilds) {
+void WorldPrepareContext::render(bool advanceChunkBuilds, bool namedTraversal) {
     mcvr::profile::Scope profileOperation("pt.world-prepare");
     mcvr::profile::Phases profile("pt.prepare.setup");
     auto worldPrepare1 = worldPrepare.lock();
@@ -577,7 +631,7 @@ void WorldPrepareContext::render(bool advanceChunkBuilds) {
     std::shared_ptr<vk::PhysicalDevice> physicalDevice = framework->physicalDevice();
     std::shared_ptr<vk::CommandBuffer> worldCommandBuffer = context->worldCommandBuffer;
 
-    if (mcvr::replay::render(*this)) return;
+    if (mcvr::replay::render(*this, namedTraversal)) return;
     auto world = Renderer::instance().world();
     auto chunks = world->chunks();
     auto entities = Renderer::instance().world()->entities();
@@ -723,9 +777,9 @@ void WorldPrepareContext::render(bool advanceChunkBuilds) {
                 rebuiltSnapshot += builds != chunk->sceneMetadataCache.builds();
                 cachedSnapshot += builds == chunk->sceneMetadataCache.builds();
             }
-            const auto *space = chunk->space ?
-                                    (chunk->retiredSpace ? &*chunk->retiredSpace : &world->spaces().at(chunk->space)) :
-                                    nullptr;
+            const auto *space =
+                chunk->space ? (chunk->retiredSpace ? &*chunk->retiredSpace : &world->spaceState().at(chunk->space)) :
+                               nullptr;
             auto transform = space ? space->matrix * chunk->customTransform : chunk->customTransform;
             if (!chunk->hasCustomTransform) {
                 transform = glm::dmat4(1);
@@ -789,16 +843,21 @@ void WorldPrepareContext::render(bool advanceChunkBuilds) {
     if (staticScene)
         framework->frameResourceRetainer().retain(std::const_pointer_cast<mcvr::StaticChunkScene>(staticScene));
     profile.next("pt.prepare.metadata-init");
+    const bool captureLayout = namedTraversal || mcvr::replay::captureEnabled();
+    const auto storeMode = sceneStoreMode();
+    const bool verifyRigid = storeMode == "verify";
+    const bool logicalMetadata = captureLayout || verifyRigid;
+    prepareStaticInstanceColumns(staticScene, std::nullopt);
     uint32_t blasAccu = 0, blasGroupAccu = 0;
     size_t staticGeometryPrefix = 0;
     glm::uvec2 staticHistory(0);
     uint32_t staticGroupBase = 0;
+    uint32_t originalStaticGeometryBase = 0;
     bool staticOnDevice = false;
     const auto previousScratchBytes = metadataScratch.capacityBytes();
     metadataScratch.clear();
     auto &blasOffset = metadataScratch.offsets;
     hitGroups.clear();
-    stableHitRanges.clear();
     static const auto defaultGroup = mcvr::hitgroups::intern("default");
     auto &indexBufferAddrs = metadataScratch.indices;
     auto &positionBufferAddrs = metadataScratch.positions;
@@ -808,7 +867,7 @@ void WorldPrepareContext::render(bool advanceChunkBuilds) {
     auto &lastObjToWorldMats = metadataScratch.transforms;
     auto &instanceAppearances = metadataScratch.appearances;
     auto &waterExclusions = metadataScratch.water;
-    world->spaces().forEachWaterVolume([&](const auto &volume, glm::dmat4 pose) {
+    world->spaceState().forEachWaterVolume([&](const auto &volume, glm::dmat4 pose) {
         pose[3] = pose * glm::dvec4(volume.origin, 1.0) - glm::dvec4(cameraPos, 0.0);
         mcvr::water::appendVoxelVolume(waterExclusions, volume.dimensions, volume.occupancy, pose);
     });
@@ -833,8 +892,10 @@ void WorldPrepareContext::render(bool advanceChunkBuilds) {
     }
     const auto preparedRigid = entities->rigidInstanceBatch();
     if (preparedEntityBatch) {
-        instanceCapacity += preparedEntityBatch->entities.size();
-        for (const auto &entity : preparedEntityBatch->entities) geometryCapacity += entity->geometryCount;
+        for (const auto &entity : preparedEntityBatch->entities) {
+            instanceCapacity += entity->blasPartitions.size();
+            geometryCapacity += entity->geometryCount;
+        }
     }
     if (preparedRigid) {
         instanceCapacity += preparedRigid->count();
@@ -855,7 +916,7 @@ void WorldPrepareContext::render(bool advanceChunkBuilds) {
     for (const auto &prepared : preparedInstances) {
         const auto &geometry = prepared.model->geometry;
         if (geometry && geometry->blas) {
-            ++instanceCapacity;
+            instanceCapacity += geometry->blasPartitions.size();
             geometryCapacity += geometry->geometryCount;
         }
     }
@@ -868,14 +929,17 @@ void WorldPrepareContext::render(bool advanceChunkBuilds) {
         geometryCapacity += chunk.geometryCount;
     }
     const auto changingGeometryCapacity = geometryCapacity - (staticScene ? staticScene->geometryCount : 0);
-    blasOffset.reserve(instanceCapacity);
-    hitGroups.reserve(instanceCapacity + geometryCapacity);
+    const auto dynamicInstanceCapacity =
+        instanceCapacity - (logicalMetadata || !staticScene ? 0 : staticScene->instanceCount);
+    blasOffset.reserve(dynamicInstanceCapacity);
+    hitGroups.reserve(captureLayout ? instanceCapacity + geometryCapacity :
+                                      dynamicInstanceCapacity + changingGeometryCapacity);
     indexBufferAddrs.reserve(changingGeometryCapacity);
     positionBufferAddrs.reserve(changingGeometryCapacity);
     materialBufferAddrs.reserve(changingGeometryCapacity);
     lastIndexBufferAddrs.reserve(changingGeometryCapacity);
     lastPositionBufferAddrs.reserve(changingGeometryCapacity);
-    lastObjToWorldMats.reserve(instanceCapacity);
+    lastObjToWorldMats.reserve(dynamicInstanceCapacity);
     instanceAppearances.reserve(changingGeometryCapacity);
 
     auto scene = SceneRecordingScope::active();
@@ -884,10 +948,23 @@ void WorldPrepareContext::render(bool advanceChunkBuilds) {
         preparedRigid && preparedRigid->count() != 0 &&
         entities->acceptsWorldMeshGeneration(preparedRigid->worldToken, preparedRigid->frameToken,
                                              preparedRigid->resourceGeneration);
-    const auto storeMode = sceneStoreMode();
     const bool sparseRigid = storeMode == "1" || storeMode == "verify";
-    const bool verifyRigid = storeMode == "verify";
     const bool packHistory = compactHistoryEnabled();
+    auto &layout = worldPrepare1->partitionLayouts_[viewIndex];
+    layout.reserve(staticScene ? uint32_t(staticScene->geometryCount) : 0,
+                   staticScene ? uint32_t(staticScene->instanceCount) : 0);
+    partitionLayout = layout;
+    recordingCamera = cameraPos;
+    auto *recordingUbo =
+        static_cast<vk::Data::WorldUBO *>(Renderer::instance().buffers()->worldUniformBuffer()->mappedPtr());
+    referenceOrigin = mcvr::sectionReferenceOrigin(cameraPos);
+    if (scene) {
+        if (!scene->batchTlas) scene->referenceOrigin = referenceOrigin;
+        referenceOrigin = scene->referenceOrigin.value_or(referenceOrigin);
+    }
+    const glm::vec3 cameraOffset(cameraPos - referenceOrigin);
+    recordingUbo->sceneCameraOffset = glm::vec4(cameraOffset, 0);
+    Renderer::instance().buffers()->worldUniformBuffer()->flush();
     struct RigidVerification {
         uint64_t key;
         uint32_t slot, group, base;
@@ -901,7 +978,7 @@ void WorldPrepareContext::render(bool advanceChunkBuilds) {
     };
     std::vector<RigidVerification> rigidVerification;
     std::span<const mcvr::SceneSlots::Selection> rigidSelection;
-    std::vector<glm::uvec3> rigidSampleOrder;
+    std::vector<glm::uvec4> rigidSampleOrder;
     bool verifiedSpace = false;
     uint32_t reservedRigidSlots = 0, reservedRigidRecords = 0;
     mcvr::RigidSceneColumns *rigidColumns = nullptr;
@@ -958,11 +1035,20 @@ void WorldPrepareContext::render(bool advanceChunkBuilds) {
     auto &contactOwner = worldPrepare1->mediumContacts_[viewIndex];
     if (!contactOwner) contactOwner = std::make_unique<mcvr::medium::Publication>(worldPrepare1->contexts_.size());
     auto &contacts = *contactOwner;
-    contacts.begin(mediumDirectoryMode());
+    contacts.begin();
+    struct PendingContact {
+        mcvr::medium::SourceKey key;
+        std::shared_ptr<const mcvr::medium::Mesh> mesh;
+        glm::dmat4 pose, local;
+        uint64_t space;
+        bool fixed;
+        uint32_t base, count;
+    };
+    std::vector<PendingContact> pendingContacts;
     const auto addContacts = [&](mcvr::medium::SourceKey key, const auto &mesh, const glm::dmat4 &pose,
                                  const glm::dmat4 &local, uint64_t space, bool fixed, uint32_t base, uint32_t count) {
         if (!mesh || mesh->complete && mesh->triangles.empty()) return;
-        contacts.scene.add(key, mesh, pose, local, space, fixed, base, count);
+        pendingContacts.push_back({key, mesh, pose, local, space, fixed, base, count});
     };
     if (scene && scene->resetHistory) {
         worldPrepare1->previousEntityRenderDataBatches_.erase(viewIndex);
@@ -976,8 +1062,10 @@ void WorldPrepareContext::render(bool advanceChunkBuilds) {
     const auto previousAssemblyScene = assembledStaticScene.lock();
     const auto previousAssemblyBase = staticAssemblyBase;
     assembledStaticScene.reset();
-    tlasBuilder = vk::TLASBuilder::create();
-    auto &instanceBuilder = tlasBuilder->beginInstanceBuilder();
+    // Sample keys below use this frame's model order even when the GPU reuses a
+    // previous or shared TLAS. Keep its owner independent of the published builder.
+    const auto frameBuilder = vk::TLASBuilder::create();
+    auto &instanceBuilder = frameBuilder->beginInstanceBuilder();
     instanceBuilder.instances.reserve(instanceCapacity);
     instanceBuilder.instanceModels.reserve(instanceCapacity);
     VkAccelerationStructureInstanceKHR vacant{};
@@ -993,6 +1081,18 @@ void WorldPrepareContext::render(bool advanceChunkBuilds) {
         auto entityBatch = preparedEntityBatch;
 
         if (entityBatch != nullptr) {
+            auto worldUniformBuffer = Renderer::instance().buffers()->worldUniformBuffer();
+            auto ubo = static_cast<vk::Data::WorldUBO *>(worldUniformBuffer->mappedPtr());
+
+            for (const auto &control : entityBatch->exclusions) {
+                if (control.worldToken != 0 && !entities->acceptsWorldMeshGeneration(
+                                                   control.worldToken, control.frameToken, control.resourceGeneration))
+                    continue;
+                const auto pose = mcvr::space::entityTransform(control.coordinate, glm::mat4(1), control.origin,
+                                                               cameraPos, ubo ? &ubo->cameraViewMatInv : nullptr);
+                mcvr::water::appendVolume(waterExclusions, control.planes, pose);
+            }
+
             std::unique_lock<std::recursive_mutex> entityHistoryLock(worldPrepare1->entityRenderDataBatchesMtx_);
             auto &previousEntityRenderDataBatches = worldPrepare1->previousEntityRenderDataBatches_[(
                 mcvr::view::viewForSlot(context->frameIndex, framework->mainFrameSlotCount()))];
@@ -1005,9 +1105,6 @@ void WorldPrepareContext::render(bool advanceChunkBuilds) {
                 previousEntityRenderDataBatches.pop();
             auto &currentEntityRenderDataBatch = previousEntityRenderDataBatches.emplace();
 
-            auto worldUniformBuffer = Renderer::instance().buffers()->worldUniformBuffer();
-            auto ubo = static_cast<vk::Data::WorldUBO *>(worldUniformBuffer->mappedPtr());
-
             auto &entities1 = entityBatch->entities;
             for (int i = 0; i < entities1.size(); i++) {
                 if (entities1[i]->worldToken != 0 &&
@@ -1015,43 +1112,16 @@ void WorldPrepareContext::render(bool advanceChunkBuilds) {
                                                           entities1[i]->resourceGeneration)) {
                     continue;
                 }
-                VkGeometryInstanceFlagsKHR flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
-                if (entities1[i]->uiSceneOwner != 0) flags |= VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR;
+                if (entities1[i]->prebuiltBLAS >= 0) throw std::runtime_error("prebuilt blas not implemented yet!");
                 const mcvr::faces::ModelRules faceRules(entities1[i]->geometryMaterialFlags);
-                // VkGeometryInstanceFlagsKHR flags = 0;
-                VkTransformMatrixKHR transform;
-
-                if (entities1[i]->prebuiltBLAS < 0) {
-                    transform = mcvr::space::affineRows<VkTransformMatrixKHR>(
-                        mcvr::space::entityTransform(entities1[i]->coordinate, entities1[i]->instanceTransform,
-                                                     {entities1[i]->x, entities1[i]->y, entities1[i]->z}, cameraPos,
-                                                     ubo ? &ubo->cameraViewMatInv : nullptr));
-
-                    if (!entities1[i]->waterExclusions.empty()) {
-                        auto matrix = glm::transpose(
-                            glm::mat4(glm::make_vec4(transform.matrix[0]), glm::make_vec4(transform.matrix[1]),
-                                      glm::make_vec4(transform.matrix[2]), glm::vec4(0, 0, 0, 1)));
-                        for (const auto &planes : entities1[i]->waterExclusions)
-                            mcvr::water::appendVolume(waterExclusions, planes, matrix);
-                        continue;
-                    }
-                    const bool priority = (entities1[i]->rayTracingFlag & mcvr::abi::QUERY_PRIORITY) != 0;
-                    hasPriorityInstances |= priority;
-                    flags =
-                        faceRules.instanceFlags(transform) |
-                        ((entities1[i]->uiSceneOwner || priority) ? VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR : 0);
-                    instanceBuilder.defineInstance(transform, blasIndex, entities1[i]->rayTracingFlag, blasGroupAccu,
-                                                   flags, entities1[i]->blas);
-                } else {
-                    // auto &prebuiltBLAS =
-                    //     Renderer::instance().framework()->prebuiltBLASs()[entityRenderData->prebuiltBLAS];
-                    // transform = prebuiltBLAS.align(*entityRenderData->vertices, *entityRenderData->indices);
-
-                    // instanceBuilder.defineInstance(transform, blasIndex, entityRenderData->rayTracingFlag,
-                    // blasGroupAccu, flags,
-                    //                                prebuiltBLAS.blas);
-                    throw std::runtime_error("prebuilt blas not implemented yet!");
-                }
+                const auto transform = mcvr::space::affineRows<VkTransformMatrixKHR>(
+                    mcvr::space::entityTransform(entities1[i]->coordinate, entities1[i]->instanceTransform,
+                                                 {entities1[i]->x, entities1[i]->y, entities1[i]->z}, cameraPos,
+                                                 ubo ? &ubo->cameraViewMatInv : nullptr));
+                const bool priority = (entities1[i]->rayTracingFlag & mcvr::abi::QUERY_PRIORITY) != 0;
+                hasPriorityInstances |= priority;
+                const VkGeometryInstanceFlagsKHR flags =
+                    faceRules.instanceFlags(transform) | (priority ? VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR : 0);
 
                 auto contactPose = glm::dmat4(entities1[i]->instanceTransform);
                 if (entities1[i]->coordinate == World::WORLD)
@@ -1065,14 +1135,16 @@ void WorldPrepareContext::render(bool advanceChunkBuilds) {
                 addContacts({1, entities1[i]->historyKey(), 0}, entities1[i]->mediumMesh, contactPose, contactPose, 0,
                             false, blasAccu, entities1[i]->geometryCount);
 
-                hitGroups.push_back(mcvr::hitgroups::shadow);
-                for (int j = 0; j < entities1[i]->geometryCount; j++) {
-                    if (entities1[i]->geometryGroupNames != nullptr &&
-                        j < static_cast<int>(entities1[i]->geometryGroupNames->size())) {
+                uint32_t groupOffset = blasGroupAccu;
+                for (const auto &partition : entities1[i]->blasPartitions) {
+                    instanceBuilder.defineInstance(transform, blasIndex++, entities1[i]->rayTracingFlag, groupOffset,
+                                                   flags, partition.blas);
+                    blasOffset.push_back(blasAccu + partition.firstGeometry);
+                    hitGroups.push_back(mcvr::hitgroups::shadow);
+                    for (uint32_t j = partition.firstGeometry; j < partition.firstGeometry + partition.geometryCount;
+                         ++j)
                         hitGroups.push_back(mcvr::hitgroups::intern((*entities1[i]->geometryGroupNames)[j]));
-                    } else {
-                        hitGroups.push_back(defaultGroup);
-                    }
+                    groupOffset += partition.geometryCount + 1;
                 }
 
                 for (int j = 0; j < entities1[i]->geometryCount; j++) {
@@ -1080,8 +1152,7 @@ void WorldPrepareContext::render(bool advanceChunkBuilds) {
                     positionBufferAddrs.push_back((*entities1[i]->positionBufferAddresses)[j]);
                     materialBufferAddrs.push_back((*entities1[i]->materialBufferAddresses)[j]);
                     auto appearance = identityAppearance();
-                    appearance.materialFlags = faceRules.shaderFlags(entities1[i]->geometryMaterialFlags[j]) |
-                                               (entities1[i]->uiSceneOwner << 24u);
+                    appearance.materialFlags = faceRules.shaderFlags(entities1[i]->geometryMaterialFlags[j]);
                     if (j < entities1[i]->geometryDrawColours.size() &&
                         entities1[i]->geometryDrawColours[j] != glm::vec4(1.0f)) {
                         appearance.colorMultiply = entities1[i]->geometryDrawColours[j];
@@ -1146,14 +1217,12 @@ void WorldPrepareContext::render(bool advanceChunkBuilds) {
                             lastPositionBufferAddrs.push_back(0);
                         }
                     }
-                    lastObjToWorldMats.push_back(lastObjToWorldMat);
+                    for (size_t partition = 0; partition < entities1[i]->blasPartitions.size(); ++partition)
+                        lastObjToWorldMats.push_back(lastObjToWorldMat);
                 }
 
-                blasOffset.push_back(blasAccu);
                 blasAccu += entities1[i]->geometryCount;
-                blasGroupAccu += entities1[i]->geometryCount + 1;
-
-                blasIndex++;
+                blasGroupAccu = groupOffset;
             }
         }
     }
@@ -1234,7 +1303,7 @@ void WorldPrepareContext::render(bool advanceChunkBuilds) {
                 for (size_t i = 0; i < count; ++i) {
                     const auto &instance = preparedRigid->at(i, page);
                     if (instance.space && !parents.contains(instance.space))
-                        parents.emplace(instance.space, world->spaces().at(instance.space).matrix);
+                        parents.emplace(instance.space, world->spaceState().at(instance.space).matrix);
                 }
                 const auto &frozenParents = std::as_const(parents);
                 poses.resize(count);
@@ -1257,9 +1326,10 @@ void WorldPrepareContext::render(bool advanceChunkBuilds) {
                 const auto &instance = preparedRigid->at(i, page);
                 const auto &model = *instance.model;
                 const auto pose =
-                    poses.empty() ? preparePose(i, instance,
-                                                instance.space ? &world->spaces().at(instance.space).matrix : nullptr) :
-                                    poses[i];
+                    poses.empty() ?
+                        preparePose(i, instance,
+                                    instance.space ? &world->spaceState().at(instance.space).matrix : nullptr) :
+                        poses[i];
                 const auto &transform = pose.transform;
                 const auto range = sparseRigid ? rigidSelection[i].range : std::nullopt;
                 const uint32_t geometryBase = range ? range->record : blasAccu;
@@ -1268,12 +1338,6 @@ void WorldPrepareContext::render(bool advanceChunkBuilds) {
                     hasPriorityInstances = true;
                     instanceFlags |= VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR;
                 }
-                if (sparseRigid) {
-                    const auto identity = uint32_t(instance.history) ^ uint32_t(instance.history >> 32u);
-                    const auto key = std::min(identity, UINT32_MAX - 1);
-                    rigidSampleOrder.emplace_back(range ? range->slot : uint32_t(blasIndex), model.geometries.size(),
-                                                  range ? key : UINT32_MAX);
-                }
                 if (verifyRigid) {
                     verifiedSpace |= instance.space != 0;
                     rigidVerification.push_back({instance.history, range ? range->slot : uint32_t(blasIndex),
@@ -1281,28 +1345,43 @@ void WorldPrepareContext::render(bool advanceChunkBuilds) {
                                                  pose.previous, instance.mask, instanceFlags, &model, pose.indexHistory,
                                                  pose.positionHistory, range.has_value()});
                 }
-                if (range) {
-                    auto &entry = instanceBuilder.instances[range->slot];
-                    entry.transform = transform;
-                    entry.instanceCustomIndex = range->slot;
-                    entry.mask = instance.mask;
-                    entry.instanceShaderBindingTableRecordOffset = range->group;
-                    entry.flags = instanceFlags;
-                    entry.accelerationStructureReference = model.blas->blasDeviceAddress();
-                    instanceBuilder.instanceModels[range->slot] = model.blas.get();
-                    instanceBuilder.owners.push_back(model.blas);
-                    blasOffset[range->slot] = geometryBase;
-                    lastObjToWorldMats[range->slot] = pose.previous;
-                } else {
-                    instanceBuilder.defineInstance(transform, blasIndex, instance.mask, blasGroupAccu, instanceFlags,
-                                                   model.blas);
-                    hitGroups.push_back(mcvr::hitgroups::shadow);
-                    lastObjToWorldMats.push_back(pose.previous);
+                // One logical resident placement keeps its geometry columns. Each
+                // canonical BLAS run gets a separate traversal instance into those columns.
+                for (size_t partitionIndex = 0; partitionIndex < model.blasPartitions.size(); ++partitionIndex) {
+                    const auto &partition = model.blasPartitions[partitionIndex];
+                    const bool residentHead = range && partitionIndex == 0;
+                    const uint32_t slot = residentHead ? range->slot : uint32_t(blasIndex++);
+                    if (sparseRigid) {
+                        const auto identity = uint32_t(instance.history) ^ uint32_t(instance.history >> 32u);
+                        const auto key = range ? std::min(identity, UINT32_MAX - 1) : UINT32_MAX;
+                        rigidSampleOrder.emplace_back(slot, partition.geometryCount, key, partition.firstGeometry);
+                    }
+                    const uint32_t group =
+                        range ? range->group + partition.firstGeometry : blasGroupAccu + partition.firstGeometry;
+                    if (residentHead) {
+                        auto &entry = instanceBuilder.instances[slot];
+                        entry.transform = transform;
+                        entry.instanceCustomIndex = slot;
+                        entry.mask = instance.mask;
+                        entry.instanceShaderBindingTableRecordOffset = group;
+                        entry.flags = instanceFlags;
+                        entry.accelerationStructureReference = partition.blas->blasDeviceAddress();
+                        instanceBuilder.instanceModels[slot] = partition.blas.get();
+                        instanceBuilder.owners.push_back(partition.blas);
+                        blasOffset[slot] = geometryBase + partition.firstGeometry;
+                        lastObjToWorldMats[slot] = pose.previous;
+                    } else {
+                        instanceBuilder.defineInstance(transform, slot, instance.mask, group, instanceFlags,
+                                                       partition.blas);
+                        blasOffset.push_back(geometryBase + partition.firstGeometry);
+                        lastObjToWorldMats.push_back(pose.previous);
+                    }
                 }
+                if (!range) hitGroups.push_back(mcvr::hitgroups::shadow);
                 const auto &mesh = model.batch->entities.front()->mediumMesh;
                 if (mesh && (!mesh->complete || !mesh->triangles.empty())) {
                     const auto local = localPose(instance);
-                    auto contactPose = instance.space ? world->spaces().at(instance.space).matrix * local : local;
+                    auto contactPose = instance.space ? world->spaceState().at(instance.space).matrix * local : local;
                     if (instance.coordinates != mcvr::abi::COORDINATE_WORLD) {
                         contactPose = toScene(instance, contactPose);
                         contactPose[3] += glm::dvec4(cameraPos, 0);
@@ -1401,10 +1480,8 @@ void WorldPrepareContext::render(bool advanceChunkBuilds) {
                 if (rigidColumns) rigidColumns->recordPose(rigidSelection[i].poseSlot, entry);
 
                 if (!range) {
-                    blasOffset.push_back(blasAccu);
                     blasAccu += static_cast<uint32_t>(model.geometries.size());
                     blasGroupAccu += static_cast<uint32_t>(model.geometries.size()) + 1;
-                    ++blasIndex;
                 }
             }
         }
@@ -1442,20 +1519,27 @@ void WorldPrepareContext::render(bool advanceChunkBuilds) {
         glm::mat4 objectToWorld =
             prepared.space ?
                 glm::mat4(mcvr::space::worldToScene(
-                    world->spaces().at(prepared.space).matrix * glm::dmat4(prepared.transform), cameraPos)) :
+                    world->spaceState().at(prepared.space).matrix * glm::dmat4(prepared.transform), cameraPos)) :
                 mcvr::instancing::cameraRelativeTransform(prepared.renderOrigin, prepared.transform, cameraPos);
         const auto transform = mcvr::space::affineRows<VkTransformMatrixKHR>(objectToWorld);
-        instanceBuilder.defineInstance(transform, blasIndex, 0x01, blasGroupAccu, faceRules.instanceFlags(transform),
-                                       geometry->blas);
+
         auto contactLocal = glm::dmat4(prepared.transform);
-        auto contactPose = prepared.space ? world->spaces().at(prepared.space).matrix * contactLocal : contactLocal;
+        auto contactPose = prepared.space ? world->spaceState().at(prepared.space).matrix * contactLocal : contactLocal;
         if (!prepared.space) contactPose[3] += glm::dvec4(glm::dvec3(prepared.renderOrigin), 0);
         if (!prepared.space) contactLocal = contactPose;
         addContacts({3, prepared.engine, prepared.id}, geometry->mediumMesh, contactPose, contactLocal, prepared.space,
                     false, blasAccu, geometry->geometryCount);
-        hitGroups.push_back(mcvr::hitgroups::shadow);
+        uint32_t groupOffset = blasGroupAccu;
+        for (const auto &partition : geometry->blasPartitions) {
+            instanceBuilder.defineInstance(transform, blasIndex++, 0x01, groupOffset,
+                                           faceRules.instanceFlags(transform), partition.blas);
+            blasOffset.push_back(blasAccu + partition.firstGeometry);
+            hitGroups.push_back(mcvr::hitgroups::shadow);
+            for (uint32_t j = partition.firstGeometry; j < partition.firstGeometry + partition.geometryCount; ++j)
+                hitGroups.push_back(prepared.model->groupIds[j]);
+            groupOffset += partition.geometryCount + 1;
+        }
         for (int j = 0; j < geometry->geometryCount; ++j) {
-            hitGroups.push_back(prepared.model->groupIds[j]);
             indexBufferAddrs.push_back((*geometry->indexBufferAddresses)[j]);
             positionBufferAddrs.push_back((*geometry->positionBufferAddresses)[j]);
             materialBufferAddrs.push_back((*geometry->materialBufferAddresses)[j]);
@@ -1473,12 +1557,12 @@ void WorldPrepareContext::render(bool advanceChunkBuilds) {
         }
         WorldPrepare::SceneInstanceKey historyKey{prepared.engine, prepared.id};
         auto previous = previousInstanceTransforms.find(historyKey);
-        lastObjToWorldMats.push_back(previous == previousInstanceTransforms.end() ? objectToWorld : previous->second);
+        for (size_t partition = 0; partition < geometry->blasPartitions.size(); ++partition)
+            lastObjToWorldMats.push_back(previous == previousInstanceTransforms.end() ? objectToWorld :
+                                                                                        previous->second);
         currentInstanceTransforms.emplace(historyKey, objectToWorld);
-        blasOffset.push_back(blasAccu);
         blasAccu += geometry->geometryCount;
-        blasGroupAccu += geometry->geometryCount + 1;
-        ++blasIndex;
+        blasGroupAccu = groupOffset;
     }
     static const bool crumblingDiagnostics = [] {
         const char *value = std::getenv("RADIANCE_CRUMBLING_DIAGNOSTICS");
@@ -1537,12 +1621,8 @@ void WorldPrepareContext::render(bool advanceChunkBuilds) {
         if (staticScene) {
             profile.next("pt.prepare.static-scene-append");
             staticGeometryPrefix = indexBufferAddrs.size();
-            size_t groupOffset = hitGroups.size();
-            for (const auto &page : staticScene->pages) {
-                stableHitRanges.push_back({groupOffset, page->groups.share()});
-                groupOffset += page->groups.size();
-            }
-            uint32_t contactPageBase = blasAccu;
+            originalStaticGeometryBase = blasAccu;
+            uint32_t contactPageBase = 0;
             for (const auto &page : staticScene->pages) {
                 contacts.staticSources(page, contactPageBase, [&](auto remember) {
                     for (const uint32_t i : page->mediumInstances) {
@@ -1556,7 +1636,7 @@ void WorldPrepareContext::render(bool advanceChunkBuilds) {
                 });
                 contactPageBase += uint32_t(page->indices.size());
             }
-            staticScene->appendHeader(blasAccu, blasOffset, hitGroups);
+            if (logicalMetadata) staticScene->appendHeader(blasAccu, blasOffset, hitGroups, captureLayout);
             if (mcvr::profile::enabled())
                 mcvr::profile::emit(mcvr::profile::frame, 5, "metadata.static-copy-avoided", staticScene->geometryCount,
                                     staticScene->geometryCount *
@@ -1564,17 +1644,15 @@ void WorldPrepareContext::render(bool advanceChunkBuilds) {
             profile.next("pt.prepare.static-instance-append");
             staticHistory = {uint32_t(blasIndex), uint32_t(staticScene->instanceCount)};
             staticGroupBase = blasGroupAccu;
-            staticOnDevice = assembleStaticOnDevice() && staticHistory.y && packHistory && !scene && !verifyRigid &&
-                             !mcvr::replay::captureEnabled();
-            staticScene->appendInstances(cameraPos, blasIndex, blasGroupAccu, lastObjToWorldMats,
-                                         instanceBuilder.instances, instanceBuilder.instanceModels,
-                                         instanceBuilder.owners, staticOnDevice);
+            staticOnDevice = staticHistory.y != 0;
+            staticScene->appendPackedInstances(lastObjToWorldMats, instanceBuilder.instances,
+                                               instanceBuilder.instanceModels, instanceBuilder.owners, logicalMetadata);
             if (mcvr::profile::enabled())
                 mcvr::profile::emit(mcvr::profile::frame, 5, "world.static.cpu-transform-rows",
                                     staticOnDevice ? 0 : staticHistory.y, 0);
             cached += staticScene->instanceCount;
             blasAccu += uint32_t(staticScene->geometryCount);
-            blasGroupAccu += uint32_t(staticScene->groupCount);
+            if (captureLayout) blasGroupAccu += uint32_t(staticScene->groupCount);
             blasIndex += int(staticScene->instanceCount);
             profile.next("pt.prepare.external-metadata");
         }
@@ -1811,7 +1889,10 @@ void WorldPrepareContext::render(bool advanceChunkBuilds) {
             positionBufferAddrs.push_back(node->positions->bufferAddress());
             materialBufferAddrs.push_back(node->quads->bufferAddress());
             // Static records are inserted during upload; this cursor includes that directory.
-            if (!lodUbo->lodGeometry) lodUbo->lodGeometry = blasAccu + 1;
+            if (!lodUbo->lodGeometry)
+                lodUbo->lodGeometry = layout.geometry(blasAccu, originalStaticGeometryBase,
+                                                      staticScene ? uint32_t(staticScene->geometryCount) : 0) +
+                                      1;
             const auto identity = std::make_pair(node->revision, node->positions->bufferAddress());
             const auto historyKey = std::make_pair(node->epoch, node->key);
             auto old = previous.find(historyKey);
@@ -1859,13 +1940,20 @@ void WorldPrepareContext::render(bool advanceChunkBuilds) {
 
     if (verifyRigid) {
         mcvr::profile::Scope verification("pt.prepare.rigid-verify");
-        for (size_t i = staticHistory.x; i < size_t(staticHistory.x) + staticHistory.y; ++i) {
-            glm::mat4 fromTlas(1);
-            const auto &transform = instanceBuilder.instances.at(i).transform;
-            fromTlas[3] = {transform.matrix[0][3], transform.matrix[1][3], transform.matrix[2][3], 1};
-            if (std::memcmp(&lastObjToWorldMats.at(i), &fromTlas, sizeof(fromTlas)) != 0)
-                throw std::logic_error("Rigid scene store mismatch: " + std::to_string(i) + " static history");
-        }
+        size_t staticIndex = staticHistory.x;
+        if (staticScene)
+            staticScene->eachInstance([&](const auto &page, size_t local) {
+                const auto &packed = instanceBuilder.instances.at(staticIndex);
+                for (int axis = 0; axis < 3; ++axis) {
+                    int32_t origin;
+                    std::memcpy(&origin, &packed.transform.matrix[axis][3], sizeof(origin));
+                    if (origin != page.instances[local].origin[axis])
+                        throw std::logic_error("Static assembly input origin differs from its publication");
+                }
+                if (lastObjToWorldMats.at(staticIndex) != glm::mat4(1))
+                    throw std::logic_error("Unused static history must remain identity");
+                ++staticIndex;
+            });
         for (const auto &expected : rigidVerification) {
             const auto require = [&](bool agrees, const char *field) {
                 if (!agrees)
@@ -1924,6 +2012,12 @@ void WorldPrepareContext::render(bool advanceChunkBuilds) {
         if (mcvr::profile::enabled())
             mcvr::profile::emit(mcvr::profile::frame, 5, "scene.store.rigid-verified", rigidVerification.size(), 0);
     }
+    const uint32_t staticGeometryCount = staticScene ? uint32_t(staticScene->geometryCount) : 0;
+    const uint32_t partitionedGeometryCount = layout.staticGeometries + blasAccu - staticGeometryCount;
+    for (const auto &contact : pendingContacts)
+        contacts.scene.add(contact.key, contact.mesh, contact.pose, contact.local, contact.space, contact.fixed,
+                           layout.geometry(contact.base, originalStaticGeometryBase, staticGeometryCount),
+                           contact.count);
     profile.next("pt.prepare.medium-contacts");
     constexpr auto contactUsage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
     const auto contactBarrier = [&](const auto &buffer, VkPipelineStageFlags2 sourceStage, VkAccessFlags2 sourceAccess,
@@ -1944,7 +2038,7 @@ void WorldPrepareContext::render(bool advanceChunkBuilds) {
     {
         mcvr::profile::Phases contactsProfile("pt.medium.contact-pairs");
         contacts.publish(
-            blasAccu,
+            partitionedGeometryCount,
             [&](std::span<const std::byte> bytes) {
                 mcvr::profile::Scope upload("pt.medium.buffer-upload");
                 auto buffer = vk::DeviceLocalBuffer::create(vma, device, false, bytes.size(), contactUsage);
@@ -1955,27 +2049,37 @@ void WorldPrepareContext::render(bool advanceChunkBuilds) {
                 return buffer;
             },
             [&](const auto &buffer) { framework->frameResourceRetainer().retain(buffer); },
-            [&](std::span<const mcvr::medium::Filter> directory, std::span<const mcvr::medium::Publication::Range>,
-                const auto &, const std::shared_ptr<vk::DeviceLocalBuffer> &reusable) {
+            [&](std::span<const mcvr::medium::Filter> directory, const std::shared_ptr<vk::DeviceLocalBuffer> &reusable,
+                std::span<const mcvr::medium::Publication::Range> ranges) {
                 auto buffer = reusable;
                 if (!buffer) {
                     mcvr::profile::Scope allocation("pt.medium.directory-allocation");
                     const auto capacity = std::bit_ceil(std::max<size_t>(directory.size_bytes(), 4096));
-                    buffer = vk::DeviceLocalBuffer::create(vma, device, true, capacity, contactUsage);
+                    buffer = vk::DeviceLocalBuffer::create(vma, device, false, capacity, contactUsage);
                     if (mcvr::profile::enabled())
                         mcvr::profile::emit(mcvr::profile::frame, 5, "medium.directory.allocation", 1, capacity);
                 }
-                buffer->writeToStagingBuffer(directory.size_bytes(), [&](void *destination, size_t) {
-                    std::memcpy(destination, directory.data(), directory.size_bytes());
-                });
-                // Both staging and device storage remain immutable while any frame references them.
+                // Each descriptor is an actual staging-to-device copy. Its size is
+                // the sole source of transport telemetry, including a cold allocation.
+                const auto plan = vk::stagedCopies(ranges, sizeof(mcvr::medium::Filter));
+                const auto &copies = plan.regions;
+                const auto staged = plan.bytes;
+                if (staged) {
+                    buffer->writeToStagingBuffer(staged, [&](void *destination, size_t) {
+                        for (const auto &copy : copies)
+                            std::memcpy(static_cast<std::byte *>(destination) + copy.srcOffset,
+                                        reinterpret_cast<const std::byte *>(directory.data()) + copy.dstOffset,
+                                        copy.size);
+                    });
+                }
+                const auto submitted = vk::recordStagedCopies(*buffer, worldCommandBuffer->vkCommandBuffer(), copies);
                 framework->frameResourceRetainer().retain(buffer);
-                buffer->uploadToBuffer(worldCommandBuffer, directory.size_bytes(), 0, 0);
-                exposeContacts(buffer);
-                return buffer;
+                if (submitted) exposeContacts(buffer);
+                return mcvr::medium::Publication::DirectoryTransfer{buffer, submitted, 0};
             },
             [&](const char *name) { contactsProfile.next(name); });
     }
+    profile.next("pt.prepare.instance-layout");
     mediumContactBuffer = contacts.directoryBuffer;
     if (mcvr::profile::enabled()) {
         mcvr::profile::emit(mcvr::profile::frame, 5, "medium.directory.shared-upload", contacts.transportBytes != 0,
@@ -1986,18 +2090,79 @@ void WorldPrepareContext::render(bool advanceChunkBuilds) {
         mcvr::profile::emit(mcvr::profile::frame, 5, "medium.directory.host-upload", contacts.directoryRows,
                             contacts.uploadedBytes);
         mcvr::profile::emit(mcvr::profile::frame, 5, "medium.directory.gpu-copy", 0, contacts.copiedBytes);
+        mcvr::profile::emit(mcvr::profile::frame, 5, "medium.directory.compared-rows", contacts.comparedRows, 0);
         mcvr::profile::emit(mcvr::profile::frame, 5, "medium.proof.lifetime-visits", contacts.scene.lifetimeVisits, 0);
         mcvr::profile::emit(mcvr::profile::frame, 5, "medium.proof.settling-visits", contacts.scene.settlingVisits, 0);
         if (mcvr::profile::frame % 60 == 0)
             mcvr::profile::emit(mcvr::profile::frame, 5, "medium.proof.cpu-mesh", contacts.scene.pairs().size(),
                                 contacts.scene.meshBytes());
     }
+    // Convert the logical geometry layout into a pipeline-independent canonical pair.
+    // The immutable static pages already carry their pair index (including S4 input).
+    if (captureLayout) {
+        capturedGroupOffsets.resize(instanceBuilder.instances.size());
+        capturedCustomIndices.resize(instanceBuilder.instances.size());
+        capturedStaticInstances = staticHistory;
+        for (size_t index = 0; index < instanceBuilder.instances.size(); ++index) {
+            const auto &instance = instanceBuilder.instances[index];
+            capturedGroupOffsets[index] = instance.instanceShaderBindingTableRecordOffset;
+            capturedCustomIndices[index] = instance.instanceCustomIndex;
+        }
+    }
+    const auto convertInstance = [&](size_t index) {
+        auto &instance = instanceBuilder.instances[index];
+        const auto first = instance.instanceShaderBindingTableRecordOffset + 1u;
+        if (instance.accelerationStructureReference && first >= hitGroups.size())
+            throw std::logic_error("Missing canonical traversal group");
+        for (int axis = 0; axis < 3; ++axis) instance.transform.matrix[axis][3] += cameraOffset[axis];
+        instance.instanceShaderBindingTableRecordOffset =
+            instance.accelerationStructureReference ? mcvr::hitgroups::builtinPairOffset(hitGroups[first]) : 0;
+    };
+    for (size_t index = 0; index < staticHistory.x; ++index) convertInstance(index);
+    for (size_t index = size_t(staticHistory.x) + staticHistory.y; index < instanceBuilder.instances.size(); ++index)
+        convertInstance(index);
+    if (captureLayout && staticScene) {
+        size_t instance = staticHistory.x;
+        uint32_t base = staticGroupBase;
+        for (const auto &page : staticScene->pages) {
+            for (const auto &entry : page->instances) {
+                capturedCustomIndices[instance] = uint32_t(instance);
+                capturedGroupOffsets[instance++] = base + entry.groupOffset;
+            }
+            base += uint32_t(page->groups.size());
+        }
+    }
     profile.next("pt.prepare.tlas-build-record");
-    if (!hitGroupLayout || *hitGroupLayout != hitGroups) {
-        hitGroupLayout = std::make_shared<const std::vector<mcvr::hitgroups::Id>>(hitGroups);
-        if (mcvr::profile::enabled())
-            mcvr::profile::emit(mcvr::profile::frame, 5, "sbt.layout.publish", 1,
-                                hitGroups.size() * sizeof(mcvr::hitgroups::Id));
+    namedInput.reset();
+    if (namedTraversal) {
+        auto input = std::make_shared<mcvr::NamedSceneInput>();
+        input->owners = instanceBuilder.owners;
+        input->instances.reserve(instanceBuilder.instances.size());
+        for (size_t index = 0; index < instanceBuilder.instances.size(); ++index) {
+            auto value = instanceBuilder.instances[index];
+            if (!value.accelerationStructureReference) continue;
+            const auto model = instanceBuilder.instanceModels[index]->shared_from_this();
+            const auto count = model->sourceGeometries.size();
+            const auto first = capturedGroupOffsets[index] + 1u;
+            if (first > hitGroups.size() || count > hitGroups.size() - first)
+                throw std::logic_error("Incomplete named scene geometry");
+            if (staticOnDevice && index >= staticHistory.x && index < size_t(staticHistory.x) + staticHistory.y) {
+                for (int axis = 0; axis < 3; ++axis) {
+                    int32_t origin;
+                    std::memcpy(&origin, &value.transform.matrix[axis][3], sizeof(origin));
+                    value.transform.matrix[axis][3] = float(double(origin) - cameraPos[axis]);
+                }
+            } else {
+                for (int axis = 0; axis < 3; ++axis) value.transform.matrix[axis][3] -= cameraOffset[axis];
+            }
+            input->instances.push_back(
+                {value,
+                 model,
+                 layout.geometry(blasOffset[index], originalStaticGeometryBase, staticGeometryCount),
+                 lastObjToWorldMats[index],
+                 {hitGroups.begin() + first, hitGroups.begin() + first + count}});
+        }
+        namedInput = std::move(input);
     }
     if (mcvr::profile::enabled()) {
         const auto scratchBytes = metadataScratch.capacityBytes();
@@ -2011,15 +2176,17 @@ void WorldPrepareContext::render(bool advanceChunkBuilds) {
         framework->frameResourceRetainer().retain(previousTlasBuilder);
         framework->frameResourceRetainer().retain(previousTlas);
         tlas = nullptr;
-        tlasBuilder.reset();
         tlasRecordedFrame = 0;
         for (auto &table : metadataTables) table.reset();
         return;
     }
 
+    for (size_t index = 0; index < instanceBuilder.instances.size(); ++index)
+        instanceBuilder.instances[index].instanceCustomIndex =
+            layout.instance(uint32_t(index), staticHistory.x, staticHistory.y);
     if (staticOnDevice) {
         assembledStaticScene = staticScene;
-        staticAssemblyCamera = cameraPos;
+        staticAssemblyCamera = referenceOrigin;
         staticAssemblyBase = {staticHistory.x, staticGroupBase};
     }
     const bool sameStaticAssembly =
@@ -2034,7 +2201,6 @@ void WorldPrepareContext::render(bool advanceChunkBuilds) {
         tlas = scene->batchTlas;
         // The shared scene owns the recorded build. This unfinished builder is
         // not a reusable TLAS publication on a subsequent ordinary frame.
-        tlasBuilder.reset();
         tlasRecordedFrame = 0;
     } else if (!scene && previousTlas && previousTlasBuilder && sameStaticAssembly &&
                mcvr::sameInstanceContent(instanceBuilder.instances, instanceBuilder.instanceModels,
@@ -2057,19 +2223,19 @@ void WorldPrepareContext::render(bool advanceChunkBuilds) {
                                             previousTlasBuilder.use_count() == 1 && lastPublishedScene.expired() &&
                                             (!previousTlas || previousTlas.use_count() <= 2);
         if (completedExclusiveTlas) {
-            tlasBuilder->adoptStorageFrom(*previousTlasBuilder, fullInstanceUsage);
+            frameBuilder->adoptStorageFrom(*previousTlasBuilder, fullInstanceUsage);
         } else {
             framework->frameResourceRetainer().retain(previousTlasBuilder);
             framework->frameResourceRetainer().retain(previousTlas);
         }
-        auto builder = instanceBuilder.endInstanceBuilder(device, vma, historyUsage, !scene);
-        builder->defineBuildProperty(VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR);
-        builder->querySizeInfo(device)->allocateBuffers(physicalDevice, device, vma, !scene);
+        tlasBuilder = instanceBuilder.endInstanceBuilder(device, vma, historyUsage, !scene);
+        tlasBuilder->defineBuildProperty(VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR);
+        tlasBuilder->querySizeInfo(device)->allocateBuffers(physicalDevice, device, vma, !scene);
         if (staticOnDevice)
-            assembleStaticInstances(staticScene, staticHistory.x, staticGroupBase, cameraPos,
+            assembleStaticInstances(staticScene, staticHistory.x, staticGroupBase, referenceOrigin,
                                     instanceBuilder.instanceBuffer);
-        tlas = builder->buildAndSubmit(device, worldCommandBuffer, staticOnDevice,
-                                       completedExclusiveTlas ? previousTlas : nullptr);
+        tlas = tlasBuilder->buildAndSubmit(device, worldCommandBuffer, staticOnDevice,
+                                           completedExclusiveTlas ? previousTlas : nullptr);
         if (completedExclusiveTlas && previousTlas && tlas != previousTlas) {
             framework->frameResourceRetainer().retain(previousTlas);
         }
@@ -2097,35 +2263,65 @@ void WorldPrepareContext::render(bool advanceChunkBuilds) {
         // Transient sources keep the legacy dense sequence.
         sampleKeys.resize(blasOffset.size(), glm::uvec2(UINT32_MAX));
         uint32_t logicalInstance = 0, logicalGeometry = 0;
+        glm::uvec2 staticKeys{};
         const auto sample = [&](uint32_t slot, uint32_t geometries) {
-            sampleKeys[slot] = {logicalInstance++, logicalGeometry};
+            const auto row =
+                !logicalMetadata && slot >= staticHistory.x + staticHistory.y ? slot - staticHistory.y : slot;
+            sampleKeys[row] = {logicalInstance++, logicalGeometry};
             logicalGeometry += geometries;
         };
         const auto sampleDense = [&](uint32_t first, uint32_t end) {
             for (uint32_t i = first; i < end; ++i) {
-                const auto next = i + 1 < blasOffset.size() ? blasOffset[i + 1] : blasAccu;
-                sample(i, next - blasOffset[i]);
+                if (staticHistory.y && i == staticHistory.x) {
+                    staticKeys = {logicalInstance, logicalGeometry};
+                    if (!logicalMetadata) {
+                        logicalInstance += staticHistory.y;
+                        logicalGeometry += staticSampleGeometries;
+                        i += staticHistory.y - 1;
+                        continue;
+                    }
+                }
+                const auto *model = instanceBuilder.instanceModels[i];
+                sample(i, model ? uint32_t(model->sourceGeometries.size()) : 0);
             }
         };
         sampleDense(reservedRigidSlots, rigidStart);
+        glm::uvec2 logicalKey{};
         for (const auto &draw : rigidSampleOrder) {
-            sample(draw.x, draw.y);
-            if (draw.z != UINT32_MAX) sampleKeys[draw.x] = glm::uvec2(draw.z);
+            if (draw.w == 0) logicalKey = {logicalInstance++, logicalGeometry};
+            sampleKeys[draw.x] =
+                draw.z == UINT32_MAX ? logicalKey + glm::uvec2(0, draw.w) : glm::uvec2(draw.z, draw.z + draw.w);
+            logicalGeometry += draw.y;
         }
-        sampleDense(rigidEnd, uint32_t(blasOffset.size()));
+        sampleDense(rigidEnd, uint32_t(instanceBuilder.instances.size()));
+        prepareStaticInstanceColumns(staticScene, staticKeys);
     }
+    auto captureOffsets = mcvr::replay::captureEnabled() ? blasOffset : std::vector<uint32_t>{};
+    auto captureKeys = mcvr::replay::captureEnabled() ? sampleKeys : std::vector<glm::uvec2>{};
+    const glm::uvec2 sourceStaticHistory = logicalMetadata ? staticHistory : glm::uvec2(0);
+    const auto remapOffsets = [&](auto values) {
+        for (auto &offset : values) offset = layout.geometry(offset, originalStaticGeometryBase, staticGeometryCount);
+    };
+    remapOffsets(std::span(blasOffset).first(sourceStaticHistory.x));
+    remapOffsets(std::span(blasOffset).subspan(size_t(sourceStaticHistory.x) + sourceStaticHistory.y));
     const auto columns =
         rigidColumns ? rigidColumns->publish(reservedRigidRecords) : mcvr::RigidSceneColumns::Publication{};
     uploadBuffer(blasOffset, indexBufferAddrs, positionBufferAddrs, materialBufferAddrs, lastIndexBufferAddrs,
                  lastPositionBufferAddrs, lastObjToWorldMats, instanceAppearances, waterExclusions, staticScene,
-                 staticGeometryPrefix, sampleKeys, columns, packHistory ? std::optional(staticHistory) : std::nullopt,
-                 staticOnDevice);
+                 staticGeometryPrefix, sampleKeys, columns,
+                 packHistory ? std::optional(glm::uvec2(0, layout.staticInstances)) : std::nullopt, true,
+                 sourceStaticHistory);
 #ifdef MCVR_BUILD_SCENE_REPLAY
-    if (tlasBuilder)
-        mcvr::replay::capture(*this, tlasBuilder->beginInstanceBuilder(), blasOffset, indexBufferAddrs,
+    if (tlasBuilder && mcvr::replay::captureEnabled()) {
+        std::vector<mcvr::medium::Filter> capturedContacts(blasAccu);
+        for (uint32_t geometry = 0; geometry < blasAccu; ++geometry)
+            capturedContacts[geometry] =
+                contacts.directory.at(layout.geometry(geometry, originalStaticGeometryBase, staticGeometryCount));
+        mcvr::replay::capture(*this, tlasBuilder->beginInstanceBuilder(), captureOffsets, indexBufferAddrs,
                               positionBufferAddrs, materialBufferAddrs, instanceAppearances,
-                              std::as_bytes(std::span(contacts.directory)), waterExclusions, staticScene,
-                              staticGeometryPrefix, sampleKeys, columns);
+                              std::as_bytes(std::span(capturedContacts)), waterExclusions, staticScene,
+                              staticGeometryPrefix, captureKeys, columns);
+    }
 #endif
     profile.next("pt.prepare.cleanup");
 }

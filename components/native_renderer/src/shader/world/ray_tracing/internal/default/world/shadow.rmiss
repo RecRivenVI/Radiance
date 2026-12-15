@@ -45,7 +45,7 @@ void main() {
     vec3 radiance = celestialTextureRadiance(lightDirection, sun,
         sun ? celestialSunDirection() : celestialMoonDirection(), pdf);
     if (!any(greaterThan(radiance, vec3(0.0)))) return;
-    float height = max(float(worldUBO.cameraPos.y) + gl_WorldRayOriginEXT.y + 70.0, 1.0);
+    float height = max(float(worldUBO.cameraPos.y) + sceneCameraPosition(gl_WorldRayOriginEXT, worldUBO).y + 70.0, 1.0);
     float r = clamp(VPT_ATMOSPHERE_RG + height, VPT_ATMOSPHERE_RG, VPT_ATMOSPHERE_RT);
     vec3 atmosphereDir = celestialAtmosphereDirection(lightDirection);
     vec3 transmittance = sampleTransmittance(r, atmosphereDir.y) *

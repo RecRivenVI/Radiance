@@ -32,8 +32,7 @@ void main() {
         assembly.instances.words[base + 7] = floatBitsToUint(translation.y);
         assembly.instances.words[base + 11] = floatBitsToUint(translation.z);
         const uint low24 = 0x00ffffffu;
-        assembly.instances.words[base + 12] = (assembly.instances.words[base + 12] & ~low24) | (index & low24);
-        uint sbt = assembly.instances.words[base + 13];
-        assembly.instances.words[base + 13] = (sbt & ~low24) | ((sbt + assembly.groupBase + page.z) & low24);
+        assembly.instances.words[base + 12] = (assembly.instances.words[base + 12] & ~low24) | ((index - assembly.instanceBase) & low24);
+
     }
 }

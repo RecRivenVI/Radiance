@@ -32,6 +32,9 @@ public final class AuditMixinPlugin implements IMixinConfigPlugin {
         if (Boolean.getBoolean("radiance.audit.controllerOnly"))
             return experiments.getAsBoolean() && name.equals("MinimalCityBenchmarkMixin");
         if (name.equals("MinimalCityBenchmarkMixin")) return false;
+        if (name.startsWith("LightIndexOracleMixins$"))
+            return Boolean.getBoolean("radiance.audit.lightIndexOracle")
+                    && classExists(targetClassName);
         // FRAME_ONLY launches do not weave the added detailed timing hooks.
         if (name.startsWith("ProfileTimed")
                 && "FRAME_ONLY"
@@ -46,6 +49,10 @@ public final class AuditMixinPlugin implements IMixinConfigPlugin {
             return false;
         if (name.startsWith("InstanceCensusMixins$")
                 && !Boolean.getBoolean("radiance.audit.instanceCensus")) return false;
+        if ((name.equals("ReplacementInputComparisonMixin")
+                        || name.equals("TakeoverPartComparisonMixin"))
+                && "actor-layers".equals(System.getProperty("radiance.audit.worldMaterials134")))
+            return experiments.getAsBoolean() && classExists(targetClassName);
         if (name.equals("ReplacementInputComparisonMixin")
                 && !Boolean.getBoolean("radiance.audit.rendererReplacement")) return false;
         // These observers modify ModelPart/ItemRenderer/ModelBlockRenderer and correctly make
@@ -62,6 +69,11 @@ public final class AuditMixinPlugin implements IMixinConfigPlugin {
         if (name.equals("TakeoverParticleComparisonMixin")
                 && !Boolean.getBoolean("radiance.audit.particleVerify")) return false;
         boolean radiance = classExists("com.radiance.client.proxy.vulkan.RendererProxy");
+        if (name.equals("ModelFacesAccessor"))
+            return radiance
+                    && experiments.getAsBoolean()
+                    && "source-admission"
+                            .equals(System.getProperty("radiance.audit.worldMaterials134"));
         if (name.equals("UnregisteredPartMutationMixin")
                 && (!radiance || !Boolean.getBoolean("radiance.audit.unregisteredSource")))
             return false;

@@ -6,6 +6,20 @@ import org.junit.jupiter.api.Test;
 
 class SourceBindingsTest {
     @Test
+    void localModelHistoryPreservesBothHalvesAndSeparatesParts() {
+        var bindings = new SourceBindings();
+        long first = bindings.localHistory(7, 0);
+        long distant = bindings.localHistory(7L + (1L << 32), 0);
+        org.junit.jupiter.api.Assertions.assertNotEquals(first, distant);
+        org.junit.jupiter.api.Assertions.assertNotEquals(first, bindings.localHistory(7, 1));
+        org.junit.jupiter.api.Assertions.assertEquals(first, bindings.localHistory(7, 0));
+        org.junit.jupiter.api.Assertions.assertEquals(
+                distant, bindings.localHistory(7L + (1L << 32), 0));
+        bindings.clear();
+        org.junit.jupiter.api.Assertions.assertNotEquals(first, bindings.localHistory(7, 0));
+    }
+
+    @Test
     void uniformAppearanceMemoDoesNotRetainStaleLightOverlayColourOrUv() {
         var bindings = new SourceBindings();
         var slot = bindings.slot(7, 1);

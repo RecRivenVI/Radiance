@@ -138,8 +138,12 @@ public class Constants {
             this.value = value;
         }
 
-        public static int getValue(VertexFormat vertexFormat) {
+        public static Integer find(VertexFormat vertexFormat) {
             return BY_VERTEX_FORMAT.get(vertexFormat);
+        }
+
+        public static int getValue(VertexFormat vertexFormat) {
+            return find(vertexFormat);
         }
 
         public VertexFormat getVertexFormat() {

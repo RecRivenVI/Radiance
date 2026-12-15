@@ -29,6 +29,24 @@ public final class SectionMeshes {
     }
 
     /**
+     * Borrow the uploaded main-world sections for this render step. Do not retain sections across
+     * views.
+     */
+    public static List<SectionRenderDispatcher.RenderSection> uploadedWorldSections() {
+        SectionRasterStorage.drain();
+        return SectionRasterStorage.worldSections();
+    }
+
+    /** Prefer the sorting captured at section compilation over a different preview camera. */
+    public static com.mojang.blaze3d.vertex.VertexSorting sorting(
+            SectionRenderDispatcher.CompiledSection section,
+            java.util.function.Supplier<com.mojang.blaze3d.vertex.VertexSorting> fallback) {
+        return section instanceof com.radiance.client.render.RasterCompiledSection published
+                ? published.rasterSorting()
+                : fallback.get();
+    }
+
+    /**
      * Render thread only. Read-only BLOCK-format local quads, without received raster light. The
      * list is reused until a source publication changes. Each access checks that the retained
      * sections still own their publications.

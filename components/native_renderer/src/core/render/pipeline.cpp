@@ -2,6 +2,7 @@
 #include "core/failure_state.hpp"
 #include "core/render/scene_scope.hpp"
 #include "core/render/pipeline.hpp"
+#include "core/render/pipeline_settings.hpp"
 #include "core/diagnostics/scene_replay.hpp"
 #ifdef MCVR_BUILD_SCENE_REPLAY
 #    include <nlohmann/json.hpp>
@@ -343,27 +344,11 @@ void WorldPipelineContext::render() {
     auto worldCommandBuffer = context->worldCommandBuffer;
     auto mainQueueIndex = framework->physicalDevice()->mainQueueIndex();
 
-    // Preflight: ensure output image has a valid initial layout (avoid UNDEFINED on AMD)
+    // Offscreen attachments never use a presentation layout.
     if (outputImage && outputImage->imageLayout() == VK_IMAGE_LAYOUT_UNDEFINED) {
-        VkImageLayout targetLayout =
-#ifdef USE_AMD
-            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-#else
-            (SceneRecordingScope::active() ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL :
-                                             VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
-#endif
-        VkPipelineStageFlags2 dstStage =
-#ifdef USE_AMD
-            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
-#else
-            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
-#endif
-        VkAccessFlags2 dstAccess =
-#ifdef USE_AMD
-            VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
-#else
-            VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
-#endif
+        VkImageLayout targetLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        VkPipelineStageFlags2 dstStage = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+        VkAccessFlags2 dstAccess = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
         worldCommandBuffer->barriersBufferImage({}, {{
                                                         .srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
                                                         .srcAccessMask = 0,
@@ -381,8 +366,8 @@ void WorldPipelineContext::render() {
 
     const auto pipeline = worldPipeline.lock();
     if (pipeline->sceneService_)
-        publishedScene_ =
-            pipeline->sceneService_->prepareFrame(context, pipeline->textureSnapshot(framework->device()));
+        publishedScene_ = pipeline->sceneService_->prepareFrame(context, pipeline->textureSnapshot(framework->device()),
+                                                                pipeline->needsNamedTraversal);
     struct CloseSceneRecording {
         std::shared_ptr<const mcvr::world::PublishedSceneSnapshot> &snapshot;
         ~CloseSceneRecording() {
@@ -408,24 +393,14 @@ void WorldPipelineContext::render() {
                 .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
                 .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
                 .oldLayout = outputImage->imageLayout(),
-#ifdef USE_AMD
                 .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-#else
-                .newLayout = (SceneRecordingScope::active() ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL :
-                                                              VK_IMAGE_LAYOUT_PRESENT_SRC_KHR),
-#endif
                 .srcQueueFamilyIndex = mainQueueIndex,
                 .dstQueueFamilyIndex = mainQueueIndex,
                 .image = outputImage,
                 .subresourceRange = vk::wholeColorSubresourceRange,
             }});
 
-#ifdef USE_AMD
     outputImage->imageLayout() = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-#else
-    outputImage->imageLayout() =
-        (SceneRecordingScope::active() ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
-#endif
 }
 
 std::map<std::string,
@@ -593,16 +568,38 @@ void Pipeline::init(std::shared_ptr<Framework> framework) {
     }
 }
 
-void Pipeline::buildWorldPipelineBlueprint(WorldPipelineBuildParams *params) {
+bool Pipeline::buildWorldPipelineBlueprint(WorldPipelineBuildParams *params, bool runtimeOnly) {
     auto framework = framework_.lock();
     std::lock_guard lock(framework->recreateMtx());
-    beginNativeRebuild();
-    worldPipelineBlueprint_ = WorldPipelineBlueprint::create(params);
-    isRecreationNeeded = true;
+    auto next = WorldPipelineBlueprint::create(params);
+    if (!runtimeOnly) {
+        beginNativeRebuild();
+        worldPipelineBlueprint_ = std::move(next);
+        isRecreationNeeded = true;
+        return true;
+    }
+
+    // Render-thread JNI owns the producer gate until return. Already recorded frames
+    // contain their own constants. Validate the entire graph before touching a module.
+    const auto &live = lastGoodBlueprint_;
+    if (!worldPipeline_ || !live || isRecreationNeeded || nativeRebuildActive() || live != worldPipelineBlueprint_ ||
+        live->moduleNames_ != next->moduleNames_ || live->modulesInputIndices_ != next->modulesInputIndices_ ||
+        live->modulesOutputIndices_ != next->modulesOutputIndices_ || live->imageFormats_ != next->imageFormats_ ||
+        worldPipeline_->worldModules_.size() != next->moduleNames_.size())
+        return false;
+    auto edits = mcvr::world::runtimeEdits(next->moduleNames_, live->attributeKVs_, next->attributeKVs_);
+    if (!edits) return false;
+    for (auto &entry : *edits) {
+        worldPipeline_->worldModules_[entry.index]->setAttributes(static_cast<int>(entry.pairs.size() / 2),
+                                                                  entry.pairs);
+    }
+    worldPipelineBlueprint_ = std::move(next);
+    lastGoodBlueprint_ = worldPipelineBlueprint_;
+    mcvr::log::info("Pipeline") << "Applied runtime attributes to " << edits->size() << " modules" << std::endl;
+    return true;
 }
 
 void Pipeline::recreate(std::shared_ptr<Framework> framework, bool resizeTargets, bool rebuildWorld, bool deferWorld) {
-    if (uiModule_) uiModule_->closePreviewScenes();
     // Framework has drained both queues. Drop old frame references before reallocating
     // large targets instead of retaining several entire worlds across successive resizes.
     contexts_->clear();
@@ -689,7 +686,6 @@ void Pipeline::activatePreparedWorld(std::shared_ptr<Framework> framework, std::
 }
 
 void Pipeline::close() {
-    if (uiModule_) uiModule_->closePreviewScenes();
     if (worldPipeline_ != nullptr) {
         for (auto &module : worldPipeline_->worldModules()) {
             if (module != nullptr) { module->preClose(); }
@@ -717,7 +713,6 @@ void Pipeline::bindTexture(std::shared_ptr<vk::Sampler> sampler,
 }
 
 void Pipeline::onResourceReload() {
-    if (uiModule_) uiModule_->closePreviewScenes();
     if (worldPipeline_ != nullptr) { worldPipeline_->onResourceReload(); }
 }
 
@@ -768,11 +763,7 @@ void PipelineContext::fuseWorld() {
                     .srcAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
                     .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
                     .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-#ifdef USE_AMD
                     .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-#else
-                    .oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-#endif
                     .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                     .srcQueueFamilyIndex = mainQueueIndex,
                     .dstQueueFamilyIndex = mainQueueIndex,
@@ -824,11 +815,7 @@ void PipelineContext::fuseWorld() {
                     .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
                     .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
                     .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-#ifdef USE_AMD
                     .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-#else
-                    .newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-#endif
                     .srcQueueFamilyIndex = mainQueueIndex,
                     .dstQueueFamilyIndex = mainQueueIndex,
                     .image = worldPipelineContext->outputImage,
@@ -840,11 +827,7 @@ void PipelineContext::fuseWorld() {
                     .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
                     .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
                     .oldLayout = uiModuleContext->overlayDrawColorImage->imageLayout(),
-#ifdef USE_AMD
                     .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-#else
-                    .newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-#endif
                     .srcQueueFamilyIndex = mainQueueIndex,
                     .dstQueueFamilyIndex = mainQueueIndex,
                     .image = uiModuleContext->overlayDrawColorImage,
@@ -852,17 +835,11 @@ void PipelineContext::fuseWorld() {
                 },
             });
 
-#ifdef USE_AMD
     uiModuleContext->overlayDrawColorImage->imageLayout() = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-#else
-    uiModuleContext->overlayDrawColorImage->imageLayout() = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-#endif
-#ifdef USE_AMD
     worldPipelineContext->outputImage->imageLayout() = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-#else
-    worldPipelineContext->outputImage->imageLayout() = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-#endif
-    framework->captureFrameGenerationHudless(*context, uiModuleContext->overlayDrawColorImage);
+    uiModuleContext->ensureHudlessTarget();
+    framework->captureFrameGenerationHudless(*context, uiModuleContext->overlayDrawColorImage,
+                                             uiModuleContext->hudlessColorImage);
     uiModuleContext->writeMainDepth(worldPipelineContext);
     uiModuleContext->captureMainAliases();
 }

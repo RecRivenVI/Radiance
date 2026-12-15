@@ -1,9 +1,7 @@
 #ifndef RECONSTRUCTION_GUIDES_GLSL
 #define RECONSTRUCTION_GUIDES_GLSL
 
-// Unfold a delta path about its actual interfaces. Reflection is exact for
-// planes; the rotation-only transmission model follows RTXPT's guide model.
-// It intentionally does not claim to model lens curvature or magnification.
+// Unfold a delta path about its actual interfaces, locally treated as planes.
 mat3 reconstructionReflection(vec3 n) {
     return mat3(1.0) - 2.0 * outerProduct(n, n);
 }
@@ -19,9 +17,23 @@ mat3 reconstructionRotation(vec3 from, vec3 to) {
     return mat3(1.0) + k + k * k / max(1.0 + c, 1e-6);
 }
 
+mat3 reconstructionRefraction(vec3 incident, vec3 outgoing, vec3 normal, float eta) {
+    // Snell preserves the tangential part of eta * incident. Keep points on
+    // the plane fixed and map the transmitted segment to its apparent depth.
+    // Scaling only the normal axis preserves lateral camera and object motion.
+    float scale = eta * abs(dot(incident, normal)) / max(abs(dot(outgoing, normal)), 1e-6);
+    return mat3(1.0) + (scale - 1.0) * outerProduct(normal, normal);
+}
+
 void reconstructionUnfold(inout mat3 transform, inout vec3 translation, mat3 local, vec3 pivot) {
     translation += transform * (pivot - local * pivot);
     transform *= local;
+}
+
+// A numerical ray offset advances the trace, not the optical path. Remove it
+// after composing the interface transform, including for straight-through hops.
+void reconstructionRemoveBias(mat3 transform, inout vec3 translation, vec3 offset) {
+    translation -= transform * offset;
 }
 
 vec3 reconstructionCameraIncident(vec3 hit, mat4 cameraToWorld, bool orthographic) {
@@ -37,14 +49,14 @@ vec3 reconstructionPreviousSegment(vec3 incoming, float distance, vec3 hitMotion
     return incoming * distance + (hitMotion - originMotion);
 }
 
-vec3 reconstructionInterfaceDisplacement(mat4x3 currentTransform, mat4 previousTransform, vec3 local,
-                                         vec3 localDisplacement) {
-    // Subtract the transforms before evaluating the vertex. An unchanged
-    // interface has exactly zero displacement even when the traversal's hit
-    // differs slightly from a second evaluation of its barycentric coordinates.
+vec3 reconstructionInterfaceDisplacement(mat4x3 sceneTransform, mat4 previousTransform,
+                                         vec3 sceneOffset, vec3 local, vec3 localDisplacement) {
+    // Match the TLAS float addition before subtracting. Reassociating this as
+    // previous - (scene - offset) moves even a stationary near-eye interface.
+    precise vec3 previousOrigin = previousTransform[3].xyz + sceneOffset;
+    precise vec3 translation = previousOrigin - sceneTransform[3];
     return mat3(previousTransform) * localDisplacement +
-        (mat3(previousTransform) - mat3(currentTransform)) * local +
-        (previousTransform[3].xyz - currentTransform[3]);
+        (mat3(previousTransform) - mat3(sceneTransform)) * local + translation;
 }
 
 vec4 reconstructionSkyDirection(mat3 previousTransform, vec3 direction) {

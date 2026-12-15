@@ -56,8 +56,8 @@ void main() {
         p0, p1, p2, m0, m1, m2);
     if (!selectMainSurfaceLayer(mainRay,geometryBufferIndex,gl_PrimitiveID,
         vec3(1.0-attribs.x-attribs.y,attribs),gl_HitKindEXT==gl_HitKindFrontFacingTriangleEXT,
-        gl_WorldRayOriginEXT,gl_WorldRayDirectionEXT,layerUBO.seed,gl_HitTEXT,
-        mat3(gl_ObjectToWorldEXT),p0,p1,p2,m0,m1,m2)) { ignoreIntersectionEXT; return; }
+        sceneCameraPosition(gl_WorldRayOriginEXT, layerUBO),gl_WorldRayDirectionEXT,layerUBO.seed,gl_HitTEXT,
+        mat3(sceneCameraPose(gl_ObjectToWorldEXT, layerUBO)),p0,p1,p2,m0,m1,m2)) { ignoreIntersectionEXT; return; }
 
 
     vec3 bary = vec3(1.0 - attribs.x - attribs.y, attribs.x, attribs.y);

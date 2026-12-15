@@ -2,8 +2,8 @@ package com.radiance.client.vertex;
 
 import com.mojang.blaze3d.vertex.*;
 import com.radiance.client.proxy.vulkan.TextureProxy;
-import com.radiance.client.texture.TextureTasks;
 import com.radiance.render.contract.SurfaceMaterial;
+import com.radiance.render.contract.TextureHandle;
 import java.util.*;
 import net.minecraft.client.renderer.RenderType;
 
@@ -17,48 +17,33 @@ public final class LocalMeshTakeover {
     private record Key(
             Object shape,
             RenderType layer,
-            TextureTasks.Owner texture,
+            TextureHandle texture,
             SurfaceMaterial.MaterialPolicy policy,
             PBRMaterialContext.State material,
             float emissionFloor,
             int light,
             int color) {}
 
-    private static final Map<Key, Entry> CACHE = new HashMap<>();
+    private static final LocalGeometryCache.Index<Key, Entry> CACHE =
+            LocalGeometryCache.WORLD.index(Entry::close);
     private static final List<Entry> RETIRED = new ArrayList<>();
-    private static long frame, bytes;
-    private static final long BYTE_CAPACITY = 16L * 1024 * 1024;
 
     private LocalMeshTakeover() {}
 
-    static void beginFrame(long value) {
-        if (value != frame) {
-            RETIRED.forEach(Entry::close);
-            RETIRED.clear();
-        }
-        frame = value;
-        CACHE.values()
-                .removeIf(
-                        e -> {
-                            if (frame - e.used <= 120) return false;
-                            bytes -= e.bytes;
-                            e.close();
-                            return true;
-                        });
+    static void beginFrame() {
+        RETIRED.forEach(Entry::close);
+        RETIRED.clear();
     }
 
     static void invalidate() {
-        RETIRED.forEach(Entry::close);
-        RETIRED.clear();
-        CACHE.values().forEach(Entry::close);
+        beginFrame();
         CACHE.clear();
-        bytes = 0;
     }
 
     public static boolean supported(PoseStack.Pose pose, VertexConsumer consumer) {
         return consumer instanceof PBRVertexConsumer pbr
                 && pbr.rigidOwner != null
-                && !com.radiance.client.render.RasterPreviewScope.active()
+                && !com.radiance.api.render.RasterPreviewScope.active()
                 && pbr.declaredModelEligible()
                 && RigidModelCapture.compatiblePose(pose)
                 && pbr.rigidOwner.rigidOrdinal < 1024
@@ -66,18 +51,13 @@ public final class LocalMeshTakeover {
     }
 
     public static void release(Object shape) {
-        CACHE.values()
-                .removeIf(
-                        entry -> {
-                            if (entry.key.shape != shape) return false;
-                            bytes -= entry.bytes;
-                            // Another view in this frame may still hold a Draw with these CPU
-                            // bytes.
-                            RETIRED.add(entry);
-                            com.radiance.api.render.internal.RigidSceneNative.releaseGeometry(
-                                    entry.id);
-                            return true;
-                        });
+        CACHE.removeIf(
+                key -> key.shape == shape,
+                entry -> {
+                    // Other views can still own draws in this frame.
+                    RETIRED.add(entry);
+                    com.radiance.api.render.internal.RigidSceneNative.releaseGeometry(entry.id);
+                });
     }
 
     public static void request(
@@ -144,7 +124,7 @@ public final class LocalMeshTakeover {
         surface = com.radiance.adapter.vanilla.VanillaMaterialAdapter.surface(surface);
         if (!(consumer instanceof PBRVertexConsumer pbr)
                 || pbr.rigidOwner == null
-                || com.radiance.client.render.RasterPreviewScope.active()
+                || com.radiance.api.render.RasterPreviewScope.active()
                 || !(glyph ? pbr.glyphTemplateEligible() : pbr.declaredModelEligible())
                 || !RigidModelCapture.compatiblePose(pose)
                 || pbr.rigidOwner.rigidOrdinal >= 1024) {
@@ -169,26 +149,13 @@ public final class LocalMeshTakeover {
                         color);
         var entry = CACHE.get(key);
         if (entry == null) {
-            entry = new Entry(key, definition);
-            while (bytes + entry.bytes > BYTE_CAPACITY) {
-                var oldest =
-                        CACHE.values().stream()
-                                .filter(e -> e.used != frame)
-                                .min(Comparator.comparingLong(e -> e.used))
-                                .orElse(null);
-                if (oldest == null) {
-                    entry.close();
-                    if (fallback) emit(definition, pose, consumer, light, color, surface);
-                    return false;
-                }
-                CACHE.remove(oldest.key);
-                bytes -= oldest.bytes;
-                oldest.close();
+            var candidate = new Entry(key, definition);
+            entry = CACHE.admit(key, candidate, candidate.bytes);
+            if (entry == null) {
+                if (fallback) emit(definition, pose, consumer, light, color, surface);
+                return false;
             }
-            CACHE.put(key, entry);
-            bytes += entry.bytes;
         }
-        entry.used = frame;
         if (entry.mesh == null) return true;
         var owner = pbr.rigidOwner;
         owner.addRigidDraw(
@@ -265,7 +232,6 @@ public final class LocalMeshTakeover {
         final ByteBufferBuilder allocator = new ByteBufferBuilder(4096);
         final MeshData mesh;
         final long bytes;
-        long used;
 
         Entry(Key key, Definition definition) {
             this.key = key;
@@ -276,7 +242,7 @@ public final class LocalMeshTakeover {
                 definition.emit(new PoseStack().last(), out, key.light, key.color);
                 // A fully occluded world model is a valid empty definition, not a build failure.
                 mesh = out.endNullable();
-                bytes = mesh == null ? 0 : mesh.vertexBuffer().remaining();
+                bytes = mesh == null ? 4096 : Math.max(4096, mesh.vertexBuffer().remaining());
             } catch (Throwable failure) {
                 allocator.close();
                 throw failure;
@@ -291,7 +257,7 @@ public final class LocalMeshTakeover {
             return key.layer;
         }
 
-        public TextureTasks.Owner texture() {
+        public TextureHandle texture() {
             return key.texture;
         }
 

@@ -20,7 +20,12 @@ vk::BLAS::BLAS(std::shared_ptr<Device> device,
                VkDeviceSize storageBytes,
                VkDeviceSize storageOffset,
                VkBuildAccelerationStructureFlagsKHR buildFlags)
-    : device_(device), blasBuffer_(blasBuffer), blas_(blas), storageBytes_(storageBytes), buildFlags_(buildFlags) {
+    : device_(device),
+      blasBuffer_(blasBuffer),
+      blas_(blas),
+      storageBytes_(storageBytes),
+      storageOffset_(storageOffset),
+      buildFlags_(buildFlags) {
     VkAccelerationStructureDeviceAddressInfoKHR deviceAddressInfo{};
     deviceAddressInfo.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR;
     deviceAddressInfo.accelerationStructure = blas_;
@@ -63,7 +68,7 @@ std::shared_ptr<vk::BLAS> vk::BLAS::recordCompaction(const std::shared_ptr<VMA> 
                                                                VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR |
                                                                    VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
                                                                0, VMA_MEMORY_USAGE_GPU_ONLY, 256),
-                                     0};
+                                     0, bytes};
     VkAccelerationStructureCreateInfoKHR create{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR};
     create.buffer = storage.buffer->vkBuffer();
     create.offset = storage.offset;
@@ -74,6 +79,8 @@ std::shared_ptr<vk::BLAS> vk::BLAS::recordCompaction(const std::shared_ptr<VMA> 
         result != VK_SUCCESS)
         mcvr::failure::raise(mcvr::failure::Kind::runtime, result, "vkCreateAccelerationStructureKHR(compacted BLAS)");
     auto compacted = BLAS::create(device_, handle, std::move(storage.buffer), bytes, storage.offset, buildFlags_);
+    compacted->sourceGeometries = sourceGeometries;
+    compacted->sourcePrimitiveCounts = sourcePrimitiveCounts;
     VkCopyAccelerationStructureInfoKHR copy{VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR};
     copy.src = blas_;
     copy.dst = handle;
@@ -116,8 +123,9 @@ void vk::BLASCompactionQueries::record(const std::shared_ptr<CommandBuffer> &com
 
 std::vector<VkDeviceSize> vk::BLASCompactionQueries::read(uint32_t count) const {
     std::vector<VkDeviceSize> sizes(count);
-    const auto result = vkGetQueryPoolResults(device_->vkDevice(), pool_, 0, count, sizes.size() * sizeof(VkDeviceSize),
-                                              sizes.data(), sizeof(VkDeviceSize), VK_QUERY_RESULT_64_BIT);
+    const auto result =
+        vkGetQueryPoolResults(device_->vkDevice(), pool_, 0, count, sizes.size() * sizeof(VkDeviceSize), sizes.data(),
+                              sizeof(VkDeviceSize), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
     if (result != VK_SUCCESS)
         mcvr::failure::raise(mcvr::failure::Kind::runtime, result, "vkGetQueryPoolResults(BLAS compaction)");
     return sizes;
@@ -275,6 +283,8 @@ std::shared_ptr<vk::BLAS> vk::BLASBuilder::buildAndSubmit(std::shared_ptr<Device
     vkCmdBuildAccelerationStructuresKHR(commandBuffer->vkCommandBuffer(), 1, &buildInfo, &pBuildRanges);
 
     auto result = BLAS::create(device, dstBLAS_, blasBuffer_, sizeInfo_.accelerationStructureSize, 0, flags_);
+    result->sourceGeometries = geometryBuilder_.geometries;
+    result->sourcePrimitiveCounts = geometryBuilder_.primitiveCounts;
 #ifdef MCVR_BUILD_SCENE_REPLAY
     if (mcvr::replay::captureEnabled()) {
         result->captureGeometries = geometryBuilder_.geometries;
@@ -299,6 +309,8 @@ std::shared_ptr<vk::BLAS> vk::BLASBuilder::build(std::shared_ptr<Device> device)
     }
 
     auto result = BLAS::create(device, dstBLAS_, blasBuffer_, sizeInfo_.accelerationStructureSize, 0, flags_);
+    result->sourceGeometries = geometryBuilder_.geometries;
+    result->sourcePrimitiveCounts = geometryBuilder_.primitiveCounts;
 #ifdef MCVR_BUILD_SCENE_REPLAY
     if (mcvr::replay::captureEnabled()) {
         result->captureGeometries = geometryBuilder_.geometries;
@@ -326,6 +338,8 @@ std::shared_ptr<vk::BLAS> vk::BLASBuilder::buildExternal(std::shared_ptr<Device>
     }
 
     auto result = BLAS::create(device, dstBLAS_, buffer, sizeInfo_.accelerationStructureSize, offset, flags_);
+    result->sourceGeometries = geometryBuilder_.geometries;
+    result->sourcePrimitiveCounts = geometryBuilder_.primitiveCounts;
 #ifdef MCVR_BUILD_SCENE_REPLAY
     if (mcvr::replay::captureEnabled()) {
         result->captureGeometries = geometryBuilder_.geometries;
@@ -574,10 +588,10 @@ std::shared_ptr<vk::TLASBuilder> vk::TLASBuilder::TLASInstanceBuilder::endInstan
     const size_t bytes = sizeof(VkAccelerationStructureInstanceKHR) * instances.size();
     const VkBufferUsageFlags fullUsage = VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
                                          VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | usage;
-    if (!reuseStorage || !instanceBuffer || !instanceBuffer->hasPersistentStaging() ||
-        (instanceBuffer->usageFlags() & fullUsage) != fullUsage || instanceBuffer->size() < bytes) {
+    if (!reuseStorage || !instanceBuffer || (instanceBuffer->usageFlags() & fullUsage) != fullUsage ||
+        instanceBuffer->size() < bytes) {
         const size_t allocBytes = reuseStorage ? std::bit_ceil(std::max<size_t>(bytes, 4096)) : bytes;
-        instanceBuffer = DeviceLocalBuffer::create(vma, device, reuseStorage, allocBytes, fullUsage, 0,
+        instanceBuffer = DeviceLocalBuffer::create(vma, device, false, allocBytes, fullUsage, 0,
                                                    VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 16);
     }
     instanceBuffer->uploadToStagingBuffer(instances.data(), bytes, 0);
@@ -610,7 +624,6 @@ vk::TLASBuilder::TLASInstanceBuilder &vk::TLASBuilder::beginInstanceBuilder() {
 
 void vk::TLASBuilder::adoptStorageFrom(TLASBuilder &previous, VkBufferUsageFlags requiredInstanceUsage) {
     if (previous.tlasInstanceBuilder_.instanceBuffer &&
-        previous.tlasInstanceBuilder_.instanceBuffer->hasPersistentStaging() &&
         (previous.tlasInstanceBuilder_.instanceBuffer->usageFlags() & requiredInstanceUsage) == requiredInstanceUsage) {
         tlasInstanceBuilder_.instanceBuffer = std::move(previous.tlasInstanceBuilder_.instanceBuffer);
     }

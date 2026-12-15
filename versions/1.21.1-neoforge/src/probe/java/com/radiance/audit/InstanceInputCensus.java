@@ -1,6 +1,5 @@
 package com.radiance.audit;
 
-import com.radiance.adapter.vanilla.VanillaModelPose;
 import com.radiance.client.proxy.world.EntityProxy;
 import com.radiance.client.vertex.PartModelCapture;
 import com.radiance.client.vertex.RigidModelCapture;
@@ -138,7 +137,9 @@ public final class InstanceInputCensus {
         Source source = owners.get(current);
         if (source == null) return;
         try {
-            var part = (VanillaModelPose.Part) RigidModelProbe.field(input, "part");
+            var part =
+                    (com.radiance.client.vertex.BoundPartCapture.Part)
+                            RigidModelProbe.field(input, "part");
             if (compatiblePose == null) {
                 compatiblePose =
                         RigidModelCapture.class.getDeclaredMethod(

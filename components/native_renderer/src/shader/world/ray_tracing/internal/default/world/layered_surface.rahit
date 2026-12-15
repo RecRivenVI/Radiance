@@ -52,6 +52,6 @@ void main() {
     vec3 bary=vec3(1-attribs.x-attribs.y,attribs);
     vec4 tint=(m0.colorLayer*bary.x+m1.colorLayer*bary.y+m2.colorLayer*bary.z)*sourceDrawColour(geometry);
     vec4 colour=evaluateLayeredPlane(mapping.programs[m0.textureID],
-        gl_WorldRayOriginEXT+gl_WorldRayDirectionEXT*gl_HitTEXT,layerUBO.cameraPos.xyz,tint,layerUBO.gameTime);
+        sceneCameraPosition(gl_WorldRayOriginEXT, layerUBO)+gl_WorldRayDirectionEXT*gl_HitTEXT,layerUBO.cameraPos.xyz,tint,layerUBO.gameTime);
     if(colour.a<=0)ignoreIntersectionEXT;
 }

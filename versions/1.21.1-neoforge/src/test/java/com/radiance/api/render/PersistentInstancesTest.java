@@ -276,6 +276,54 @@ class PersistentInstancesTest {
     }
 
     @Test
+    void aReplacementPacketInvalidatesPreviouslyMatchedSurfaceAndColour() {
+        var owner = new Object();
+        long id = Long.MIN_VALUE | 93;
+        var pose = new org.joml.Matrix4f();
+        var colour = new com.radiance.render.contract.DrawStateSnapshot(0, 1, .7f, .2f, .4f, 1);
+        int surfaceOffset = com.radiance.render.contract.RenderAbi.RIGID_SURFACE_OFFSET;
+        var packet =
+                ByteBuffer.allocateDirect(com.radiance.render.contract.RenderAbi.RIGID_RECORD_BYTES)
+                        .order(ByteOrder.nativeOrder());
+        packet.putLong(0, 9).putLong(8, id);
+        pose.get(48, packet);
+        colour.writeColour(packet, com.radiance.render.contract.RenderAbi.RIGID_COLOUR_OFFSET);
+        LocalSurface.NONE.write(packet, surfaceOffset);
+        java.util.function.BooleanSupplier matches =
+                () ->
+                        PersistentInstances.matches(
+                                id,
+                                owner,
+                                9,
+                                0,
+                                0,
+                                0,
+                                0,
+                                0,
+                                0,
+                                0,
+                                pose,
+                                "surface",
+                                colour,
+                                0,
+                                LocalSurface.NONE,
+                                0);
+        PersistentInstances.accepted(id, owner, packet, 0, "surface");
+        assertTrue(matches.getAsBoolean());
+        assertTrue(matches.getAsBoolean());
+        int original = packet.getInt(surfaceOffset);
+        packet.putInt(surfaceOffset, original ^ 1);
+        PersistentInstances.accepted(id, owner, packet, 0, "surface");
+        assertFalse(matches.getAsBoolean());
+        packet.putInt(surfaceOffset, original);
+        PersistentInstances.accepted(id, owner, packet, 0, "surface");
+        assertTrue(matches.getAsBoolean());
+        packet.putFloat(com.radiance.render.contract.RenderAbi.RIGID_COLOUR_OFFSET, .8f);
+        PersistentInstances.accepted(id, owner, packet, 0, "surface");
+        assertFalse(matches.getAsBoolean());
+    }
+
+    @Test
     void aBudgetRefusalDoesNotPretendTheBackendRetainedTheInstance() {
         ByteBuffer packet =
                 ByteBuffer.allocateDirect(
@@ -333,9 +381,63 @@ class PersistentInstancesTest {
                         matrix, matrix, matrix, matrix, 0, 1, true, 0, 1, fog, 0, 0, 1, 2, 3, 4);
         matrix.identity();
         fog[0] = 99;
-        assertEquals(1, view.viewMatrix().m30());
-        assertEquals(1, view.atmosphereColor()[0]);
-        view.viewMatrix().identity();
-        assertEquals(1, view.viewMatrix().m30());
+        var packet =
+                ByteBuffer.allocateDirect(
+                                com.radiance.render.contract.RenderAbi.WORLD_UNIFORM_WIRE_BYTES)
+                        .order(ByteOrder.nativeOrder());
+        view.write(packet);
+        assertEquals(1, packet.getFloat(48));
+        assertEquals(1, packet.getFloat(480));
+        packet.putFloat(48, 0);
+        packet.putFloat(480, 0);
+        view.write(packet);
+        assertEquals(1, packet.getFloat(48));
+        assertEquals(1, packet.getFloat(480));
+    }
+
+    @Test
+    void viewWireMatchesTheFullUniformPrefixWithoutChangingBufferPosition() {
+        var view =
+                new WorldView(
+                        new org.joml.Matrix4f().translation(1, 2, 3),
+                        new org.joml.Matrix4f().translation(4, 5, 6),
+                        new org.joml.Matrix4f().translation(7, 8, 9),
+                        new org.joml.Matrix4f().translation(10, 11, 12),
+                        .25f,
+                        13,
+                        true,
+                        .4f,
+                        .5f,
+                        new float[] {.1f, .2f, .3f, 1f},
+                        14,
+                        15,
+                        .7f,
+                        16,
+                        17,
+                        18);
+        var packet =
+                ByteBuffer.allocateDirect(
+                                com.radiance.render.contract.RenderAbi.WORLD_UNIFORM_WIRE_BYTES)
+                        .order(ByteOrder.nativeOrder());
+        view.write(packet);
+        assertEquals(0, packet.position());
+        var expected = ByteBuffer.allocate(packet.capacity()).order(ByteOrder.nativeOrder());
+        // Sequential native field order is independent of the writer's absolute offsets.
+        for (int i = 1; i <= 10; i += 3) {
+            if (i == 10) {
+                expected.position(expected.position() + 3 * 64 + 8);
+                expected.putFloat(.25f).putInt(0);
+            }
+            for (float value : new float[] {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, i, i + 1, i + 2, 1})
+                expected.putFloat(value);
+        }
+        expected.putInt(13).putInt(1).putFloat(.4f).putFloat(.5f);
+        expected.putFloat(.1f).putFloat(.2f).putFloat(.3f).putFloat(1f);
+        expected.putInt(14).putInt(15).putFloat(.7f).putInt(0);
+        expected.position(expected.position() + 4 * Double.BYTES + 8 * Integer.BYTES);
+        expected.putInt(16).putInt(17).putInt(18).putInt(0);
+        for (int i = 0; i < 4; i++) expected.putInt(-1);
+        assertEquals(6 * 4 * Float.BYTES, expected.remaining());
+        assertEquals(expected.rewind(), packet);
     }
 }

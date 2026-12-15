@@ -109,52 +109,42 @@ void compare(const mcvr::StaticChunkScene &scene, const Fixture &fixture, uint32
     const auto prefix = packed;
     std::vector<vk::BLAS *> models(dynamicCount);
     std::vector<std::shared_ptr<const void>> retained;
-    scene.appendInstances(camera, dynamicCount, 17, history, packed, models, retained);
+    scene.appendPackedInstances(history, packed, models, retained);
     check(packed.size() == dynamicCount + ordered.size() && models.size() == packed.size());
     check(retained.size() == scene.pages.size());
     if (dynamicCount) check(!std::memcmp(packed.data(), prefix.data(), prefix.size() * sizeof(prefix[0])));
     for (size_t i = 0; i < ordered.size(); ++i) {
         const auto &p = fixture.slots.at(ordered[i]->slot);
-        const auto d = glm::dvec3(p->origin) - camera;
-        VkAccelerationStructureInstanceKHR expected{};
-        expected.transform = {{{1, 0, 0, float(d.x)}, {0, 1, 0, float(d.y)}, {0, 0, 1, float(d.z)}}};
-        expected.instanceCustomIndex = dynamicCount + uint32_t(i);
-        expected.mask = 0x01;
-        expected.instanceShaderBindingTableRecordOffset = 17 + uint32_t(i) * 3;
-        expected.flags = mcvr::faces::ModelRules(p->flags).instanceFlags(expected.transform);
-        expected.accelerationStructureReference = VkDeviceAddress(uintptr_t(p->blas.get()));
-        check(!std::memcmp(&packed[dynamicCount + i], &expected, sizeof(expected)));
+        const auto &input = packed[dynamicCount + i];
+        const auto words = std::bit_cast<std::array<uint32_t, 16>>(input);
+        for (int axis = 0; axis < 3; ++axis) check(std::bit_cast<int32_t>(words[4 * axis + 3]) == p->origin[axis]);
+        check(input.instanceShaderBindingTableRecordOffset == 2 * mcvr::hitgroups::builtinIndex(p->groups.front()));
+        check(input.mask == 1 && input.accelerationStructureReference == VkDeviceAddress(uintptr_t(p->blas.get())));
         check(models[dynamicCount + i] == p->blas.get());
+        check(input.flags == mcvr::faces::ModelRules(p->flags).instanceFlags(input.transform));
     }
     check(history.size() == scene.instanceCount);
-    for (size_t i = 0; i < history.size(); ++i) {
-        glm::dmat4 original(1);
-        original[3] = glm::dvec4(glm::dvec3(ordered[i]->origin) - camera, 1);
-        check(history[i] == glm::mat4(original));
-    }
-    std::vector<glm::mat4> unusedHistory;
-    std::vector<VkAccelerationStructureInstanceKHR> deviceInput(dynamicCount);
-    std::vector<vk::BLAS *> deviceModels(dynamicCount);
-    std::vector<std::shared_ptr<const void>> deviceOwners;
-    scene.appendInstances(camera, dynamicCount, 17, unusedHistory, deviceInput, deviceModels, deviceOwners, true);
-    size_t slot = dynamicCount;
-    uint32_t groupBase = 17;
-    for (const auto &page : scene.pages) {
-        for (size_t i = 0; i < page->instances.size(); ++i, ++slot) {
-            auto words = std::bit_cast<std::array<uint32_t, 16>>(deviceInput.at(slot));
-            for (int axis = 0; axis < 3; ++axis) {
-                const auto word = 4 * axis + 3;
-                check(std::bit_cast<int32_t>(words[word]) == page->instances[i].origin[axis]);
-                words[word] =
-                    std::bit_cast<uint32_t>(float(double(std::bit_cast<int32_t>(words[word])) - camera[axis]));
-            }
-            constexpr uint32_t low24 = 0x00ffffffu;
-            words[12] = (words[12] & ~low24) | (uint32_t(slot) & low24);
-            words[13] = (words[13] & ~low24) | ((words[13] + groupBase) & low24);
-            check(words == std::bit_cast<std::array<uint32_t, 16>>(packed.at(slot)));
-        }
-        groupBase += uint32_t(page->groups.size());
-    }
+    for (const auto &matrix : history) check(matrix == glm::mat4(1));
+    std::vector<uint32_t> captureOffsets;
+    std::vector<mcvr::hitgroups::Id> untouchedGroups{mcvr::hitgroups::shadow};
+    scene.appendHeader(7, captureOffsets, untouchedGroups, false);
+    check(captureOffsets.size() == scene.instanceCount && untouchedGroups.size() == 1);
+    std::vector<glm::mat4> dynamicHistory(2, glm::mat4(3));
+    std::vector<VkAccelerationStructureInstanceKHR> packedOnly;
+    std::vector<vk::BLAS *> modelsOnly;
+    std::vector<std::shared_ptr<const void>> retainedOnly;
+    scene.appendPackedInstances(dynamicHistory, packedOnly, modelsOnly, retainedOnly, false);
+    check(dynamicHistory.size() == 2 && dynamicHistory.front() == glm::mat4(3));
+    check(packedOnly.size() == scene.instanceCount && modelsOnly.size() == scene.instanceCount);
+    check(retainedOnly.size() == scene.pages.size());
+    // Packed bytes remain identical while the camera moves within one 256-cell region.
+    std::vector<glm::mat4> secondHistory;
+    std::vector<VkAccelerationStructureInstanceKHR> second(dynamicCount);
+    std::vector<vk::BLAS *> secondModels(dynamicCount);
+    std::vector<std::shared_ptr<const void>> secondOwners;
+    scene.appendPackedInstances(secondHistory, second, secondModels, secondOwners);
+    check(second.size() == packed.size() &&
+          !std::memcmp(second.data(), packed.data(), packed.size() * sizeof(packed[0])));
 }
 } // namespace
 int main() {
@@ -270,7 +260,7 @@ int main() {
         std::vector<VkAccelerationStructureInstanceKHR> packed;
         std::vector<vk::BLAS *> models;
         std::vector<std::shared_ptr<const void>> owners;
-        scene->appendInstances({}, 0, 0, history, packed, models, owners);
+        scene->appendPackedInstances(history, packed, models, owners);
         std::weak_ptr<mcvr::StaticChunkPage> page = isolated;
         source.reset();
         metadata.reset();

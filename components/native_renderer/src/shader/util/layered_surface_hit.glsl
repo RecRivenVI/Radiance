@@ -7,7 +7,7 @@ void main() {
     uint i0,i1,i2;PositionVertex p0,p1,p2;MaterialVertex m0,m1,m2;
     loadTriangle(geometry,gl_PrimitiveID,i0,i1,i2,p0,p1,p2,m0,m1,m2);
     vec3 bary=vec3(1-attribs.x-attribs.y,attribs);
-    vec3 position=gl_WorldRayOriginEXT+gl_WorldRayDirectionEXT*gl_HitTEXT;
+    vec3 position=sceneCameraPosition(gl_WorldRayOriginEXT, worldUBO)+gl_WorldRayDirectionEXT*gl_HitTEXT;
     LayeredWorldMaterial material=mapping.programs[m0.textureID];
     vec4 tint=(m0.colorLayer*bary.x+m1.colorLayer*bary.y+m2.colorLayer*bary.z)*sourceDrawColour(geometry);
     vec4 colour=evaluateLayeredPlane(material,position,worldUBO.cameraPos.xyz,tint,worldUBO.gameTime);

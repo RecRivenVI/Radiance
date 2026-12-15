@@ -8,6 +8,7 @@
 #include "core/vulkan/device.hpp"
 #include "core/vulkan/instance.hpp"
 #include "core/vulkan/physical_device.hpp"
+#include "core/vulkan/staging_ring.hpp"
 
 #include <iostream>
 
@@ -26,6 +27,7 @@ vk::VMA::VMA(std::shared_ptr<Instance> instance,
     allocatorCreateInfo.physicalDevice = physicalDevice->vkPhysicalDevice();
     allocatorCreateInfo.device = device->vkDevice();
     device_ = allocatorCreateInfo.device;
+    deviceOwner_ = device;
     allocatorCreateInfo.instance = instance->vkInstance();
     allocatorCreateInfo.vulkanApiVersion = VK_API_VERSION_1_4;
     allocatorCreateInfo.flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
@@ -59,6 +61,7 @@ vk::VMA::~VMA() {
     vmaTableCout() << "VMA deconstructed" << std::endl;
 #endif
     if (allocator_ != VK_NULL_HANDLE) {
+        for (auto &ring : stagingRings_) ring.reset();
         for (const auto &[type, pool] : smallPools_) vmaDestroyPool(allocator_, pool);
         vmaDestroyAllocator(allocator_);
     }
@@ -66,6 +69,45 @@ vk::VMA::~VMA() {
 
 VmaAllocator &vk::VMA::allocator() {
     return allocator_;
+}
+
+std::shared_ptr<vk::StagingLease>
+vk::VMA::allocateStaging(uint64_t bytes, bool secondary, bool dedicated, bool readback) {
+    if (!bytes) throw std::invalid_argument("Empty staging payload");
+    auto device = deviceOwner_.lock();
+    if (!device) throw std::logic_error("Staging allocator outlived its device");
+    const auto queue = secondary ? device->secondaryQueue() : device->mainVkQueue();
+    if (dedicated || readback || bytes > StagingRing::capacity)
+        return std::make_shared<StagingLease>(shared_from_this(), device_, bytes, readback);
+    const auto index = secondary && queue != device->mainVkQueue() ? 1 : 0;
+    std::shared_ptr<StagingRing> ring;
+    {
+        std::lock_guard lock(stagingMutex_);
+        if (!stagingRings_[index]) {
+            const VkPhysicalDeviceProperties *properties = nullptr;
+            vmaGetPhysicalDeviceProperties(allocator_, &properties);
+            stagingRings_[index] = std::make_shared<StagingRing>(
+                allocator_, device_, std::max<VkDeviceSize>(256, properties->limits.nonCoherentAtomSize));
+        }
+        ring = stagingRings_[index];
+    }
+    auto range = ring->allocate(bytes);
+    if (!range) {
+        // Regular submissions retire completed leases. Query again only on pool
+        // pressure, avoiding a driver counter query for every small upload.
+        device->collectUploadRetentions(queue);
+        range = ring->allocate(bytes);
+    }
+    if (range) {
+        try {
+            return std::make_shared<StagingLease>(shared_from_this(), ring, *range);
+        } catch (...) {
+            ring->release(range->id);
+            throw;
+        }
+    }
+    // Exhaustion never waits on an unsubmitted allocation, including reentrant frame preparation.
+    return std::make_shared<StagingLease>(shared_from_this(), device_, bytes, false);
 }
 
 namespace {

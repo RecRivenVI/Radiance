@@ -72,6 +72,12 @@ description = "城市性能重测的 Prism 当前配置与两份已启用 SPBR �
 source = "使用者的 Radiance 1.21.1-neoforge Prism 实例，2026-10-29 停止后只读冻结，逐文件 SHA-256 校验"
 sha256 = ["97cb78a16363a7e7818317d49f982ccecd916a5b9d25f5234e2539f46793e0e7"]
 
+[prism_optics_20261212]
+version = "2026-12-12"
+description = "光学画质验证使用的画面选项、管线设置与 SPBR Legacy 261207，不含存档、账户、运行库和模组"
+source = "使用者授权只读冻结的 Radiance 1.21.1-neoforge Prism 画质配置，仅用于隔离验证"
+sha256 = ["9420f4ccb9ea63da58937793aad34356ec855dca65b1478538a3b20543f25865"]
+
 [prism_runtime_baseline]
 version = "2026-10-24"
 description = "使用者 Radiance 实例继承的内存、额外 JVM 参数与 Java 身份，只读提取，不包含账户或凭据"

@@ -65,14 +65,6 @@ JNIEXPORT void JNICALL Java_com_radiance_client_proxy_vulkan_BufferProxy_queuePe
 
 /*
  * Class:     com_radiance_client_proxy_vulkan_BufferProxy
- * Method:    performQueuedUpload
- * Signature: ()V
- */
-JNIEXPORT void JNICALL Java_com_radiance_client_proxy_vulkan_BufferProxy_performQueuedUpload
-  (JNIEnv *, jclass);
-
-/*
- * Class:     com_radiance_client_proxy_vulkan_BufferProxy
  * Method:    updateOverlayPostUniform
  * Signature: (J)V
  */

@@ -25,7 +25,13 @@ const uint secondaryRefractionBit = 1u << 30u;
 const uint secondaryCoverageBit = 1u << 31u;
 const uint secondarySpecularBit = 1u << 10u;
 const uint secondarySparseDiffuseBit = 1u << 11u;
-const uint secondaryDeterministicBit = 1u << 31u;
+const uint secondaryReflectionDistanceBit = 1u << 12u;
+// A single path stores nonnegative roughness here, so the sign bit is free.
+const uint secondaryPairBit = 1u << 31u;
+
+bool needsIncidentMedium(uint depth, bool opaqueScatter) {
+    return depth > 1u || (opaqueScatter && depth != 0u);
+}
 
 layout(set = 5, binding = 42, std430) buffer SecondaryWork {
     SecondaryWorkCommand command;
@@ -47,7 +53,7 @@ SecondaryWorkEntry encodeSecondaryWork(uint pixelAndFlags, MainRay ray, MediumHi
         (rayReflectionCount(ray) << 5u) | (rayRefractionCount(ray) << 6u) |
         (rayMediumDepth(ray) << 7u) | (history.topRepetitions << 9u) |
         (specular ? secondarySpecularBit : 0u) | (sparseDiffuse ? secondarySparseDiffuseBit : 0u) |
-        (packHalf2x16(vec2(ray.scatterRoughness, 0.0)) << 16u);
+        (packHalf2x16(vec2(abs(ray.scatterRoughness), 0.0)) << 16u);
     // An opaque first scatter can only be inside the original camera medium.
     // Its MIS origin is exact, including when parallax moved the departure point.
     vec4 opticalOrScatter = ray.previousBsdfPdf > 0.0 ?
@@ -59,9 +65,9 @@ SecondaryWorkEntry encodeSecondaryWork(uint pixelAndFlags, MainRay ray, MediumHi
             packHalf2x16(ray.throughput.xy), packHalf2x16(vec2(ray.throughput.z, coverageAlpha))));
 }
 
-SecondaryWorkEntry encodeDeterministicWork(uint pixelAndFlags, MainRay ray) {
-    return SecondaryWorkEntry(vec4(ray.normal, 0.0), vec4(ray.geometricNormal, 0.0),
-        uvec4(pixelAndFlags, ray.seed, ray.mediumState | secondaryDeterministicBit, ray.boundaryFlags),
+SecondaryWorkEntry encodePairedWork(uint pixelAndFlags, MainRay ray, float roughness) {
+    return SecondaryWorkEntry(vec4(ray.normal, roughness), vec4(ray.geometricNormal, 0.0),
+        uvec4(pixelAndFlags, ray.seed, ray.mediumState | secondaryPairBit, ray.boundaryFlags),
         uvec4(floatBitsToUint(ray.surfaceThroughput), 0u));
 }
 
@@ -84,7 +90,7 @@ vec3 secondaryDirection(vec2 coordinates) {
     return normalize(normal);
 }
 
-MainRay decodeSecondaryWork(SecondaryWorkEntry entry, ivec2 pixel, vec2 extent, out MediumHistory history) {
+MainRay decodeSecondaryWork(SecondaryWorkEntry entry, vec2 extent, out MediumHistory history) {
     MainRay ray;
     ray.origin = entry.originCone.xyz;
     ray.hitT = 0.0;
@@ -107,6 +113,8 @@ MainRay decodeSecondaryWork(SecondaryWorkEntry entry, ivec2 pixel, vec2 extent, 
         (((path >> 6u) & 1u) << refractionShift);
     ray.previousBsdfPdf = uintBitsToFloat(entry.metadata.w);
     bool opaqueScatter = ray.previousBsdfPdf > 0.0;
+    if (VPT_TRANSPARENT_SPLIT_MODE == VPT_TRANSPARENT_SPLIT_MODE_BALANCED)
+        rayTagFirstGlassReflection(ray);
     const vec4 air = vec4(0, 0, 0, 1);
     ray.currentMedium = opaqueScatter ? air : entry.opticalOrScatter;
     ray.enclosingMedium = repeat != 0u ? ray.currentMedium : air;
@@ -123,18 +131,14 @@ MainRay decodeSecondaryWork(SecondaryWorkEntry entry, ivec2 pixel, vec2 extent, 
     ray.directLightRadiance = vec3(0);
     ray.pad0 = 0u;
     history = MediumHistory(0u, repeat);
-    if (depth > 1u || (opaqueScatter && depth != 0u)) {
-        // Only a camera that started inside a medium can have a non-air
-        // ancestor after the first hit. Resolve it with the original camera ray.
-        vec3 cameraOrigin, cameraDirection;
-        buildWorldCameraRay(worldUBO, vec2(pixel) + 0.5 + worldUBO.cameraJitter, extent,
-            cameraOrigin, cameraDirection);
-        MainRay camera;
-        initMainRay(cameraOrigin, cameraDirection, worldUBO.seed, spread, extent, camera);
-        if (opaqueScatter) ray.currentMedium = camera.currentMedium;
+    if (needsIncidentMedium(depth, opaqueScatter)) {
+        // The first hit already resolved the incident medium, including contact
+        // correction. A second query at the eye can choose a different boundary.
+        vec4 incidentMedium = surfaceSeeds.entries[entry.metadata.x & secondaryPixelMask].currentMedium;
+        if (opaqueScatter) ray.currentMedium = incidentMedium;
         else {
-            mediumAncestors[history.bank][0] = MediumAncestor(camera.currentMedium, 0u);
-            if (repeat == 0u) ray.enclosingMedium = camera.currentMedium;
+            mediumAncestors[history.bank][0] = MediumAncestor(incidentMedium, 0u);
+            if (repeat == 0u) ray.enclosingMedium = incidentMedium;
         }
     }
     return ray;

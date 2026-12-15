@@ -9,28 +9,9 @@ import net.minecraft.world.entity.*;
 import net.neoforged.neoforge.client.event.RenderNameTagEvent;
 import net.neoforged.neoforge.common.NeoForge;
 
-/** World source parameters, shared model requests and the original base name-tag contract. */
+/** Render the original non-living body or only the live attachment of a retained entity. */
 public final class VanillaEntityReplacement {
     private VanillaEntityReplacement() {}
-
-    public interface Source {
-        default boolean radiance$supportsEntity(Entity entity) {
-            return true;
-        }
-
-        default boolean radiance$nameFirst() {
-            return false;
-        }
-
-        boolean radiance$collectEntity(
-                Entity entity,
-                float yaw,
-                float partial,
-                PoseStack pose,
-                MultiBufferSource buffers,
-                BoundPartCapture requests,
-                int light);
-    }
 
     public static boolean eligible(
             EntityRenderDispatcher dispatcher,
@@ -40,15 +21,13 @@ public final class VanillaEntityReplacement {
         var renderer = dispatcher.getRenderer(entity);
         return PartModelCapture.ENABLED
                 && (buffers == owner || buffers instanceof StorageOutlineVertexConsumerProvider)
-                && !com.radiance.client.render.RasterPreviewScope.active()
-                && renderer instanceof Source source
-                && source.radiance$supportsEntity(entity)
+                && !com.radiance.api.render.RasterPreviewScope.active()
+                && !(renderer instanceof LivingEntityRenderer<?, ?>)
                 && SourceCompatibility.producer(renderer.getClass())
                 && PartModelCapture.sourceCompatible()
                 && SourceCompatibility.compatible(SourceCompatibility.Source.STATIC_STATE);
     }
 
-    @SuppressWarnings({"rawtypes", "unchecked"})
     public static void render(
             EntityRenderDispatcher dispatcher,
             Entity entity,
@@ -68,7 +47,6 @@ public final class VanillaEntityReplacement {
                 light);
     }
 
-    @SuppressWarnings({"rawtypes", "unchecked"})
     public static void render(
             EntityRenderDispatcher dispatcher,
             Entity entity,
@@ -78,21 +56,39 @@ public final class VanillaEntityReplacement {
             StorageVertexConsumerProvider owner,
             MultiBufferSource buffers,
             int light) {
-        EntityRenderer renderer = dispatcher.getRenderer(entity);
-        var source = (Source) renderer;
+        var renderer = dispatcher.getRenderer(entity);
         var offset = renderer.getRenderOffset(entity, partial);
         pose.pushPose();
-        pose.translate(offset.x, offset.y, offset.z);
-        try (var evaluation =
-                VanillaModelPose.source(owner.sourceOwner != null ? owner.sourceOwner : entity)) {
-            var requests = new BoundPartCapture(owner);
-            if (source.radiance$nameFirst()) name(renderer, entity, partial, pose, buffers, light);
-            boolean name =
-                    source.radiance$collectEntity(
-                            entity, yaw, partial, pose, buffers, requests, light);
-            requests.submit();
-            if (name && !source.radiance$nameFirst())
-                name(renderer, entity, partial, pose, buffers, light);
+        try {
+            pose.translate(offset.x, offset.y, offset.z);
+            BoundPartCapture.collect(
+                    owner, null, () -> renderer.render(entity, yaw, partial, pose, buffers, light));
+        } finally {
+            pose.popPose();
+        }
+    }
+
+    public interface NameOutput extends MultiBufferSource {
+        MultiBufferSource eventBuffers();
+    }
+
+    public static <T extends Entity> void residentName(
+            EntityRenderDispatcher dispatcher,
+            T entity,
+            float partial,
+            PoseStack pose,
+            NameOutput output) {
+        EntityRenderer<? super T> renderer = dispatcher.getRenderer(entity);
+        var offset = renderer.getRenderOffset(entity, partial);
+        pose.pushPose();
+        try {
+            pose.translate(offset.x, offset.y, offset.z);
+            int light = dispatcher.getPackedLightCoords(entity, partial);
+            if (entity instanceof net.minecraft.world.entity.Display display
+                    && display.renderState() != null
+                    && display.renderState().brightnessOverride() != -1)
+                light = display.renderState().brightnessOverride();
+            name(renderer, entity, partial, pose, output, light);
         } finally {
             pose.popPose();
         }
@@ -108,7 +104,13 @@ public final class VanillaEntityReplacement {
         VanillaEntityAttachments.leash(renderer, entity, partial, pose, buffers);
         var event =
                 new RenderNameTagEvent(
-                        entity, entity.getDisplayName(), renderer, pose, buffers, light, partial);
+                        entity,
+                        entity.getDisplayName(),
+                        renderer,
+                        pose,
+                        buffers instanceof NameOutput target ? target.eventBuffers() : buffers,
+                        light,
+                        partial);
         NeoForge.EVENT_BUS.post(event);
         var names = (VanillaLivingReplacement.NameAccess) renderer;
         if (event.canRender().isTrue()

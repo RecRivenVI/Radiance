@@ -9,11 +9,7 @@ import java.util.Objects;
 public final class ScreenEffects {
     private ScreenEffects() {}
 
-    public sealed interface Kernel permits Program, SpirvProgram {
-        int nativeId(long generation);
-    }
-
-    public enum Program implements Kernel {
+    public enum Program {
         CREEPER(RenderAbi.EFFECT_CREEPER),
         SPIDER(RenderAbi.EFFECT_SPIDER),
         INVERT(RenderAbi.EFFECT_INVERT),
@@ -28,50 +24,8 @@ public final class ScreenEffects {
             this.id = id;
         }
 
-        public int nativeId(long generation) {
+        private int nativeId() {
             return id;
-        }
-    }
-
-    /**
-     * A compiled Vulkan fragment program, not OpenGL GLSL translation. The ABI accepts uv at
-     * location 0, RGBA at output 0, 1..3 sampler2D inputs at set 0 bindings 1/2/4, and optional
-     * 16-byte fragment push constants. Native reflects and rejects other interfaces/capabilities.
-     * Re-registers for a new native module; close before replacing a source-owned definition.
-     */
-    public static final class SpirvProgram implements Kernel, AutoCloseable {
-        private final String key;
-        private final byte[] spirv;
-        private final int inputs;
-        private long generation;
-        private int handle;
-        private boolean closed;
-
-        public SpirvProgram(String key, byte[] spirv, int inputs) {
-            if (key == null
-                    || key.isBlank()
-                    || inputs < 1
-                    || inputs > 3
-                    || spirv.length < 20
-                    || spirv.length % 4 != 0)
-                throw new IllegalArgumentException("Invalid compiled screen program");
-            this.key = key;
-            this.spirv = spirv.clone();
-            this.inputs = inputs;
-        }
-
-        public int nativeId(long current) {
-            if (closed) throw new IllegalStateException("Screen program is closed");
-            if (generation != current) {
-                handle = ScreenEffectsNative.registerProgram(key, spirv, inputs);
-                generation = current;
-            }
-            return handle;
-        }
-
-        public void close() {
-            if (!closed && generation != 0) ScreenEffectsNative.releaseProgram(generation, handle);
-            closed = true;
         }
     }
 
@@ -93,7 +47,7 @@ public final class ScreenEffects {
     }
 
     public record Pass(
-            Kernel program,
+            Program program,
             int output,
             List<Integer> inputs,
             RenderResources.Sampling sampling,
@@ -116,7 +70,7 @@ public final class ScreenEffects {
                 throw new IllegalArgumentException("Invalid effect pass");
         }
 
-        public Pass(Kernel program, int output, List<Integer> inputs) {
+        public Pass(Program program, int output, List<Integer> inputs) {
             this(program, output, inputs, RenderResources.Sampling.LINEAR, 0, 0, 0, 0);
         }
     }
@@ -173,7 +127,7 @@ public final class ScreenEffects {
         float[] parameters = new float[plan.passes().size() * 4];
         int pi = 0;
         for (Pass pass : plan.passes()) {
-            description[at++] = pass.program().nativeId(generation);
+            description[at++] = pass.program().nativeId();
             description[at++] = pass.output();
             description[at++] = pass.inputs().size();
             description[at++] = pass.sampling().ordinal();

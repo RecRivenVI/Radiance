@@ -7,11 +7,12 @@ import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.blaze3d.vertex.VertexConsumer;
 import com.mojang.blaze3d.vertex.VertexFormat;
 import com.mojang.blaze3d.vertex.VertexFormatElement;
+import com.radiance.api.render.LineSectionReference;
 import org.joml.Matrix4f;
 import org.joml.Vector3f;
 import org.lwjgl.system.MemoryUtil;
 
-/** PT-only line input: source attributes followed by the drawing frame, copied at each vertex. */
+/** Each PT endpoint owns its source attributes and its drawing frame. */
 public final class CapturedLineVertexConsumer implements VertexConsumer, LineSectionReference {
     public static final int STRIDE = com.radiance.render.contract.LineContract.VERTEX_BYTES;
     public static final VertexFormat FORMAT =
@@ -27,7 +28,7 @@ public final class CapturedLineVertexConsumer implements VertexConsumer, LineSec
                     .build();
 
     public com.radiance.render.contract.LineContract.SourceKey source =
-            com.radiance.client.render.LineSources.ENTITY;
+            com.radiance.api.render.LineSources.ENTITY;
     public com.radiance.render.contract.LineContract.WidthPolicy widthPolicy =
             com.radiance.render.contract.LineContract.WidthPolicy.ORDINARY;
     public float emission;
@@ -43,6 +44,7 @@ public final class CapturedLineVertexConsumer implements VertexConsumer, LineSec
     private final Vector3f position = new Vector3f();
     private long pointer = -1;
     private int count;
+    private double originX, originY, originZ;
     private int remaining;
     private boolean pending;
     private boolean capturedFrame;
@@ -53,7 +55,14 @@ public final class CapturedLineVertexConsumer implements VertexConsumer, LineSec
         if (!supports(mode, sourceFormat))
             throw new IllegalArgumentException("Unsupported line input");
         this.allocator = allocator;
-        this.mode = mode;
+        // Only the raster line shader needs twin vertices. Use the unit-step wire
+        // topologies here; the original RenderType still determines width and material.
+        this.mode =
+                switch (mode) {
+                    case LINES, DEBUG_LINES -> VertexFormat.Mode.DEBUG_LINES;
+                    case LINE_STRIP, DEBUG_LINE_STRIP -> VertexFormat.Mode.DEBUG_LINE_STRIP;
+                    default -> throw new IllegalArgumentException("Not a line mode");
+                };
         this.requiresNormal = sourceFormat.contains(VertexFormatElement.NORMAL);
     }
 
@@ -66,15 +75,26 @@ public final class CapturedLineVertexConsumer implements VertexConsumer, LineSec
                         || format == DefaultVertexFormat.POSITION_COLOR);
     }
 
+    /** Change local origin between emitters in a common line list, after applying each pose. */
+    public int beginSource(double x, double y, double z) {
+        if (!building || mode != VertexFormat.Mode.DEBUG_LINES)
+            throw new IllegalStateException("Shared emitters require an open line list");
+        endVertex();
+        originX = x;
+        originY = y;
+        originZ = z;
+        return count;
+    }
+
     @Override
     public VertexConsumer addVertex(float x, float y, float z) {
         if (!building) throw new IllegalStateException("Not building!");
         endVertex();
         pointer = allocator.reserve(STRIDE);
         MemoryUtil.memSet(pointer, 0, STRIDE);
-        MemoryUtil.memPutFloat(pointer, x);
-        MemoryUtil.memPutFloat(pointer + 4, y);
-        MemoryUtil.memPutFloat(pointer + 8, z);
+        MemoryUtil.memPutFloat(pointer, (float) (originX + x));
+        MemoryUtil.memPutFloat(pointer + 4, (float) (originY + y));
+        MemoryUtil.memPutFloat(pointer + 8, (float) (originZ + z));
         count++;
         remaining = requiresNormal ? 3 : 1;
         pending = true;
@@ -173,12 +193,6 @@ public final class CapturedLineVertexConsumer implements VertexConsumer, LineSec
     private void endVertex() {
         if (!pending) return;
         if (remaining != 0) throw new IllegalStateException("Missing line color or normal");
-        if (mode == VertexFormat.Mode.LINES || mode == VertexFormat.Mode.LINE_STRIP) {
-            long duplicate = allocator.reserve(STRIDE);
-            // reserve can relocate storage: the original is immediately before its duplicate.
-            MemoryUtil.memCopy(duplicate - STRIDE, duplicate, STRIDE);
-            count++;
-        }
         pending = false;
     }
 

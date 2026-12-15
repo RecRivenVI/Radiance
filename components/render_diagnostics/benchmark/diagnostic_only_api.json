@@ -1,0 +1,132 @@
+{
+  "com/radiance/client/proxy/vulkan/PipelineStateProxy$DepthStencilState#snapshotStencil()[I": {
+    "read_only_reason": "Existing scene/ABI observation; reads state or drains diagnostic records without changing rendering state.",
+    "consumers": [
+      "versions/1.21.1-neoforge/src/probe/java/com/radiance/audit/MaterialStateBatchProbe.java"
+    ]
+  },
+  "com/radiance/client/proxy/world/ChunkProxy#countReadyChunksNative()I": {
+    "read_only_reason": "Existing scene/ABI observation; reads state or drains diagnostic records without changing rendering state.",
+    "consumers": [
+      "versions/1.21.1-neoforge/src/probe/java/com/radiance/audit/ChunkLoadingProbe.java"
+    ]
+  },
+  "com/radiance/client/proxy/world/ChunkProxy#performanceSnapshotNative()Ljava/lang/String;": {
+    "read_only_reason": "Existing scene/ABI observation; reads state or drains diagnostic records without changing rendering state.",
+    "consumers": [
+      "versions/1.21.1-neoforge/src/probe/java/com/radiance/audit/WorldMaterialsProbe.java"
+    ]
+  },
+  "com/radiance/client/proxy/world/ChunkProxy#drainUpdateTraceNative()Ljava/lang/String;": {
+    "read_only_reason": "Existing scene/ABI observation; reads state or drains diagnostic records without changing rendering state.",
+    "consumers": [
+      "versions/1.21.1-neoforge/src/probe/java/com/radiance/audit/ChunkLatencyProbe.java"
+    ]
+  },
+  "com/radiance/client/proxy/world/EntityProxy#inspectLineContract(Ljava/nio/ByteBuffer;Ljava/nio/ByteBuffer;II)[D": {
+    "read_only_reason": "Existing scene/ABI observation; reads state or drains diagnostic records without changing rendering state.",
+    "consumers": [
+      "versions/1.21.1-neoforge/src/test/java/com/radiance/client/vertex/LineJniContractTest.java"
+    ]
+  },
+  "com/radiance/client/proxy/world/EntityProxy#inspectRenderAbi()[I": {
+    "read_only_reason": "Existing scene/ABI observation; reads state or drains diagnostic records without changing rendering state.",
+    "consumers": [
+      "versions/1.21.1-neoforge/src/test/java/com/radiance/client/vertex/LineJniContractTest.java"
+    ]
+  },
+  "com/radiance/client/proxy/world/EntityProxy#inspectDrawColour(Ljava/nio/ByteBuffer;I)[F": {
+    "read_only_reason": "Existing scene/ABI observation; reads state or drains diagnostic records without changing rendering state.",
+    "consumers": [
+      "versions/1.21.1-neoforge/src/test/java/com/radiance/client/vertex/LineJniContractTest.java"
+    ]
+  },
+  "com/radiance/api/render/BlockEntityPublications#restCounters()[J": {
+    "read_only_reason": "Existing scene/ABI observation; reads state or drains diagnostic records without changing rendering state.",
+    "consumers": [
+      "versions/1.21.1-neoforge/src/probe/java/com/radiance/audit/WorldMaterialsProbe.java"
+    ]
+  },
+  "com/radiance/api/render/BlockEntityPublications#restBlockers()Ljava/util/Map;": {
+    "read_only_reason": "Existing scene/ABI observation; reads state or drains diagnostic records without changing rendering state.",
+    "consumers": [
+      "versions/1.21.1-neoforge/src/probe/java/com/radiance/audit/WorldMaterialsProbe.java"
+    ]
+  },
+  "com/radiance/api/render/BlockEntityPublications#restMisses()Ljava/util/Map;": {
+    "read_only_reason": "Existing scene/ABI observation; reads state or drains diagnostic records without changing rendering state.",
+    "consumers": [
+      "versions/1.21.1-neoforge/src/probe/java/com/radiance/audit/WorldMaterialsProbe.java"
+    ]
+  },
+  "com/radiance/api/render/RenderPlatform#integrations()Ljava/util/List;": {
+    "read_only_reason": "Existing scene/ABI observation; reads state or drains diagnostic records without changing rendering state.",
+    "consumers": [
+      "versions/1.21.1-neoforge/src/probe/java/com/radiance/audit/PlatformIntegrationProbe.java"
+    ]
+  },
+  "com/radiance/bootstrap/NativeRuntime#captureCanvas()[B": {
+    "read_only_reason": "Existing scene/ABI observation; reads state or drains diagnostic records without changing rendering state.",
+    "consumers": [
+      "versions/1.21.1-neoforge/src/bootstrapTest/java/com/radiance/bootstrap/ui/LoadingSceneGpuParityTest.java"
+    ]
+  },
+  "com/radiance/api/render/LocalModelBatch#records()Ljava/nio/ByteBuffer;": {
+    "read_only_reason": "Read-only view of canonical instance bytes; existing JNI ABI and rigid-capture contract tests decode the packed layout.",
+    "consumers": [
+      "versions/1.21.1-neoforge/src/test/java/com/radiance/client/vertex/LineJniContractTest.java"
+    ]
+  },
+  "com/radiance/api/render/LocalModelBatch#groups()Ljava/util/List;": {
+    "read_only_reason": "Immutable view of packed material group names; the existing rigid-capture ABI test verifies source-to-SBT ordering.",
+    "consumers": [
+      "versions/1.21.1-neoforge/src/test/java/com/radiance/client/vertex/RigidModelCaptureTest.java"
+    ]
+  },
+  "com/radiance/api/audit/AuditRuntimeIdentity#runtimeDirectory()Ljava/lang/String;": {
+    "read_only_reason": "Existing observation-only audit ABI. Observer registration changes only the diagnostic recipient; it does not change renderer/world state.",
+    "consumers": [
+      "versions/1.21.1-neoforge/src/probe/java/com/radiance/audit/LifecycleAcceptance.java"
+    ]
+  },
+  "com/radiance/api/audit/DrawingAudit#loadingCounts()[J": {
+    "read_only_reason": "Existing observation-only audit ABI. Observer registration changes only the diagnostic recipient; it does not change renderer/world state.",
+    "consumers": [
+      "versions/1.21.1-neoforge/src/probe/java/com/radiance/audit/DrawingCensusProbe.java"
+    ]
+  },
+  "com/radiance/api/audit/RenderAuditBridge#register(Lcom/radiance/api/audit/RenderAuditSink;)V": {
+    "read_only_reason": "Existing observation-only audit ABI. Observer registration changes only the diagnostic recipient; it does not change renderer/world state.",
+    "consumers": [
+      "versions/1.21.1-neoforge/src/probe/java/com/radiance/audit/RadianceAuditAdapter.java",
+      "versions/1.21.1-neoforge/src/test/java/com/radiance/api/audit/RenderAuditBridgeTest.java"
+    ],
+    "observer_lifecycle": true
+  },
+  "com/radiance/api/audit/RenderAuditBridge#unregister(Lcom/radiance/api/audit/RenderAuditSink;)V": {
+    "read_only_reason": "Existing observation-only audit ABI. Observer registration changes only the diagnostic recipient; it does not change renderer/world state.",
+    "consumers": [
+      "versions/1.21.1-neoforge/src/test/java/com/radiance/api/audit/RenderAuditBridgeTest.java"
+    ],
+    "observer_lifecycle": true
+  },
+  "com/radiance/api/render/BlockEntityPublications#census()Ljava/util/Map;": {
+    "read_only_reason": "Existing Extra handoff probe reads copied block-entity ownership counters; no scene state is changed.",
+    "consumers": [
+      "../Radiance-Extra/versions/1.21.1-neoforge/src/probe/java/com/radiance/extra/audit/SableHandoffProbe.java"
+    ]
+  },
+  "com/radiance/api/render/SectionScene#size()I": {
+    "read_only_reason": "Existing Extra handoff/lifecycle probes inspect section membership count without changing the scene.",
+    "consumers": [
+      "../Radiance-Extra/versions/1.21.1-neoforge/src/probe/java/com/radiance/extra/audit/SableHandoffProbe.java",
+      "../Radiance-Extra/versions/1.21.1-neoforge/src/probe/java/com/radiance/extra/audit/SceneLifecycleProbe.java"
+    ]
+  },
+  "com/radiance/api/render/BlockEntityPublications#counters()[J": {
+    "read_only_reason": "Existing Extra handoff probe observes copied publication/transfer counters; it does not change rendering or ownership.",
+    "consumers": [
+      "../Radiance-Extra/versions/1.21.1-neoforge/src/probe/java/com/radiance/extra/audit/SableHandoffProbe.java"
+    ]
+  }
+}

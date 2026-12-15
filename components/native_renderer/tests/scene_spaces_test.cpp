@@ -18,7 +18,6 @@ int main() {
     spaces.put(1, 0, parent);
     spaces.put(2, 1, child);
     auto first = spaces.at(2);
-    assert(!first.lighting.configured);
     assert(first.matrix[3].x == 30000000.1875);
     assert(first.matrix[3].z == -30000000.25);
     spaces.put(3, 0, child);
@@ -35,18 +34,6 @@ int main() {
     assert(spaces.version(3) == independentVersion);
     assert(moved.matrix == parent.matrix * child.matrix);
     assert(first.matrix != moved.matrix); // An already captured frame is immutable by value.
-    auto light = mcvr::scene::SpacePose::Lighting{true, 7, .35f, glm::translate(glm::dmat4(1), glm::dvec3(8, 64, -3))};
-    spaces.lighting(1, light);
-    auto inherited = spaces.at(2).lighting;
-    assert(inherited.configured && inherited.scene == 7 && inherited.sky == .35f);
-    assert(inherited.matrix == light.matrix * child.matrix);
-    light.scene = -1;
-    light.sky = .1f;
-    spaces.lighting(2, light);
-    assert(spaces.at(2).lighting.scene == -1 && spaces.at(2).lighting.matrix == light.matrix);
-    light.scene = 0;
-    spaces.lighting(2, light);
-    assert(spaces.at(2).lighting.matrix == spaces.at(2).matrix);
     auto saved = spaces.at(2);
     mcvr::scene::SpacePose::SectionColour gradient{{0, -1.f / 30, 0, 100.f / 30}, {.172f, .156f, .218f, 1}};
     spaces.sectionColour(1, gradient);
@@ -63,7 +50,7 @@ int main() {
     assert(spaces.at(2).sectionColour.target.w == 0);
     parent.matrix[3].x += .125;
     spaces.put(1, 0, parent);
-    assert(saved.matrix != spaces.at(2).matrix && saved.lighting.matrix == saved.matrix);
+    assert(saved.matrix != spaces.at(2).matrix);
     moved = spaces.at(2);
     bool rejected = false;
     try {
@@ -92,35 +79,5 @@ int main() {
         spaces.at(2);
     } catch (const std::out_of_range &) { rejected = true; }
     assert(rejected);
-    mcvr::scene::PoseMotion motion;
-    motion.before.position = {30000000.125, 2, -30000000.375};
-    motion.after.position = {30000002.125, 6, -30000004.375};
-    motion.after.rotation = glm::angleAxis(.8, glm::dvec3(0, 1, 0));
-    motion.before.scale = {-2, 3, 4};
-    motion.after.scale = {-4, 5, 6};
-    motion.start = 10;
-    motion.end = 12;
-    spaces.motion(4, 0, motion, 10);
-    auto original = spaces.at(4);
-    spaces.sample(4, 11);
-    auto halfway = spaces.at(4);
-    assert(halfway.matrix[3].x == 30000001.125 && halfway.matrix[3].z == -30000002.375);
-    assert(halfway.matrix == motion.at(11));
-    assert(original.matrix == motion.at(10));
-    spaces.sample(4, 20);
-    assert(spaces.at(4).matrix == motion.at(12));
-    spaces.put(4, 0, child = {});
-    assert(spaces.at(4).matrix == glm::dmat4(1));
-    rejected = false;
-    try {
-        spaces.sample(4, 11);
-    } catch (const std::invalid_argument &) { rejected = true; }
-    assert(rejected);
-    motion.after.scale.x = 2;
-    rejected = false;
-    try {
-        spaces.motion(4, 0, motion, 11);
-    } catch (const std::invalid_argument &) { rejected = true; }
-    assert(rejected && spaces.at(4).matrix == glm::dmat4(1));
     spaces.clear();
 }

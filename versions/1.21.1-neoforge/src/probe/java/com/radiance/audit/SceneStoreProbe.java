@@ -1,32 +1,17 @@
 package com.radiance.audit;
 
-import com.mojang.blaze3d.platform.NativeImage;
-import com.mojang.blaze3d.vertex.ByteBufferBuilder;
 import com.mojang.logging.LogUtils;
-import com.radiance.client.proxy.vulkan.TextureProxy;
-import com.radiance.client.proxy.vulkan.UiPathTracingProxy;
-import com.radiance.client.vertex.PBRVertexConsumer;
-import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.gui.GuiGraphics;
-import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.gui.screens.inventory.ContainerScreen;
-import net.minecraft.client.renderer.RenderType;
-import net.minecraft.client.renderer.texture.DynamicTexture;
 import net.minecraft.core.BlockPos;
-import net.minecraft.network.chat.Component;
-import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.entity.ChestBlockEntity;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
-import org.joml.Matrix4f;
-import org.lwjgl.system.MemoryStack;
-import org.lwjgl.system.MemoryUtil;
 import org.slf4j.Logger;
 
 /** Drives the real world, source, and view lifecycles while Native compares both layouts. */
@@ -43,14 +28,11 @@ final class SceneStoreProbe {
                     "section-reload",
                     "packs",
                     "dimension",
-                    "auxiliary",
                     "sable");
     // Native emits successful verification totals in batches of 60 frames.
     private static final int OBSERVATION_FRAMES = 780;
-    private static final boolean AUXILIARY_ONLY =
-            "scene-store-auxiliary".equals(System.getProperty("radiance.audit.worldMaterials134"));
     private static final List<Map<String, Object>> completed = new ArrayList<>();
-    private static int scene = AUXILIARY_ONLY ? SCENES.indexOf("auxiliary") : 0;
+    private static int scene;
     private static int frames, events, step;
     private static boolean setup, observing;
     private static CompletableFuture<Void> reload;
@@ -67,8 +49,8 @@ final class SceneStoreProbe {
             DrawingCensusProbe.command(mc, "setblock 2 71 3 chest");
             DrawingCensusProbe.command(mc, "tp @a 2.5 71 0.5 0 8");
         }
-        if ((scene == 0 || AUXILIARY_ONLY)
-                && !(mc.level.getBlockEntity(CHEST) instanceof ChestBlockEntity)) return false;
+        if ((scene == 0) && !(mc.level.getBlockEntity(CHEST) instanceof ChestBlockEntity))
+            return false;
         String name = SCENES.get(scene);
         if (!observing) {
             observing = true;
@@ -83,7 +65,6 @@ final class SceneStoreProbe {
                     case "section-reload" -> sections(mc);
                     case "packs" -> packs(mc);
                     case "dimension" -> dimension(mc);
-                    case "auxiliary" -> auxiliary(mc);
                     case "sable" -> sable(mc);
                     default -> throw new IllegalStateException(name);
                 };
@@ -98,7 +79,7 @@ final class SceneStoreProbe {
         result.put("scenes", completed);
         frames = events = step = 0;
         observing = false;
-        return AUXILIARY_ONLY || ++scene == SCENES.size();
+        return ++scene == SCENES.size();
     }
 
     private static boolean move(Minecraft mc) {
@@ -200,108 +181,6 @@ final class SceneStoreProbe {
             step = 3;
         }
         return step == 3;
-    }
-
-    private static boolean auxiliary(Minecraft mc) {
-        if (step == 0) {
-            mc.setScreen(new AuxiliaryView());
-            step = 1;
-            events++;
-        }
-        if (frames + 1 == OBSERVATION_FRAMES) mc.setScreen(null);
-        return true;
-    }
-
-    private static final class AuxiliaryView extends Screen {
-        private static final int SIZE = 256;
-        private static final ResourceLocation TARGET =
-                ResourceLocation.fromNamespaceAndPath("radiance", "audit/scene_store_auxiliary");
-        private static final String[] GROUPS = {"default"};
-        private static final int[] VERTEX_COUNTS = {6};
-        private static final int[] FACES = {0};
-        private final long scene = UiPathTracingProxy.allocateScene();
-        private final long[] views = {scene};
-        private DynamicTexture output;
-        private ByteBuffer triangles;
-        private int frame;
-
-        AuxiliaryView() {
-            super(Component.literal("Scene store auxiliary view"));
-        }
-
-        @Override
-        protected void init() {
-            if (triangles != null) return;
-            try (var allocator = new ByteBufferBuilder(1024)) {
-                var quad = new PBRVertexConsumer(allocator, RenderType.solid());
-                for (int i = 0; i < 4; i++) {
-                    quad.addVertex((i == 0 || i == 3) ? -1 : 1, i < 2 ? -1 : 1, -3)
-                            .setColor(255, 255, 255, 255)
-                            .setUv(0.5f, 0.5f)
-                            .setLight(0)
-                            .setOverlay(0)
-                            .setNormal(0, 0, 1);
-                }
-                try (var mesh = quad.endNullable()) {
-                    int stride = mesh.vertexBuffer().remaining() / 4;
-                    triangles = MemoryUtil.memAlloc(6 * stride);
-                    for (int corner : new int[] {0, 1, 2, 2, 3, 0})
-                        triangles.put(mesh.vertexBuffer().slice(corner * stride, stride));
-                    triangles.flip();
-                }
-            }
-            output = new DynamicTexture(new NativeImage(SIZE, SIZE, true));
-            minecraft.getTextureManager().register(TARGET, output);
-        }
-
-        @Override
-        public void render(GuiGraphics graphics, int mouseX, int mouseY, float partialTick) {
-            graphics.flush();
-            var owner = TextureProxy.TASKS.owner(output.getId());
-            UiPathTracingProxy.beginFrame(views);
-            boolean submitted = false;
-            try (var stack = MemoryStack.stackPush()) {
-                var matrices = stack.mallocFloat(48);
-                var identity = new Matrix4f();
-                identity.get(0, matrices);
-                identity.get(16, matrices);
-                new Matrix4f()
-                        .perspective((float) Math.toRadians(70), 1, 0.1f, 32)
-                        .get(32, matrices);
-                submitted =
-                        TextureProxy.TASKS.use(
-                                owner,
-                                () ->
-                                        UiPathTracingProxy.trace(
-                                                scene,
-                                                MemoryUtil.memAddress(triangles),
-                                                2,
-                                                MemoryUtil.memAddress(matrices),
-                                                owner.id(),
-                                                SIZE,
-                                                SIZE,
-                                                frame++,
-                                                GROUPS,
-                                                VERTEX_COUNTS,
-                                                FACES));
-            } finally {
-                UiPathTracingProxy.endFrame(submitted);
-            }
-            if (!submitted)
-                throw new IllegalStateException("Auxiliary view output ownership changed");
-        }
-
-        @Override
-        public boolean isPauseScreen() {
-            return false;
-        }
-
-        @Override
-        public void removed() {
-            UiPathTracingProxy.releaseScenes();
-            minecraft.getTextureManager().release(TARGET);
-            MemoryUtil.memFree(triangles);
-        }
     }
 
     private static boolean sable(Minecraft mc) throws ReflectiveOperationException {

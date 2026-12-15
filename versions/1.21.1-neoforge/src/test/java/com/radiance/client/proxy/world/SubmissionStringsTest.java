@@ -11,6 +11,45 @@ import org.lwjgl.system.MemoryUtil;
 
 class SubmissionStringsTest {
     @Test
+    void stableLabelsReuseBoundedStorageBetweenSubmissions() {
+        String key = "minecraft:金属/🎨";
+        long first;
+        try (var initial = new SubmissionStrings()) {
+            first = initial.address(key);
+            assertEquals(key, MemoryUtil.memUTF8(first));
+            assertEquals("", MemoryUtil.memUTF8(initial.address("")));
+        }
+        try (var next = new SubmissionStrings()) {
+            assertEquals(first, next.address(new String(key)));
+            try (var nested = new SubmissionStrings()) {
+                assertNotEquals(first, nested.address(key));
+                assertEquals(key, MemoryUtil.memUTF8(first));
+            }
+        }
+    }
+
+    @Test
+    void crossingCapacityCannotRelocateLiveLabels() {
+        String large = "超过常用区".repeat(2500);
+        try (var current = new SubmissionStrings()) {
+            long first = current.address("begin");
+            long overflow = current.address(large);
+            assertEquals(overflow, current.address(large));
+            String label = "世界".repeat(300);
+            for (int i = 0; i < 700; i++) {
+                assertEquals(label + i, MemoryUtil.memUTF8(current.address(label + i)));
+            }
+            assertEquals("begin", MemoryUtil.memUTF8(first));
+            assertEquals(large, MemoryUtil.memUTF8(overflow));
+            assertEquals(first, current.address("begin"));
+        }
+        try (var fresh = new SubmissionStrings()) {
+            for (int i = 0; i < 600; i++)
+                assertEquals("new" + i, MemoryUtil.memUTF8(fresh.address("new" + i)));
+        }
+    }
+
+    @Test
     void repeatedLayersShareBytesUntilSynchronousConsumerReturns() {
         AtomicInteger allocations = new AtomicInteger();
         List<ByteBuffer> freed = new ArrayList<>();

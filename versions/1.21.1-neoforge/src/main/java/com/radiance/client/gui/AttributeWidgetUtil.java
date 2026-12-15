@@ -41,8 +41,7 @@ final class AttributeWidgetUtil {
             return false;
         }
         try {
-            Float.parseFloat(s);
-            return true;
+            return Float.isFinite(Float.parseFloat(s));
         } catch (Exception e) {
             return false;
         }
@@ -137,8 +136,6 @@ final class AttributeWidgetUtil {
                     break;
                 }
             }
-        } else {
-            cfg.value = values[0];
         }
 
         int[] index = new int[] {idx};
@@ -173,15 +170,7 @@ final class AttributeWidgetUtil {
         EditBox tf = new EditBox(textRenderer, 0, 0, width, 20, Component.empty());
         tf.setMaxLength(64);
         tf.setValue(cfg.value == null ? "" : cfg.value);
-        tf.setFilter(
-                s ->
-                        s.isEmpty()
-                                || s.equals("-")
-                                || s.equals(".")
-                                || s.equals("-.")
-                                || s.matches("-?\\d+")
-                                || s.matches("-?\\d+\\.")
-                                || s.matches("-?\\d*\\.\\d+"));
+        tf.setFilter(AttributeWidgetUtil::editingFloat);
         tf.setResponder(
                 text -> {
                     if (isStrictFloat(text)) {
@@ -202,11 +191,7 @@ final class AttributeWidgetUtil {
 
     private static List<AbstractWidget> buildVec3Widget(
             AttributeConfig cfg, Font textRenderer, int componentWidth) {
-        if (cfg.value == null || cfg.value.isEmpty()) {
-            cfg.value = "0,0,0";
-        }
-
-        float[] v = parseVec3(cfg.value);
+        String[] v = components(cfg.value);
         EditBox x = vecField(textRenderer, v[0], componentWidth);
         EditBox y = vecField(textRenderer, v[1], componentWidth);
         EditBox z = vecField(textRenderer, v[2], componentWidth);
@@ -226,24 +211,30 @@ final class AttributeWidgetUtil {
         y.setResponder(s -> syncIfValid.run());
         z.setResponder(s -> syncIfValid.run());
 
-        syncIfValid.run();
         return List.of(x, y, z);
     }
 
-    private static EditBox vecField(Font textRenderer, float v, int width) {
+    // Preserve the spelling of untouched components. Reformatting them can invalidate shader keys.
+    static String[] components(String raw) {
+        String[] result = {"0", "0", "0"};
+        if (raw == null) return result;
+        String[] parts = raw.trim().split("[,\\s]+");
+        for (int i = 0; i < Math.min(parts.length, result.length); i++)
+            if (isStrictFloat(parts[i])) result[i] = parts[i];
+        return result;
+    }
+
+    private static EditBox vecField(Font textRenderer, String value, int width) {
         EditBox tf = new EditBox(textRenderer, 0, 0, width, 20, Component.empty());
-        tf.setMaxLength(32);
-        tf.setValue(trimFloat(v));
-        tf.setFilter(
-                s ->
-                        s.isEmpty()
-                                || s.equals("-")
-                                || s.equals(".")
-                                || s.equals("-.")
-                                || s.matches("-?\\d+")
-                                || s.matches("-?\\d+\\.")
-                                || s.matches("-?\\d*\\.\\d+"));
+        tf.setMaxLength(Math.max(32, value.length()));
+        tf.setValue(value);
+        tf.setFilter(AttributeWidgetUtil::editingFloat);
         return tf;
+    }
+
+    static boolean editingFloat(String text) {
+        // Also admit partial exponents while typing, but only commit complete finite values.
+        return text.matches("[+-]?(?:\\d*\\.?\\d*|(?:\\d+\\.?\\d*|\\.\\d+)[eE][+-]?\\d*)");
     }
 
     private static AbstractWidget buildIntRange(AttributeConfig cfg, String raw, int width) {
@@ -257,10 +248,8 @@ final class AttributeWidgetUtil {
         }
 
         int cur = start;
-        if (isInt(cfg.value)) {
+        if (isStrictInt(cfg.value)) {
             cur = Integer.parseInt(cfg.value);
-        } else {
-            cfg.value = String.valueOf(start);
         }
         cur = Mth.clamp(cur, start, end);
 
@@ -280,10 +269,8 @@ final class AttributeWidgetUtil {
         }
 
         float cur = start;
-        if (isFloat(cfg.value)) {
+        if (isStrictFloat(cfg.value)) {
             cur = Float.parseFloat(cfg.value);
-        } else {
-            cfg.value = formatTwoDecimals(start);
         }
         cur = Mth.clamp(cur, start, end);
 
@@ -292,46 +279,8 @@ final class AttributeWidgetUtil {
         return slider;
     }
 
-    private static boolean isInt(String s) {
-        try {
-            Integer.parseInt(s);
-            return true;
-        } catch (Exception e) {
-            return false;
-        }
-    }
-
-    private static boolean isFloat(String s) {
-        try {
-            Float.parseFloat(s);
-            return true;
-        } catch (Exception e) {
-            return false;
-        }
-    }
-
-    private static float[] parseVec3(String s) {
-        if (s == null || s.isEmpty()) {
-            return new float[] {0, 0, 0};
-        }
-
-        String[] p = s.split("[,\\s]+");
-        float x = p.length > 0 && isFloat(p[0]) ? Float.parseFloat(p[0]) : 0;
-        float y = p.length > 1 && isFloat(p[1]) ? Float.parseFloat(p[1]) : 0;
-        float z = p.length > 2 && isFloat(p[2]) ? Float.parseFloat(p[2]) : 0;
-        return new float[] {x, y, z};
-    }
-
     private static String formatTwoDecimals(float v) {
         return String.format(Locale.ROOT, "%.2f", v);
-    }
-
-    private static String trimFloat(float v) {
-        String s = Float.toString(v);
-        if (s.endsWith(".0")) {
-            return s.substring(0, s.length() - 2);
-        }
-        return s;
     }
 
     private static Range parseRange(String raw) {

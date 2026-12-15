@@ -50,7 +50,8 @@ class SceneService {
     ~SceneService();
 
     std::shared_ptr<const PublishedSceneSnapshot> prepareFrame(const std::shared_ptr<FrameworkContext> &context,
-                                                               std::shared_ptr<vk::DescriptorTable> textures);
+                                                               std::shared_ptr<vk::DescriptorTable> textures,
+                                                               bool namedTraversal = false);
     // These snapshots own their resources through GPU retirement, but their mapped data is leased to
     // one recording. Reusing a fenced slot can overwrite that data, even if someone still owns a pointer.
     std::shared_ptr<const PublishedSceneSnapshot>

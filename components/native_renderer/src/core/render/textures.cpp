@@ -661,8 +661,8 @@ VkResult Textures::downloadTexture(
         const auto flush = framework->flushForReadback();
         if (flush != VK_SUCCESS) return flush;
     }
-    VkResult result = framework->waitRenderQueueIdle();
-    if (result != VK_SUCCESS) { return result; }
+    // Uploads and the copy share the main queue. The image barrier orders
+    // earlier writes; the copy fence is the only CPU wait needed for readback.
 
     auto device = framework->device();
     auto dstBuffer =
@@ -716,7 +716,7 @@ VkResult Textures::downloadTexture(
         ->end();
 
     auto fence = vk::Fence::create(device);
-    result = commandBuffer->submitMainQueueIndividual(device, fence);
+    VkResult result = commandBuffer->submitMainQueueIndividual(device, fence);
     if (result != VK_SUCCESS) { return framework->recordFailure(result, "vkQueueSubmit(texture download)"); }
     result = vkWaitForFences(device->vkDevice(), 1, &fence->vkFence(), true, UINT64_MAX);
     if (result != VK_SUCCESS) {

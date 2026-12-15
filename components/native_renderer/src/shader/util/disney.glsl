@@ -130,11 +130,11 @@ float Luminance(vec3 c) {
     return 0.212671 * c.x + 0.715160 * c.y + 0.072169 * c.z;
 }
 
-float DielectricFresnel(float cosThetaI, float eta) {
+float DielectricFresnel(float cosThetaI, float eta, out bool totalReflection) {
     float sinThetaTSq = eta * eta * (1.0f - cosThetaI * cosThetaI);
 
-    // Total internal reflection
-    if (sinThetaTSq > 1.0) return 1.0;
+    totalReflection = sinThetaTSq > 1.0;
+    if (totalReflection) return 1.0;
 
     float cosThetaT = sqrt(max(1.0 - sinThetaTSq, 0.0));
 
@@ -142,6 +142,11 @@ float DielectricFresnel(float cosThetaI, float eta) {
     float rp = (eta * cosThetaI - cosThetaT) / (eta * cosThetaI + cosThetaT);
 
     return 0.5f * (rs * rs + rp * rp);
+}
+
+float DielectricFresnel(float cosThetaI, float eta) {
+    bool totalReflection;
+    return DielectricFresnel(cosThetaI, eta, totalReflection);
 }
 
 vec3 CosineSampleHemisphere(float r1, float r2) {

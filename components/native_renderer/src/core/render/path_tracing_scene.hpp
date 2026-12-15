@@ -1,7 +1,8 @@
 #pragma once
 
 #include "core/render/hit_groups.hpp"
-#include "core/vulkan/sbt_hit_table.hpp"
+#include "core/all_extern.hpp"
+#include <glm/glm.hpp>
 
 #include <memory>
 #include <string>
@@ -14,9 +15,24 @@ class DescriptorTable;
 class DeviceLocalBuffer;
 class SBT;
 class TLAS;
+class BLAS;
 } // namespace vk
 
 namespace mcvr {
+
+// Requested only by the external adapter. Shared owners and immutable raw names
+// allow its distinct program classes to refine BLAS without mutating the source scene.
+struct NamedSceneInput {
+    struct Instance {
+        VkAccelerationStructureInstanceKHR value;
+        std::shared_ptr<vk::BLAS> model;
+        uint32_t geometryBase;
+        glm::mat4 previous;
+        std::vector<hitgroups::Id> groups;
+    };
+    std::vector<Instance> instances;
+    std::vector<std::shared_ptr<const void>> owners;
+};
 
 // These columns follow the instance and geometry order of this TLAS.
 // The recording slot supplies camera and texture inputs separately.
@@ -33,21 +49,13 @@ struct PathTracingScene {
     std::shared_ptr<vk::DeviceLocalBuffer> waterExclusionBuffer;
     std::shared_ptr<vk::DeviceLocalBuffer> mediumContactBuffer;
     std::shared_ptr<vk::DeviceLocalBuffer> sceneSampleKeys;
-    hitgroups::Layout hitGroupLayout;
-    std::vector<HitRange> stableHitRanges;
+    std::shared_ptr<const NamedSceneInput> namedInput;
     // Producers without a complete classification, including shared view batches,
     // leave the priority stage enabled.
     bool mayContainPriorityInstances{true};
 
     void bind(const std::shared_ptr<vk::DescriptorTable> &table) const;
-    void setupHitGroupSbt(const std::unordered_map<std::string, uint32_t> &hitGroupNameToIndex,
-                          uint32_t fallbackHitGroupIndex,
-                          uint32_t shadowHitGroupIndex,
-                          hitgroups::ResolvedLayout &resolvedLayout,
-                          std::shared_ptr<vk::CommandBuffer> commandBuffer,
-                          std::shared_ptr<vk::SBT> updateSbt,
-                          std::shared_ptr<vk::SBT> querySbt,
-                          const std::string &auditName) const;
+    void observeStaticHitSbt() const;
 };
 
 } // namespace mcvr

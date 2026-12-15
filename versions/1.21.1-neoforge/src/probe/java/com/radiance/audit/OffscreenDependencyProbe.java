@@ -3,11 +3,10 @@ package com.radiance.audit;
 import com.mojang.blaze3d.pipeline.TextureTarget;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vertex.*;
+import com.radiance.api.render.RasterPass;
 import com.radiance.client.proxy.vulkan.FramebufferProxy;
 import com.radiance.client.proxy.vulkan.PipelineStateProxy;
 import com.radiance.client.render.MaterialFaces;
-import com.radiance.client.render.RenderCaptureContract;
-import com.radiance.render.contract.DrawTargetContract;
 import net.minecraft.client.renderer.GameRenderer;
 import net.neoforged.neoforge.client.GlStateBackup;
 import org.joml.Matrix4f;
@@ -32,9 +31,7 @@ final class OffscreenDependencyProbe {
         TextureTarget a = null, b = null;
         var pixels = MemoryUtil.memAlloc(64 * 64 * 4);
         view.pushMatrix();
-        try (var scope =
-                RenderCaptureContract.enter(
-                        DrawTargetContract.ScopeKind.GUI, "takeover-offscreen")) {
+        try (var scope = RasterPass.gui("takeover-offscreen")) {
             a = new TextureTarget(64, 64, true, false);
             b = new TextureTarget(64, 64, true, false);
             RenderSystem.setProjectionMatrix(
@@ -75,8 +72,8 @@ final class OffscreenDependencyProbe {
             RenderSystem.defaultBlendFunc();
             colourQuad(32, 64, 0x4000ff00);
             b.bindRead();
-            com.radiance.client.render.AttachmentOperations.readPixels(
-                    0, 0, 64, 64, 0x1908, 0x1401, MemoryUtil.memAddress(pixels));
+            RasterPass.readRgba8(64, 64, pixels);
+            verifyNestedTarget(a, b, pixels);
             check(pixels, 8, 32, 127, 0, 128);
             check(pixels, 48, 32, 191, 64, 0);
             verifyRasterState(b, pixels);
@@ -165,8 +162,42 @@ final class OffscreenDependencyProbe {
 
     private static void read(TextureTarget target, java.nio.ByteBuffer pixels) {
         target.bindRead();
-        com.radiance.client.render.AttachmentOperations.readPixels(
-                0, 0, 64, 64, 0x1908, 0x1401, MemoryUtil.memAddress(pixels));
+        RasterPass.readRgba8(64, 64, pixels);
+    }
+
+    private static void verifyNestedTarget(
+            TextureTarget first, TextureTarget second, java.nio.ByteBuffer pixels) {
+        int[] before = FramebufferProxy.captureMaterialRouting();
+        try (var outer = RasterPass.preserveTarget()) {
+            FramebufferProxy.bindFramebufferPair(first.frameBufferId, second.frameBufferId);
+            RenderSystem.viewport(2, 3, 47, 49);
+            int[] split = FramebufferProxy.captureMaterialRouting();
+            if (split[0] == split[1]
+                    || split[0] != first.frameBufferId
+                    || split[1] != second.frameBufferId)
+                throw new AssertionError("Expected independent read/draw targets");
+            var interrupted = new IllegalStateException("fixture: interrupted preview");
+            try (var nested = RasterPass.preserveTarget()) {
+                FramebufferProxy.bindFramebufferPair(second.frameBufferId, first.frameBufferId);
+                RenderSystem.viewport(5, 6, 43, 42);
+                var copy = java.nio.ByteBuffer.allocateDirect(pixels.remaining() + 8);
+                copy.putInt(0, 1234).putInt(copy.capacity() - 4, 5678);
+                copy.limit(copy.capacity() - 4).position(4);
+                RasterPass.readRgba8(64, 64, copy);
+                if (copy.position() != 4
+                        || !copy.equals(pixels)
+                        || copy.clear().getInt(0) != 1234
+                        || copy.getInt(copy.capacity() - 4) != 5678)
+                    throw new AssertionError("Readback changed the caller region or pixels");
+                throw interrupted;
+            } catch (IllegalStateException failure) {
+                if (failure != interrupted || failure.getSuppressed().length != 0) throw failure;
+            }
+            if (!java.util.Arrays.equals(split, FramebufferProxy.captureMaterialRouting()))
+                throw new AssertionError("Preview failed to restore split targets or viewport");
+        }
+        if (!java.util.Arrays.equals(before, FramebufferProxy.captureMaterialRouting()))
+            throw new AssertionError("Caller routing changed");
     }
 
     private static void verifyCoverageAndFont(TextureTarget target, java.nio.ByteBuffer pixels) {

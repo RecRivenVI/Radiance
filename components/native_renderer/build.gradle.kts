@@ -169,7 +169,6 @@ val configureCmake =
                 "-DCMAKE_INSTALL_PREFIX=${installDirectory.get().asFile}",
                 "-DCMAKE_BUILD_TYPE=$configuration",
                 "-DMCVR_ENABLE_NRD=ON",
-                "-DUSE_AMD=ON",
                 "-DMCVR_BUILD_SCENE_REPLAY=${if (sceneReplay.get()) "ON" else "OFF"}",
                 "-DFETCHCONTENT_UPDATES_DISCONNECTED=ON",
             ) + if (generator != null) listOf("-G", generator, "-A", "x64") else emptyList(),
@@ -229,6 +228,8 @@ val gpuTest =
     tasks.register<Exec>("gpuTest") {
         group = "verification"
         dependsOn(installNative)
+        environment("VK_INSTANCE_LAYERS", "VK_LAYER_KHRONOS_validation")
+        environment("VK_LAYER_VALIDATE_SYNC", "1")
         shortCmake(
             listOf(
                 "-E",

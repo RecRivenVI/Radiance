@@ -129,7 +129,7 @@ class PBRCompactVertexTest {
             assertEquals(0, intAt(world, offset(format, PBR_LIGHT_UV)));
             assertEquals(0, intAt(world, offset(format, PBR_LIGHT_UV) + 4));
             assertEquals(0, intAt(world, offset(format, PBR_ALBEDO_EMISSION)));
-            try (var preview = com.radiance.client.render.RasterPreviewScope.enter()) {
+            try (var preview = com.radiance.api.render.RasterPreviewScope.enter()) {
                 byte[] raster = capture(compact, 0, ignored -> {}, vertex);
                 assertEquals(240, intAt(raster, offset(format, PBR_LIGHT_UV)));
                 assertEquals(240, intAt(raster, offset(format, PBR_LIGHT_UV) + 4));
@@ -164,7 +164,7 @@ class PBRCompactVertexTest {
                 };
 
         byte[] legacy, compact;
-        try (var preview = com.radiance.client.render.RasterPreviewScope.enter()) {
+        try (var preview = com.radiance.api.render.RasterPreviewScope.enter()) {
             legacy = capture(false, 22, prepare, vertex);
             compact = capture(true, 22, prepare, vertex);
         }
@@ -285,7 +285,7 @@ class PBRCompactVertexTest {
             assertThrows(
                     IllegalArgumentException.class,
                     () -> PBRVertexConsumer.dynamic(allocator, TEST_LAYER, true, 23));
-            PBRVertexConsumer legacy = new PBRVertexConsumer(allocator, TEST_LAYER, 256);
+            PBRVertexConsumer legacy = PBRVertexConsumer.dynamic(allocator, TEST_LAYER, false, 256);
             assertEquals(PBRVertexFormats.PBR_TRIANGLE, legacy.getFormat());
         }
     }

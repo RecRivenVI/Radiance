@@ -3,7 +3,7 @@ package com.radiance.api.render;
 import com.radiance.client.constant.VulkanConstants;
 import com.radiance.client.proxy.vulkan.BufferProxy;
 import com.radiance.client.proxy.vulkan.TextureProxy;
-import com.radiance.client.texture.TextureTasks;
+import com.radiance.render.contract.TextureHandle;
 import java.nio.ByteBuffer;
 import java.util.concurrent.atomic.AtomicLong;
 import org.lwjgl.system.MemoryUtil;
@@ -37,6 +37,16 @@ public final class RenderResources {
         long id = GEOMETRY.incrementAndGet();
         if (id > Integer.MAX_VALUE) throw new IllegalStateException("Geometry identity exhausted");
         return id;
+    }
+
+    /** Returns the current generation of a texture name, or null after retirement. */
+    public static TextureHandle textureHandle(int id) {
+        return TextureProxy.TASKS.owner(id);
+    }
+
+    /** A generated name may be owned before image storage has been defined. */
+    public static boolean hasImage(int id) {
+        return TextureProxy.imageMetadata(id) != null;
     }
 
     public enum BufferUse {
@@ -108,21 +118,22 @@ public final class RenderResources {
         LINEAR
     }
 
-    /** An owned RGBA8 image with the same generation protection used by vanilla texture uploads. */
+    public enum Address {
+        CLAMP(VulkanConstants.VkSamplerAddressMode.VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE),
+        REPEAT(VulkanConstants.VkSamplerAddressMode.VK_SAMPLER_ADDRESS_MODE_REPEAT);
+
+        private final VulkanConstants.VkSamplerAddressMode mode;
+
+        Address(VulkanConstants.VkSamplerAddressMode mode) {
+            this.mode = mode;
+        }
+    }
+
+    /** An owned image with the same generation protection used by vanilla texture uploads. */
     public static final class Texture implements AutoCloseable {
-        private final TextureTasks.Owner owner;
+        private final TextureHandle owner;
         private final int width, height, levels;
         private boolean closed;
-
-        private Texture(int width, int height, int levels, Sampling sampling, Sampling mipmap) {
-            this(
-                    width,
-                    height,
-                    levels,
-                    sampling,
-                    mipmap,
-                    VulkanConstants.VkFormat.VK_FORMAT_R8G8B8A8_UNORM);
-        }
 
         private Texture(
                 int width,
@@ -130,6 +141,7 @@ public final class RenderResources {
                 int levels,
                 Sampling sampling,
                 Sampling mipmap,
+                Address address,
                 VulkanConstants.VkFormat format) {
             if (width <= 0
                     || height <= 0
@@ -138,6 +150,7 @@ public final class RenderResources {
                 throw new IllegalArgumentException("Invalid image dimensions/mip levels");
             java.util.Objects.requireNonNull(sampling);
             java.util.Objects.requireNonNull(mipmap);
+            java.util.Objects.requireNonNull(address);
             int id = TextureProxy.generateTextureId();
             owner = TextureProxy.TASKS.owner(id);
             this.width = width;
@@ -146,7 +159,7 @@ public final class RenderResources {
             try {
                 TextureProxy.prepareImage(id, levels, width, height, format);
                 TextureProxy.setFilter(id, sampling.ordinal(), mipmap.ordinal());
-                TextureProxy.setClamp(id, 2);
+                TextureProxy.setClamp(id, address.mode.getValue());
             } catch (RuntimeException | Error failure) {
                 try {
                     TextureProxy.releaseTextureId(owner, 0);
@@ -157,7 +170,7 @@ public final class RenderResources {
             }
         }
 
-        public TextureTasks.Owner owner() {
+        public TextureHandle owner() {
             return owner;
         }
 
@@ -207,7 +220,24 @@ public final class RenderResources {
 
     public static Texture rgba8(
             int width, int height, int levels, Sampling sampling, Sampling mipmap) {
-        return new Texture(width, height, levels, sampling, mipmap);
+        return rgba8(width, height, levels, sampling, mipmap, Address.CLAMP);
+    }
+
+    public static Texture rgba8(
+            int width,
+            int height,
+            int levels,
+            Sampling sampling,
+            Sampling mipmap,
+            Address address) {
+        return new Texture(
+                width,
+                height,
+                levels,
+                sampling,
+                mipmap,
+                address,
+                VulkanConstants.VkFormat.VK_FORMAT_R8G8B8A8_UNORM);
     }
 
     /** One finite source scalar per texel; uploads use native-order IEEE-754 floats. */
@@ -218,6 +248,7 @@ public final class RenderResources {
                 1,
                 Sampling.NEAREST,
                 Sampling.NEAREST,
+                Address.CLAMP,
                 VulkanConstants.VkFormat.VK_FORMAT_R32_SFLOAT);
     }
 }

@@ -69,6 +69,10 @@ final class FrameExecutionProbe {
                         || !hit.getBlockPos().equals(TARGET)
                         || ++frames < 180) return false;
                 mc.gui.getChat().clearMessages(false);
+                if (frames == 180) {
+                    OffscreenDependencyProbe.verify("frame-execution");
+                    result.put("nestedTarget", true);
+                }
                 if (frames == 180 && Boolean.getBoolean("radiance.audit.capture")) {
                     Files.writeString(
                             mc.gameDirectory.toPath().resolve("radiance-display-capture.request"),
@@ -87,6 +91,8 @@ final class FrameExecutionProbe {
                 if (mc.getWindow().getWidth() != width - 320
                         || mc.getWindow().getHeight() != height - 180
                         || ++frames < 60) return false;
+                OffscreenDependencyProbe.verify("frame-execution-resized");
+                result.put("nestedTargetAfterResize", true);
                 EntityTakeoverProbe.screenshot(mc, "frame-execution-resized.png");
                 result.put("resized", true);
                 step = 3;

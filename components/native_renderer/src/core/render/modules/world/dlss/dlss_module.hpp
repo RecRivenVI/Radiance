@@ -93,9 +93,7 @@ class DLSSModule : public WorldModule, public SharedObject<DLSSModule> {
     std::vector<std::shared_ptr<vk::DeviceLocalImage>> upscaledNormalRoughnessImages_;
 
     std::vector<std::shared_ptr<vk::DescriptorTable>> motionDescriptorTables_;
-    std::shared_ptr<vk::ComputePipeline> firstHitDepthUpscalePipeline_;
-    std::shared_ptr<vk::ComputePipeline> motionUpscalePipeline_;
-    std::shared_ptr<vk::ComputePipeline> normalRoughnessUpscalePipeline_;
+    std::shared_ptr<vk::ComputePipeline> guidesUpscalePipeline_;
 
     std::vector<std::shared_ptr<WorldModuleContext>> contexts_;
 

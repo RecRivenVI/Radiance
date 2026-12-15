@@ -1,4 +1,5 @@
 #include "core/render/chunk_geometry_layout.hpp"
+#include "core/render/hit_groups.hpp"
 
 #include <stdexcept>
 #include <vector>
@@ -12,6 +13,28 @@ void require(bool value, const char *what) {
 } // namespace
 
 int main() {
+    auto canonical = mcvr::hitgroups::canonicalize;
+    const auto mixed = partition(std::vector<uint8_t>{0, 0, 0}, std::vector<std::string>{"default", "text", "default"},
+                                 false, canonical);
+    require(mixed.ranges.size() == 2 && mixed.order == std::vector<uint32_t>{0, 2, 1},
+            "mixed programs split with stable local geometry order");
+    const auto same =
+        partition(std::vector<uint8_t>{3, 3}, std::vector<std::string>{"lightning", "beacon_beam"}, false, canonical);
+    require(same.ranges.size() == 1 && same.ranges.front().count == 2, "identical canonical group adds no BLAS");
+    std::vector<uint8_t> manyBuckets;
+    std::vector<std::string> manyNames;
+    for (uint8_t bucket : {0, 1})
+        for (auto name : mcvr::hitgroups::builtinNames) {
+            manyBuckets.push_back(bucket);
+            manyNames.emplace_back(name);
+        }
+    const auto many = partition(manyBuckets, manyNames, true, canonical);
+    require(many.ranges.size() == 24 && many.order.size() == 24, "partition storage has no four-slot ceiling");
+    bool incomplete = false;
+    try {
+        partition(std::vector<uint8_t>{0}, {}, true, canonical);
+    } catch (const std::invalid_argument &) { incomplete = true; }
+    require(incomplete && partition({}, {}, true, canonical).ranges.empty(), "incomplete and empty classifications");
     // Distinct strides so a position/material/index mix-up changes every offset.
     const Strides strides{16, 32, 4};
     const std::vector<std::vector<Geometry>> counts{

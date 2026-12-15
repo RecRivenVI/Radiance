@@ -100,11 +100,134 @@ void checkCompletedSlotRebase() {
     cache.reset();
     require(!cache.spareBuffer(), "world leave releases the spare allocation");
 }
+
+void checkSparseGap() {
+    mcvr::SceneTableCache<Buffer> cache;
+    auto fixed = std::make_shared<const std::vector<uint32_t>>(2, 13);
+    auto added = std::make_shared<const std::vector<uint32_t>>(1, 17);
+    auto rigid = std::make_shared<const std::vector<uint32_t>>(3, 19);
+    constexpr size_t staticCapacity = 4096;
+    const auto submit = [&](bool includeAdded, bool completed) {
+        auto fixedDirectory = std::make_shared<mcvr::SceneTable::Directory>();
+        fixedDirectory->add({std::as_bytes(std::span(*fixed)), fixed});
+        if (includeAdded) fixedDirectory->add({std::as_bytes(std::span(*added)), added});
+        fixedDirectory->reserve(staticCapacity / 2);
+        auto rigidDirectory = std::make_shared<mcvr::SceneTable::Directory>();
+        rigidDirectory->add({std::as_bytes(std::span(*rigid)), rigid});
+        auto leading = std::make_shared<mcvr::SceneTable::Directory>();
+        leading->addDirectory(fixedDirectory);
+        leading->reserve(staticCapacity);
+        leading->addDirectory(rigidDirectory);
+        const std::array<uint32_t, 1> tail{23};
+        auto data = mcvr::sceneTable<uint32_t>(tail);
+        data.leading = leading;
+        size_t uploads = 0;
+        const auto selection = cache.acquirePatched(
+            data,
+            [&](const auto &, const auto &patch, const auto &source) {
+                uploads = patch.uploadBytes;
+                if (patch.inPlace) return source;
+                auto target = std::make_shared<Buffer>();
+                target->bytes.assign(data.size(), std::byte{0x6d});
+                return target;
+            },
+            [&](const auto &target, const auto &patch, const auto &source) {
+                for (const auto &copy : patch.copies) {
+                    require(copy.source + copy.bytes <= source->bytes.size(), "sparse copy source is bounded");
+                    std::memcpy(target->bytes.data() + copy.target, source->bytes.data() + copy.source, copy.bytes);
+                }
+                for (const auto &upload : patch.uploads)
+                    std::memcpy(target->bytes.data() + upload.target, upload.bytes.data(), upload.bytes.size());
+            },
+            [](const auto &) {}, true, true, completed, staticCapacity * 2);
+        require(data.equals(selection.buffer->bytes), "all referenced sparse records match dense oracle");
+        require(std::all_of(selection.buffer->bytes.begin() + 16, selection.buffer->bytes.begin() + staticCapacity,
+                            [](auto byte) { return byte == std::byte{0x6d}; }),
+                "gap is never initialized, copied or uploaded");
+        return std::pair(selection.buffer, uploads);
+    };
+    const auto first = submit(false, true);
+    require(first.second == (2 + 3 + 1) * sizeof(uint32_t), "cold sparse upload excludes entire static gap");
+    const auto second = submit(true, true);
+    require(second.first == first.first && second.second == sizeof(uint32_t),
+            "one new static row preserves fixed-offset rigid residency");
+    const auto prior = second.first->bytes;
+    const auto third = submit(false, false);
+    require(third.first != second.first && second.first->bytes == prior, "uncompleted sparse buffer remains immutable");
+    mcvr::SceneTable::Directory invalid;
+    invalid.add({std::as_bytes(std::span(*fixed)), fixed, 16});
+    rejects([&] { invalid.add({std::as_bytes(std::span(*added)), added, 17}); });
+    rejects([&] { invalid.reserve(16); });
+}
+
+void checkNestedDirectoryReuse() {
+    mcvr::SceneTableCache<Buffer> cache;
+    auto fixed = std::make_shared<mcvr::SceneTable::Directory>();
+    for (uint32_t i = 0; i < 4096; ++i) {
+        const auto page = std::make_shared<const std::array<uint32_t, 1>>(std::array{i});
+        fixed->add({std::as_bytes(std::span(*page)), page});
+    }
+    constexpr size_t capacity = 32768;
+    const auto fixedBytes = fixed->bytes;
+    require(fixed->occupied.size() == 1, "contiguous immutable pages have one resident extent");
+    std::shared_ptr<Buffer> previous;
+    for (uint32_t frame = 0; frame < 40; ++frame) {
+        const auto rigid = std::make_shared<const std::array<uint32_t, 3>>(std::array{frame, frame + 1, frame + 2});
+        auto dynamic = std::make_shared<mcvr::SceneTable::Directory>();
+        dynamic->add({std::as_bytes(std::span(*rigid)), rigid});
+        auto leading = std::make_shared<mcvr::SceneTable::Directory>();
+        leading->addDirectory(fixed);
+        leading->reserve(capacity);
+        leading->addDirectory(dynamic);
+        require(leading->segments.empty() && leading->blocks.size() == 2 && leading->blocks.front().directory == fixed,
+                "a changing tail retains the immutable directory without cloning its pages");
+        const std::array<uint32_t, 1> transient{frame + 3};
+        auto data = mcvr::sceneTable<uint32_t>(transient);
+        data.leading = leading;
+        const auto priorBytes = previous ? previous->bytes : std::vector<std::byte>{};
+        const auto selected = cache.acquirePatched(
+            data,
+            [&](const auto &, const auto &patch, const auto &) {
+                if (frame) {
+                    require(patch.examinedSegments <= 2, "dynamic edits never index 4096 unchanged static pages");
+                    require(patch.uploadBytes == sizeof(*rigid) + sizeof(transient),
+                            "only changing tail bytes are uploaded");
+                    require(patch.copies.size() == 1 && patch.copies.front().bytes == fixedBytes,
+                            "unchanged static pages produce one bounded resident copy");
+                }
+                auto buffer = std::make_shared<Buffer>();
+                buffer->bytes.assign(data.size(), std::byte{0x6d});
+                return buffer;
+            },
+            [&](const auto &buffer, const auto &patch, const auto &source) {
+                for (const auto &copy : patch.copies)
+                    std::memcpy(buffer->bytes.data() + copy.target, source->bytes.data() + copy.source, copy.bytes);
+                for (const auto &upload : patch.uploads)
+                    std::memcpy(buffer->bytes.data() + upload.target, upload.bytes.data(), upload.bytes.size());
+            },
+            [](const auto &) {}, true, true, false);
+        require(data.equals(selected.buffer->bytes), "nested sparse upload matches the referenced-byte oracle");
+        require(std::all_of(selected.buffer->bytes.begin() + fixedBytes, selected.buffer->bytes.begin() + capacity,
+                            [](auto byte) { return byte == std::byte{0x6d}; }),
+                "resident copies leave the sparse gap untouched");
+        require(!previous || previous->bytes == priorBytes, "in-flight nested versions are immutable");
+        previous = selected.buffer;
+    }
+    const std::weak_ptr<const mcvr::SceneTable::Directory> retained = fixed;
+    fixed.reset();
+    require(!retained.expired(), "cached content owns its immutable child directories");
+    cache.reset();
+    require(retained.expired(), "reset releases nested directory ownership");
+    auto self = std::make_shared<mcvr::SceneTable::Directory>();
+    rejects([&] { self->addDirectory(self); });
+}
 } // namespace
 
 int main() {
     try {
         checkCompletedSlotRebase();
+        checkSparseGap();
+        checkNestedDirectoryReuse();
         using Instance = VkAccelerationStructureInstanceKHR;
         static_assert(sizeof(Instance) == 64);
         const auto model = std::make_shared<Buffer>();

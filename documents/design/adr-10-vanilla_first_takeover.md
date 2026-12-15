@@ -2,7 +2,7 @@
 
 ## 状态
 
-已接受
+已被 adr-16 取代
 
 使用者于 2026-10-20 批准补充阶段 3 执行书。本决定补充 [adr-9](adr-9-portable_takeover_contracts.md)，不重建当前 Goal，也不授权其他阶段。
 

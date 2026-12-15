@@ -15,7 +15,7 @@ bool capturePrioritySurface(inout MainRay ray, uint geometry, uint primitive, ve
     if (hasTexture(m0.packedData)) {
         vec2 uv = materialTextureUv(m0, bary.x*m0.textureUV + bary.y*m1.textureUV + bary.z*m2.textureUV);
         float radius = ray.coneWidth + hitT * ray.coneSpread;
-        float lod = lodWithObjectCone(textures[nonuniformEXT(m0.textureID)], radius, mat3(gl_ObjectToWorldEXT),
+        float lod = lodWithObjectCone(textures[nonuniformEXT(m0.textureID)], radius, mat3(sceneCameraPose(gl_ObjectToWorldEXT, worldUBO)),
             p0.pos, p1.pos, p2.pos, m0.textureUV, m1.textureUV, m2.textureUV);
         texel = sampleMaterialTexture(m0, textures[nonuniformEXT(m0.textureID)], uv, lod, false);
     }

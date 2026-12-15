@@ -1,3 +1,6 @@
+#include "core/render/ui_mrt_source.hpp"
+#include <numeric>
+#include "core/vulkan/image_sync.hpp"
 #include "core/render/frame_execution.hpp"
 #include "core/render/ui_coverage.hpp"
 #include "core/logging.hpp"
@@ -36,12 +39,10 @@ void UIModule::init(std::shared_ptr<Framework> framework) {
     initOverlayDescriptorTablesAndFrameSamplers();
     initOverlayDrawImages();
     initMainAliasImages();
-    initDiagramDrawImages();
+    initSpiderLargeBlurImages();
     initOverlayDrawRenderPass();
     initMainDepthPass();
-    initDiagramDrawRenderPass();
     initOverlayDrawFrameBuffers();
-    initDiagramDrawFrameBuffers();
 
     initOverlayPostImages();
     initSpiderBlurImages();
@@ -82,7 +83,6 @@ void UIModule::resize(std::shared_ptr<Framework> framework) {
     // Post pipelines bake the old viewport and scissor. Dynamic draw pipelines keep both
     // states dynamic and retain their registration, shader objects, and compatible render pass.
     effectPipelines_.clear();
-    overlayPostPipelines_.clear();
     framebufferPipelines_.clear();
     framebufferClearPipelines_.clear();
     framebufferBlitPipelines_.clear();
@@ -92,7 +92,6 @@ void UIModule::resize(std::shared_ptr<Framework> framework) {
 
     // A framebuffer must be destroyed before any image view it references.
     overlayDrawFramebuffers_.clear();
-    diagramDrawFramebuffers_.clear();
     overlayPostFramebuffers_.clear();
     spiderLargeBlurFramebuffers_.clear();
     spiderSmallBlurFramebuffers_.clear();
@@ -102,8 +101,7 @@ void UIModule::resize(std::shared_ptr<Framework> framework) {
     mainDepthDescriptorTables_.clear();
     mainDepthSourceSamplers_.clear();
     overlayDrawColorImageSamplers_.clear();
-    diagramDrawColorSamplers_.clear();
-    diagramDrawDepthSamplers_.clear();
+    spiderLargeBlurSamplers_.clear();
     overlayPostColorImageSamplers_.clear();
     spiderSmallBlurSamplers_.clear();
 
@@ -112,20 +110,18 @@ void UIModule::resize(std::shared_ptr<Framework> framework) {
     overlayDrawDepthStencilViewIndices_.clear();
     mainColorAliasImages_.clear();
     mainDepthAliasImages_.clear();
-    diagramDrawColorImages_.clear();
-    diagramDrawDepthImages_.clear();
+    spiderLargeBlurImages_.clear();
     overlayPostColorImages_.clear();
     spiderSmallBlurImages_.clear();
 
     initOverlayDescriptorTablesAndFrameSamplers();
     initOverlayDrawImages();
     initMainAliasImages();
-    initDiagramDrawImages();
+    initSpiderLargeBlurImages();
     initOverlayPostImages();
     initSpiderBlurImages();
     initMainDepthPass();
     initOverlayDrawFrameBuffers();
-    initDiagramDrawFrameBuffers();
     initOverlayPostFrameBuffers();
     initSpiderBlurFrameBuffers();
     initOverlayPostPipelines();
@@ -294,27 +290,10 @@ uint32_t UIModule::registerOverlayDrawShader(const std::string &key,
         throw std::runtime_error("Patch control points require tessellation shaders");
     }
 
-    vk::DynamicGraphicsPipelineBuilder builder{1};
-    vk::VertexLayoutInfo vertexLayout = customVertexLayout.has_value() ?
-                                            *customVertexLayout :
-                                            makeOverlayVertexLayout(vertexFormatType, vertexShaderPath);
-    info.vertexLayout = vertexLayout;
+    info.vertexLayout = customVertexLayout.has_value() ? *customVertexLayout :
+                                                         makeOverlayVertexLayout(vertexFormatType, vertexShaderPath);
     info.customVertexLayout = customVertexLayout.has_value();
-    builder.defineRenderPass(overlayDrawRenderPass_, 0);
-    auto &stages = builder.beginShaderStage();
-    stages.defineShaderStage(info.shaders.vertexShader, VK_SHADER_STAGE_VERTEX_BIT);
-    if (info.shaders.tessellationControlShader) {
-        stages.defineShaderStage(info.shaders.tessellationControlShader, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT);
-        stages.defineShaderStage(info.shaders.tessellationEvaluationShader,
-                                 VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT);
-    }
-    stages.defineShaderStage(info.shaders.fragmentShader, VK_SHADER_STAGE_FRAGMENT_BIT).endShaderStage();
-    builder.defineVertexInputState(vertexLayout);
-    if (patchControlPoints != 0)
-        builder.definePatchControlPoints(patchControlPoints);
-    else
-        builder.defineInputAssemblyState(info.topology);
-    info.pipeline = builder.definePipelineLayout(overlayDescriptorTables_[0]).build(framework->device());
+    info.pipeline = buildOverlayDrawPipeline(info, false);
 
     // Optional warmup must not alter live descriptor ranges if compilation fails.
     bool descriptorRangeChanged = Renderer::instance().buffers()->registerOverlayDrawUniformSize(uniformSize);
@@ -332,6 +311,45 @@ const OverlayDynamicDrawShaderInfo &UIModule::overlayDrawShaderInfo(uint32_t sha
     return overlayDynamicDrawShaders_.at(shaderId);
 }
 
+std::shared_ptr<vk::DynamicGraphicsPipeline> UIModule::overlayDrawPipeline(uint32_t shaderId, bool mrt) {
+    auto &info = overlayDynamicDrawShaders_.at(shaderId);
+    if (!mrt) return info.pipeline;
+    if (!info.mrtPipeline) info.mrtPipeline = buildOverlayDrawPipeline(info, true);
+    return info.mrtPipeline;
+}
+
+std::shared_ptr<vk::DynamicGraphicsPipeline> UIModule::buildOverlayDrawPipeline(OverlayDynamicDrawShaderInfo &info,
+                                                                                bool mrt) {
+    auto framework = framework_.lock();
+    auto fragment = info.shaders.fragmentShader;
+    if (mrt) {
+        std::ifstream input(info.fragmentShaderPath, std::ios::binary);
+        if (!input) throw std::runtime_error("Cannot read UI MRT fragment source");
+        std::string source{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+        info.mrtFragmentShader = vk::Shader::create(
+            framework->device(),
+            vk::Shader::compileGlslToSpv(info.fragmentShaderPath, VK_SHADER_STAGE_FRAGMENT_BIT, info.definitions, {},
+                                         "", {}, mcvr::ui::mrtFragmentSource(std::move(source))));
+        fragment = info.mrtFragmentShader;
+    }
+    vk::DynamicGraphicsPipelineBuilder builder{mrt ? 2 : 1};
+    builder.defineRenderPass(mrt ? overlayMrtRenderPass_ : overlayDrawRenderPass_, 0);
+    auto &stages = builder.beginShaderStage();
+    stages.defineShaderStage(info.shaders.vertexShader, VK_SHADER_STAGE_VERTEX_BIT);
+    if (info.shaders.tessellationControlShader) {
+        stages.defineShaderStage(info.shaders.tessellationControlShader, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT);
+        stages.defineShaderStage(info.shaders.tessellationEvaluationShader,
+                                 VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT);
+    }
+    stages.defineShaderStage(fragment, VK_SHADER_STAGE_FRAGMENT_BIT).endShaderStage();
+    builder.defineVertexInputState(info.vertexLayout);
+    if (info.patchControlPoints)
+        builder.definePatchControlPoints(info.patchControlPoints);
+    else
+        builder.defineInputAssemblyState(info.topology);
+    return builder.definePipelineLayout(overlayDescriptorTables_.front()).build(framework->device());
+}
+
 std::string UIModule::resourceDiagnostics() const {
     return "dynamicDrawShaders=" + std::to_string(overlayDynamicDrawShaders_.size()) +
            " dynamicDrawIds=" + std::to_string(overlayDynamicDrawShaderIds_.size()) +
@@ -343,16 +361,10 @@ std::string UIModule::resourceDiagnostics() const {
            " drawColorImages=" + std::to_string(overlayDrawColorImages_.size()) +
            " drawDepthImages=" + std::to_string(overlayDrawDepthStencilImages_.size()) +
            " postColorImages=" + std::to_string(overlayPostColorImages_.size()) +
-           " postPipelines=" + std::to_string(overlayPostPipelines_.size()) +
+           " postPipelines=" + std::to_string(overlayPostPipelineShaders_.size()) +
            " mainDepthPipelines=" + std::to_string(mainDepthPipeline_ != nullptr ? 1 : 0) +
            " contexts=" + std::to_string(contexts_.size()) +
-           " textureBindings=" + std::to_string(overlayTextureBindings_.size()) +
-           " uiPtViews=" + std::to_string(previewScenes.size()) +
-           " uiPtPipelineCreates=" + std::to_string(uiPtPipelineCreates) +
-           " uiPtViewCreates=" + std::to_string(uiPtViewCreates) +
-           " uiPtGeometryBuilds=" + std::to_string(uiPtGeometryBuilds) +
-           " uiPtMaterialUpdates=" + std::to_string(uiPtMaterialUpdates) +
-           " uiPtCompositeCreates=" + std::to_string(uiPtCompositeCreates);
+           " textureBindings=" + std::to_string(overlayTextureBindings_.size());
 }
 
 std::shared_ptr<vk::DescriptorTable> UIModule::createOverlayDescriptorTable() {
@@ -458,25 +470,25 @@ void UIModule::bindOverlayDescriptorTableResources(std::shared_ptr<vk::Descripto
 
     bindImage(overlayDrawColorImageSamplers_[frameIndex], overlayDrawColorImages_[frameIndex],
               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 1, 0);
-    bindImage(diagramDrawColorSamplers_[frameIndex], diagramDrawColorImages_[frameIndex],
+    bindImage(spiderLargeBlurSamplers_[frameIndex], spiderLargeBlurImages_[frameIndex],
               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 2, 0);
-    bindImage(diagramDrawDepthSamplers_[frameIndex], diagramDrawDepthImages_[frameIndex],
-              VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, 0, 3, 0);
     bindImage(spiderSmallBlurSamplers_[frameIndex], spiderSmallBlurImages_[frameIndex],
               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 4, 0);
     bindImage(overlayPostColorImageSamplers_[frameIndex], overlayPostColorImages_[frameIndex],
               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 5, 0);
 
-    auto drawUniformBuffer = Renderer::instance().buffers()->overlayDrawUniformBuffer();
-    const uint32_t drawUniformRange = Renderer::instance().buffers()->overlayDrawUniformDescriptorRange();
+    const auto context = framework_.lock()->contexts().at(frameIndex);
+    auto buffers = Renderer::instance().buffers(context.get());
+    auto drawUniformBuffer = buffers->overlayDrawUniformBuffer(context);
+    const uint32_t drawUniformRange = buffers->overlayDrawUniformDescriptorRange();
     descriptorTable->bindBufferRange(drawUniformBuffer, 1, 0, 0, drawUniformRange);
     mcvr::diagnostics::recordDescriptorBuffer(frameIndex, descriptorTableObject, pipelineLayout, descriptorSetHandle(1),
                                               1, 0, reinterpret_cast<uint64_t>(drawUniformBuffer.get()),
                                               mcvr::diagnostics::handleValue(drawUniformBuffer->vkBuffer()), 0,
                                               drawUniformRange, drawUniformBuffer->size());
 
-    auto postUniformBuffer = Renderer::instance().buffers()->overlayPostUniformBuffer();
-    const uint32_t postUniformRange = Renderer::instance().buffers()->overlayPostUniformDescriptorRange();
+    auto postUniformBuffer = buffers->overlayPostUniformBuffer(context);
+    const uint32_t postUniformRange = buffers->overlayPostUniformDescriptorRange();
     descriptorTable->bindBufferRange(postUniformBuffer, 1, 1, 0, postUniformRange);
     mcvr::diagnostics::recordDescriptorBuffer(frameIndex, descriptorTableObject, pipelineLayout, descriptorSetHandle(1),
                                               1, 1, reinterpret_cast<uint64_t>(postUniformBuffer.get()),
@@ -563,8 +575,7 @@ void UIModule::initOverlayDescriptorTablesAndFrameSamplers() {
     overlayDescriptorTables_.resize(size);
     overlayDescriptorTableDirty_.assign(size, true);
     overlayDrawColorImageSamplers_.resize(size);
-    diagramDrawColorSamplers_.resize(size);
-    diagramDrawDepthSamplers_.resize(size);
+    spiderLargeBlurSamplers_.resize(size);
     overlayPostColorImageSamplers_.resize(size);
     spiderSmallBlurSamplers_.resize(size);
 
@@ -574,11 +585,8 @@ void UIModule::initOverlayDescriptorTablesAndFrameSamplers() {
         overlayDrawColorImageSamplers_[i] =
             vk::Sampler::create(framework->device(), VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_LINEAR,
                                 VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
-        diagramDrawColorSamplers_[i] =
+        spiderLargeBlurSamplers_[i] =
             vk::Sampler::create(framework->device(), VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_LINEAR,
-                                VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
-        diagramDrawDepthSamplers_[i] =
-            vk::Sampler::create(framework->device(), VK_FILTER_NEAREST, VK_SAMPLER_MIPMAP_MODE_NEAREST,
                                 VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
         overlayPostColorImageSamplers_[i] =
             vk::Sampler::create(framework->device(), VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_LINEAR,
@@ -589,27 +597,19 @@ void UIModule::initOverlayDescriptorTablesAndFrameSamplers() {
     }
 }
 
-void UIModule::initDiagramDrawImages() {
+void UIModule::initSpiderLargeBlurImages() {
     auto framework = framework_.lock();
 
     uint32_t size = framework->mainFrameSlotCount();
-    diagramDrawColorImages_.resize(size);
-    diagramDrawDepthImages_.resize(size);
+    spiderLargeBlurImages_.resize(size);
 
     for (uint32_t i = 0; i < size; ++i) {
-        diagramDrawColorImages_[i] = vk::DeviceLocalImage::create(
+        spiderLargeBlurImages_[i] = vk::DeviceLocalImage::create(
             framework->device(), framework->vma(), false, framework->swapchain()->vkExtent().width,
             framework->swapchain()->vkExtent().height, 1, VK_FORMAT_R8G8B8A8_UNORM,
             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
-        diagramDrawDepthImages_[i] = vk::DeviceLocalImage::create(
-            framework->device(), framework->vma(), false, framework->swapchain()->vkExtent().width,
-            framework->swapchain()->vkExtent().height, 1, VK_FORMAT_D32_SFLOAT,
-            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
-
-        overlayDescriptorTables_[i]->bindSamplerImage(diagramDrawColorSamplers_[i], diagramDrawColorImages_[i],
+        overlayDescriptorTables_[i]->bindSamplerImage(spiderLargeBlurSamplers_[i], spiderLargeBlurImages_[i],
                                                       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 2, 0);
-        overlayDescriptorTables_[i]->bindSamplerImage(diagramDrawDepthSamplers_[i], diagramDrawDepthImages_[i],
-                                                      VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, 0, 3, 0);
     }
 }
 
@@ -636,11 +636,7 @@ void UIModule::initOverlayDrawImages() {
             framework->device(), framework->vma(), false, framework->swapchain()->vkExtent().width,
             framework->swapchain()->vkExtent().height, 1, VK_FORMAT_R16G16B16A16_SFLOAT,
             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-                VK_IMAGE_USAGE_STORAGE_BIT
-#ifdef USE_AMD
-                | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
-#endif
-        );
+                VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
         overlayDrawDepthStencilImages_[i] = vk::DeviceLocalImage::create(
             framework->device(), framework->vma(), false, framework->swapchain()->vkExtent().width,
             framework->swapchain()->vkExtent().height, 1, depthFormat,
@@ -761,55 +757,44 @@ void UIModule::initMainDepthPass() {
 
 void UIModule::initOverlayDrawRenderPass() {
     auto framework = framework_.lock();
-
-    overlayDrawRenderPass_ = vk::RenderPassBuilder{}
-                                 .beginAttachmentDescription()
-                                 .defineAttachmentDescription(VkAttachmentDescription{
-                                     // color
-                                     .format = overlayDrawColorImages_[0]->vkFormat(),
-                                     .samples = VK_SAMPLE_COUNT_1_BIT,
-                                     .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
-                                     .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
-                                     .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
-                                     .stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE,
-#ifdef USE_AMD
-                                     .initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                                     .finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-#else
-                                     .initialLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-                                     .finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-#endif
-                                 })
-                                 .defineAttachmentDescription(VkAttachmentDescription{
-                                     // depth
-                                     .format = overlayDrawDepthStencilImages_[0]->vkFormat(),
-                                     .samples = VK_SAMPLE_COUNT_1_BIT,
-                                     .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
-                                     .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
-                                     .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
-                                     .stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE,
-                                     .initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                                     .finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                                 })
-                                 .endAttachmentDescription()
-                                 .beginAttachmentReference()
-                                 .defineAttachmentReference({
-                                     .attachment = 0,
-                                     .layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                                 })
-                                 .defineAttachmentReference({
-                                     .attachment = 1,
-                                     .layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                                 })
-                                 .endAttachmentReference()
-                                 .beginSubpassDescription()
-                                 .defineSubpassDescription({
-                                     .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                     .colorAttachmentIndices = {0},
-                                     .depthStencilAttachmentIndex = 1,
-                                 })
-                                 .endSubpassDescription()
-                                 .build(framework->device());
+    const auto makePass = [&](uint32_t colors) {
+        vk::RenderPassBuilder builder;
+        auto &attachments = builder.beginAttachmentDescription();
+        for (uint32_t i = 0; i < colors; ++i)
+            attachments.defineAttachmentDescription({.format = overlayDrawColorImages_[0]->vkFormat(),
+                                                     .samples = VK_SAMPLE_COUNT_1_BIT,
+                                                     .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+                                                     .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+                                                     .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+                                                     .stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE,
+                                                     .initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                                     .finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL});
+        attachments
+            .defineAttachmentDescription({.format = overlayDrawDepthStencilImages_[0]->vkFormat(),
+                                          .samples = VK_SAMPLE_COUNT_1_BIT,
+                                          .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+                                          .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+                                          .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+                                          .stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE,
+                                          .initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                                          .finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL})
+            .endAttachmentDescription();
+        auto &references = builder.beginAttachmentReference();
+        for (uint32_t i = 0; i < colors; ++i)
+            references.defineAttachmentReference({i, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL});
+        references.defineAttachmentReference({colors, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL})
+            .endAttachmentReference();
+        std::vector<uint32_t> indices(colors);
+        std::iota(indices.begin(), indices.end(), 0u);
+        builder.beginSubpassDescription()
+            .defineSubpassDescription({.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                       .colorAttachmentIndices = indices,
+                                       .depthStencilAttachmentIndex = colors})
+            .endSubpassDescription();
+        return builder.build(framework->device());
+    };
+    overlayDrawRenderPass_ = makePass(1);
+    overlayMrtRenderPass_ = makePass(2);
 }
 
 void UIModule::initOverlayDrawFrameBuffers() {
@@ -826,68 +811,6 @@ void UIModule::initOverlayDrawFrameBuffers() {
                 .defineAttachment(overlayDrawDepthStencilImages_[i], overlayDrawDepthStencilViewIndices_[i])
                 .endAttachment()
                 .build(framework->device(), overlayDrawRenderPass_);
-    }
-}
-
-void UIModule::initDiagramDrawRenderPass() {
-    auto framework = framework_.lock();
-
-    diagramDrawRenderPass_ = vk::RenderPassBuilder{}
-                                 .beginAttachmentDescription()
-                                 .defineAttachmentDescription(VkAttachmentDescription{
-                                     .format = diagramDrawColorImages_[0]->vkFormat(),
-                                     .samples = VK_SAMPLE_COUNT_1_BIT,
-                                     .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
-                                     .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
-                                     .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
-                                     .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
-                                     .initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                                     .finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                                 })
-                                 .defineAttachmentDescription(VkAttachmentDescription{
-                                     .format = diagramDrawDepthImages_[0]->vkFormat(),
-                                     .samples = VK_SAMPLE_COUNT_1_BIT,
-                                     .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
-                                     .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
-                                     .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
-                                     .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
-                                     .initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                                     .finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                                 })
-                                 .endAttachmentDescription()
-                                 .beginAttachmentReference()
-                                 .defineAttachmentReference({
-                                     .attachment = 0,
-                                     .layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                                 })
-                                 .defineAttachmentReference({
-                                     .attachment = 1,
-                                     .layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                                 })
-                                 .endAttachmentReference()
-                                 .beginSubpassDescription()
-                                 .defineSubpassDescription({
-                                     .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                     .colorAttachmentIndices = {0},
-                                     .depthStencilAttachmentIndex = 1,
-                                 })
-                                 .endSubpassDescription()
-                                 .build(framework->device());
-}
-
-void UIModule::initDiagramDrawFrameBuffers() {
-    auto framework = framework_.lock();
-
-    uint32_t size = framework->mainFrameSlotCount();
-    diagramDrawFramebuffers_.resize(size);
-
-    for (uint32_t i = 0; i < size; ++i) {
-        diagramDrawFramebuffers_[i] = vk::FramebufferBuilder{}
-                                          .beginAttachment()
-                                          .defineAttachment(diagramDrawColorImages_[i])
-                                          .defineAttachment(diagramDrawDepthImages_[i])
-                                          .endAttachment()
-                                          .build(framework->device(), diagramDrawRenderPass_);
     }
 }
 
@@ -956,7 +879,7 @@ void UIModule::initOverlayPostRenderPass() {
     };
     overlayPostRenderPass_ = makePass(overlayPostColorImages_.front()->vkFormat());
     // The spider effect can reuse the eight-bit diagram target.
-    overlayPostUnormRenderPass_ = makePass(diagramDrawColorImages_.front()->vkFormat());
+    overlayPostUnormRenderPass_ = makePass(spiderLargeBlurImages_.front()->vkFormat());
 }
 
 void UIModule::initOverlayPostFrameBuffers() {
@@ -982,7 +905,7 @@ void UIModule::initSpiderBlurFrameBuffers() {
     for (uint32_t i = 0; i < size; ++i) {
         spiderLargeBlurFramebuffers_[i] = vk::FramebufferBuilder{}
                                               .beginAttachment()
-                                              .defineAttachment(diagramDrawColorImages_[i])
+                                              .defineAttachment(spiderLargeBlurImages_[i])
                                               .endAttachment()
                                               .build(framework->device(), overlayPostUnormRenderPass_);
         spiderSmallBlurFramebuffers_[i] = vk::FramebufferBuilder{}
@@ -1000,11 +923,7 @@ void UIModule::initOverlayPostPipelineTypes() {
         .fragmentShaderFile = (shaderPath / "overlay/post/blur_frag.spv").string(),
         .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
     };
-    overlayPostPipelineInfos_[DIAGRAM] = {
-        .vertexShaderFile = (shaderPath / "overlay/post/diagram_vert.spv").string(),
-        .fragmentShaderFile = (shaderPath / "overlay/post/diagram_frag.spv").string(),
-        .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
-    };
+
     overlayPostPipelineInfos_[CREEPER] = {
         .vertexShaderFile = (shaderPath / "overlay/post/entity_effect_vert.spv").string(),
         .fragmentShaderFile = (shaderPath / "overlay/post/creeper_frag.spv").string(),
@@ -1085,44 +1004,6 @@ void UIModule::initOverlayPostPipelines() {
             }
 #endif
         }
-
-        if (type != DIAGRAM) continue;
-        overlayPostPipelines_[type] =
-            vk::GraphicsPipelineBuilder{}
-                .defineRenderPass(overlayPostRenderPass_, 0)
-                .beginShaderStage()
-                .defineShaderStage(overlayPostPipelineShaders_[type].vertexShader, VK_SHADER_STAGE_VERTEX_BIT)
-                .defineShaderStage(overlayPostPipelineShaders_[type].fragmentShader, VK_SHADER_STAGE_FRAGMENT_BIT)
-                .endShaderStage()
-                .defineVertexInputState<void>()
-                .defineViewportScissorState({
-                    .viewport =
-                        {
-                            .x = 0,
-                            .y = 0,
-                            .width = static_cast<float>(framework->swapchain()->vkExtent().width),
-                            .height = static_cast<float>(framework->swapchain()->vkExtent().height),
-                            .minDepth = 0.0,
-                            .maxDepth = 1.0,
-                        },
-                    .scissor =
-                        {
-                            .offset = {.x = 0, .y = 0},
-                            .extent = framework->swapchain()->vkExtent(),
-                        },
-                })
-                .defineDepthStencilState({
-                    .depthTestEnable = VK_TRUE,
-                    .depthWriteEnable = VK_TRUE,
-                    .depthCompareOp = VK_COMPARE_OP_LESS,
-                    .depthBoundsTestEnable = VK_FALSE,
-                    .stencilTestEnable = VK_FALSE,
-                })
-                .beginColorBlendAttachmentState()
-                .defineDefaultColorBlendAttachmentState() // color
-                .endColorBlendAttachmentState()
-                .definePipelineLayout(overlayDescriptorTables_[0])
-                .build(framework->device());
     }
 }
 
@@ -1144,10 +1025,7 @@ UIModuleContext::UIModuleContext(std::shared_ptr<FrameworkContext> context, std:
       overlayPostFramebuffer(uiModule->overlayPostFramebuffers_[context->frameIndex]),
       spiderLargeBlurFramebuffer(uiModule->spiderLargeBlurFramebuffers_[context->frameIndex]),
       spiderSmallBlurFramebuffer(uiModule->spiderSmallBlurFramebuffers_[context->frameIndex]),
-      diagramDrawColorImage(uiModule->diagramDrawColorImages_[context->frameIndex]),
-      diagramDrawDepthImage(uiModule->diagramDrawDepthImages_[context->frameIndex]),
-      diagramDrawFramebuffer(uiModule->diagramDrawFramebuffers_[context->frameIndex]) {
-    diagramStateSaved = false;
+      spiderLargeBlurImage(uiModule->spiderLargeBlurImages_[context->frameIndex]) {
     overlayScissorEnabled = VK_FALSE;
     overlayScissor = {
         .offset = {0, 0},
@@ -1889,7 +1767,6 @@ void UIModuleContext::switchOverlayDraw() {
     if (!framework->isRunning()) return;
     if (switchFramebufferDraw()) return;
     if (overlayMode == FRAMEBUFFER_DRAW) endFramebufferDraw();
-    if (overlayMode == DIAGRAM_DRAW) return;
 
     auto mainQueueIndex = context->physicalDevice->mainQueueIndex();
 
@@ -1907,11 +1784,7 @@ void UIModuleContext::switchOverlayDraw() {
                      .dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                      .dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
                      .oldLayout = overlayDrawColorImage->imageLayout(),
-#ifdef USE_AMD
                      .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-#else
-                     .newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-#endif
                      .srcQueueFamilyIndex = mainQueueIndex,
                      .dstQueueFamilyIndex = mainQueueIndex,
                      .image = overlayDrawColorImage,
@@ -1933,16 +1806,12 @@ void UIModuleContext::switchOverlayDraw() {
                      .image = overlayDrawDepthStencilImage,
                      .subresourceRange = overlayDrawDepthStencilImage->fullSubresourceRange(),
                  }});
-#ifdef USE_AMD
         overlayDrawColorImage->imageLayout() = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-#else
-        overlayDrawColorImage->imageLayout() = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-#endif
         overlayDrawDepthStencilImage->imageLayout() = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
 
         context->recordingOverlayCommands()->beginRenderPass({
-            .renderPass = module->overlayDrawRenderPass_,
-            .framebuffer = overlayDrawFramebuffer,
+            .renderPass = context->hasHudlessTarget ? module->overlayMrtRenderPass_ : module->overlayDrawRenderPass_,
+            .framebuffer = context->hasHudlessTarget ? overlayMrtFramebuffer : overlayDrawFramebuffer,
             .renderAreaExtent = {overlayDrawColorImage->width(), overlayDrawColorImage->height()},
             .clearValues = {{.color = {0.1f, 0.1f, 0.1f, 1.0f}}, {.depthStencil = {.depth = 1.0f}}},
         });
@@ -1953,122 +1822,6 @@ void UIModuleContext::switchOverlayDraw() {
     }
 
     overlayMode = DRAW;
-}
-
-void UIModuleContext::beginDiagram(int x, int y, int width, int height) {
-    auto context = frameworkContext.lock();
-    auto framework = context->framework.lock();
-    auto module = uiModule.lock();
-
-    if (!framework->isRunning() || width <= 0 || height <= 0) return;
-
-    if (overlayMode == DRAW) {
-        context->recordingOverlayCommands()->endRenderPass();
-#ifdef USE_AMD
-        overlayDrawColorImage->imageLayout() = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-#else
-        overlayDrawColorImage->imageLayout() = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-#endif
-        overlayDrawDepthStencilImage->imageLayout() = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-    } else if (overlayMode == POST) {
-        context->recordingOverlayCommands()->endRenderPass();
-        overlayPostColorImage->imageLayout() = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    } else if (overlayMode == DIAGRAM_DRAW) {
-        context->recordingOverlayCommands()->endRenderPass();
-        diagramDrawColorImage->imageLayout() = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-        diagramDrawDepthImage->imageLayout() = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-    }
-    overlayMode = NONE;
-
-    auto mainQueueIndex = context->physicalDevice->mainQueueIndex();
-    context->recordingOverlayCommands()->barriersBufferImage(
-        {},
-        {{
-             .srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-             .srcAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-             .dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-             .dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-             .oldLayout = diagramDrawColorImage->imageLayout(),
-             .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-             .srcQueueFamilyIndex = mainQueueIndex,
-             .dstQueueFamilyIndex = mainQueueIndex,
-             .image = diagramDrawColorImage,
-             .subresourceRange = vk::wholeColorSubresourceRange,
-         },
-         {
-             .srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
-             .srcAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-             .dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT,
-             .dstAccessMask =
-                 VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-             .oldLayout = diagramDrawDepthImage->imageLayout(),
-             .newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-             .srcQueueFamilyIndex = mainQueueIndex,
-             .dstQueueFamilyIndex = mainQueueIndex,
-             .image = diagramDrawDepthImage,
-             .subresourceRange = vk::wholeDepthSubresourceRange,
-         }});
-    diagramDrawColorImage->imageLayout() = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    diagramDrawDepthImage->imageLayout() = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-
-    context->recordingOverlayCommands()->beginRenderPass({
-        .renderPass = module->diagramDrawRenderPass_,
-        .framebuffer = diagramDrawFramebuffer,
-        .renderAreaExtent = {diagramDrawColorImage->width(), diagramDrawColorImage->height()},
-        .clearValues = {{.color = {0.0f, 0.0f, 0.0f, 0.0f}}, {.depthStencil = {.depth = 1.0f}}},
-    });
-
-    VkClearAttachment attachments[2]{};
-    attachments[0].aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    attachments[0].colorAttachment = 0;
-    attachments[0].clearValue.color = {{0.0f, 0.0f, 0.0f, 0.0f}};
-    attachments[1].aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
-    attachments[1].clearValue.depthStencil = {.depth = 1.0f, .stencil = 0};
-    VkClearRect clearRect{};
-    clearRect.rect.offset = {0, 0};
-    clearRect.rect.extent = framework->swapchain()->vkExtent();
-    clearRect.baseArrayLayer = 0;
-    clearRect.layerCount = 1;
-    vkCmdClearAttachments(context->recordingOverlayCommands()->vkCommandBuffer(), 2, attachments, 1, &clearRect);
-
-    if (!diagramStateSaved) {
-        diagramStateSaved = true;
-        savedOverlayScissorEnabled = overlayScissorEnabled;
-        savedOverlayScissor = overlayScissor;
-        savedOverlayScissorGl = overlayScissorGl;
-        savedOverlayViewport = overlayViewport;
-        savedOverlayViewportGl = overlayViewportGl;
-        savedOverlayDepthTestEnable = overlayDepthTestEnable;
-        savedOverlayDepthWriteEnable = overlayDepthWriteEnable;
-        savedOverlayDepthCompareOp = overlayDepthCompareOp;
-    }
-
-    VkExtent2D extent = framework->swapchain()->vkExtent();
-    int clampedX = std::clamp(x, 0, static_cast<int>(extent.width));
-    int clampedY = std::clamp(y, 0, static_cast<int>(extent.height));
-    int clampedWidth = std::clamp(width, 0, static_cast<int>(extent.width) - clampedX);
-    int clampedHeight = std::clamp(height, 0, static_cast<int>(extent.height) - clampedY);
-    overlayViewportGl = {clampedX, static_cast<int>(extent.height) - clampedY - clampedHeight, clampedWidth,
-                         clampedHeight};
-    publishQueryState();
-    overlayViewport = {
-        .x = static_cast<float>(clampedX),
-        .y = static_cast<float>(clampedY),
-        .width = static_cast<float>(clampedWidth),
-        .height = static_cast<float>(clampedHeight),
-        .minDepth = 0.0f,
-        .maxDepth = 1.0f,
-    };
-    overlayScissorEnabled = true;
-    overlayScissor = {
-        .offset = {clampedX, clampedY},
-        .extent = {static_cast<uint32_t>(clampedWidth), static_cast<uint32_t>(clampedHeight)},
-    };
-    overlayDepthTestEnable = true;
-    overlayDepthWriteEnable = true;
-    overlayDepthCompareOp = VK_COMPARE_OP_LESS;
-    overlayMode = DIAGRAM_DRAW;
-    syncToCommandBuffer();
 }
 
 void UIModuleContext::switchOverlayPost() {
@@ -2083,12 +1836,8 @@ void UIModuleContext::switchOverlayPost() {
 
     if (overlayMode == DRAW) {
         context->recordingOverlayCommands()->endRenderPass();
-#ifdef USE_AMD
         overlayDrawColorImage->imageLayout() = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 
-#else
-        overlayDrawColorImage->imageLayout() = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-#endif
         overlayDrawDepthStencilImage->imageLayout() = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
     }
 
@@ -2221,6 +1970,10 @@ std::shared_ptr<vk::DynamicGraphicsPipeline> UIModuleContext::prepareRasterDraw(
     const auto composition = mcvr::ui::drawComposition(overlayMode == FRAMEBUFFER_DRAW, overlayBlendEnabled,
                                                        overlayColorLogicOpEnable, overlayColorBlendEquation);
     if (composition == mcvr::ui::DrawComposition::OtherBackground) ++context->fgBackgroundDependentDraws;
+    if (overlayMode == DRAW && context->hasHudlessTarget &&
+        mcvr::ui::hudlessBlend(context->fgGuiRole, composition, overlayColorBlendEquation, overlayColorWriteMask)
+            .background)
+        ++context->fgAffineBackgroundDraws;
     if (overlayMode == DRAW) {
         if (context->fgGuiRole == mcvr::ui::GuiRole::WorldReplacement) context->fgGui.backgroundReplaced = true;
         if (composition == mcvr::ui::DrawComposition::OtherBackground ||
@@ -2229,9 +1982,9 @@ std::shared_ptr<vk::DynamicGraphicsPipeline> UIModuleContext::prepareRasterDraw(
              composition != mcvr::ui::DrawComposition::BackgroundModulation))
             context->fgGui.unsupportedComposition = true;
     }
-    prepareBackgroundModulation();
-    auto graphicsPipeline = overlayMode == FRAMEBUFFER_DRAW ? framebufferPipeline(shaderId) :
-                                                              module->overlayDrawShaderInfo(shaderId).pipeline;
+    auto graphicsPipeline = overlayMode == FRAMEBUFFER_DRAW ?
+                                framebufferPipeline(shaderId) :
+                                module->overlayDrawPipeline(shaderId, context->hasHudlessTarget);
     auto command = context->recordingOverlayCommands()->vkCommandBuffer();
     vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, graphicsPipeline->vkPipeline());
     syncColorAttachments();
@@ -2316,118 +2069,24 @@ void UIModuleContext::drawIndexed(std::shared_ptr<vk::DeviceLocalBuffer> vertexB
     } else {
         recordAndDraw(indexBuffer, indexCount, 0);
     }
-    mirrorBackgroundModulation([&] {
-        drawIndexed(vertexBuffer, indexBuffer, patchIndexBuffer, shaderId, uniformOffset, indexCount, patchIndexCount,
-                    indexType);
-    });
 }
 
-void UIModuleContext::prepareBackgroundModulation() {
-    if (mirroringBackgroundModulation) return;
-    backgroundModulationPrepared = false;
-    auto context = frameworkContext.lock();
-    const auto composition =
-        mcvr::ui::drawComposition(false, overlayBlendEnabled, overlayColorLogicOpEnable, overlayColorBlendEquation);
-    if (overlayMode != DRAW || (composition != mcvr::ui::DrawComposition::BackgroundModulation &&
-                                !(context->fgGuiRole == mcvr::ui::GuiRole::BackgroundEffect &&
-                                  composition == mcvr::ui::DrawComposition::SourceOver)))
-        return;
-    auto framework = context->framework.lock();
-    if (!framework->frameGenerationHudless(*context)) return;
-    end();
-    auto depth = overlayDrawDepthStencilImage;
-    const auto range = vk::formatSubresourceRange(depth->vkFormat(), 1, 1, 1);
-    if (!hudlessModulationDepth) {
-        hudlessModulationDepth = vk::DeviceLocalImage::create(
-            framework->device(), framework->vma(), false, depth->width(), depth->height(), 1, depth->vkFormat(),
-            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
-        if (range.aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) {
-            VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-            view.image = hudlessModulationDepth->vkImage();
-            view.viewType = VK_IMAGE_VIEW_TYPE_2D;
-            view.format = depth->vkFormat();
-            view.subresourceRange = range;
-            hudlessModulationDepth->addImageView(view);
-            hudlessModulationDepthView = 1;
-        }
-    }
-    auto cmd = context->recordingOverlayCommands();
-    const auto transition = [&](const auto &image, VkImageLayout layout) {
-        cmd->barriersBufferImage({}, {{.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                                       .srcAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-                                       .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                                       .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-                                       .oldLayout = image->imageLayout(),
-                                       .newLayout = layout,
-                                       .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                                       .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                                       .image = image,
-                                       .subresourceRange = range}});
-        image->imageLayout() = layout;
-    };
-    transition(depth, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-    transition(hudlessModulationDepth, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-    for (auto aspect : {VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_ASPECT_STENCIL_BIT}) {
-        if (!(range.aspectMask & aspect)) continue;
-        VkImageCopy copy{};
-        copy.srcSubresource = {static_cast<VkImageAspectFlags>(aspect), 0, 0, 1};
-        copy.dstSubresource = copy.srcSubresource;
-        copy.extent = {depth->width(), depth->height(), 1};
-        vkCmdCopyImage(cmd->vkCommandBuffer(), depth->vkImage(), depth->imageLayout(),
-                       hudlessModulationDepth->vkImage(), hudlessModulationDepth->imageLayout(), 1, &copy);
-    }
-    transition(depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
-    transition(hudlessModulationDepth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
-    backgroundModulationPrepared = true;
-    switchOverlayDraw();
-}
-
-void UIModuleContext::mirrorBackgroundModulation(const std::function<void()> &draw) {
-    // For an affine background effect T(D)=b+m*D, replay T(H) and keep A:
-    // T(U+(1-A)*H) = (m*U+b*A) + (1-A)*T(H).
-    // Background attenuation (e.g. vignette) is postprocessing on both inputs.
-    // Inversion instead stays in resolved, covered UI. RGB draw order is unchanged.
-    if (mirroringBackgroundModulation || !backgroundModulationPrepared) return;
-    backgroundModulationPrepared = false;
+void UIModuleContext::ensureHudlessTarget() {
     auto context = frameworkContext.lock();
     auto framework = context->framework.lock();
-    auto image = framework->frameGenerationHudless(*context);
-    if (!image) return;
-    ++context->fgAffineBackgroundDraws;
-    auto module = uiModule.lock();
-    if (hudlessModulationImage != image) {
-        framework->frameResourceRetainer().retain(hudlessModulationFramebuffer);
-        hudlessModulationImage = image;
-        hudlessModulationFramebuffer = vk::FramebufferBuilder{}
-                                           .beginAttachment()
-                                           .defineAttachment(image)
-                                           .defineAttachment(hudlessModulationDepth, hudlessModulationDepthView)
-                                           .endAttachment()
-                                           .build(framework->device(), module->overlayDrawRenderPass_);
-    }
-    end();
-    auto originalImage = overlayDrawColorImage;
-    auto originalFramebuffer = overlayDrawFramebuffer;
-    auto originalDepth = overlayDrawDepthStencilImage;
-    overlayDrawColorImage = image;
-    overlayDrawDepthStencilImage = hudlessModulationDepth;
-    overlayDrawFramebuffer = hudlessModulationFramebuffer;
-    mirroringBackgroundModulation = true;
-    try {
-        draw();
-        end();
-    } catch (...) {
-        overlayDrawColorImage = originalImage;
-        overlayDrawFramebuffer = originalFramebuffer;
-        overlayDrawDepthStencilImage = originalDepth;
-        mirroringBackgroundModulation = false;
-        throw;
-    }
-    overlayDrawColorImage = originalImage;
-    overlayDrawFramebuffer = originalFramebuffer;
-    overlayDrawDepthStencilImage = originalDepth;
-    mirroringBackgroundModulation = false;
-    framework->frameResourceRetainer().retain(hudlessModulationFramebuffer);
+    if (!framework->needsHudlessTarget() || hudlessColorImage) return;
+    hudlessColorImage = vk::DeviceLocalImage::create(
+        framework->device(), framework->vma(), false, overlayDrawColorImage->width(), overlayDrawColorImage->height(),
+        1, overlayDrawColorImage->vkFormat(),
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+            VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    overlayMrtFramebuffer = vk::FramebufferBuilder{}
+                                .beginAttachment()
+                                .defineAttachment(overlayDrawColorImage)
+                                .defineAttachment(hudlessColorImage)
+                                .defineAttachment(overlayDrawDepthStencilImage, overlayDrawDepthStencilViewIndex)
+                                .endAttachment()
+                                .build(framework->device(), uiModule.lock()->overlayMrtRenderPass_);
 }
 
 void UIModuleContext::drawCustomVertexArray(const std::vector<CustomVertexBufferBinding> &vertexBuffers,
@@ -2466,10 +2125,6 @@ void UIModuleContext::drawCustomVertexArray(const std::vector<CustomVertexBuffer
     } else if (indexCount != 0 && instanceCount != 0) {
         vkCmdDrawIndexed(command, indexCount, instanceCount, 0, 0, 0);
     }
-    mirrorBackgroundModulation([&] {
-        drawCustomVertexArray(vertexBuffers, indexBuffer, indirectBuffer, shaderId, uniformOffset, indexCount,
-                              instanceCount, indexType, indirectOffset, indirectDrawCount, indirectStride);
-    });
 }
 
 
@@ -2520,18 +2175,9 @@ void UIModuleContext::end() {
 
     if (overlayMode == DRAW) {
         context->recordingOverlayCommands()->endRenderPass();
-#ifdef USE_AMD
         overlayDrawColorImage->imageLayout() = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-#else
-        overlayDrawColorImage->imageLayout() = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-#endif
         overlayDrawDepthStencilImage->imageLayout() = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
         captureMainAliases();
-    } else if (overlayMode == DIAGRAM_DRAW) {
-        context->recordingOverlayCommands()->endRenderPass();
-        diagramDrawColorImage->imageLayout() = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-        diagramDrawDepthImage->imageLayout() = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-        diagramStateSaved = false;
     } else if (overlayMode == POST) {
         context->recordingOverlayCommands()->endRenderPass();
 
@@ -2543,21 +2189,13 @@ void UIModuleContext::end() {
                     .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
                     .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
                     .oldLayout = overlayDrawColorImage->imageLayout(),
-#ifdef USE_AMD
                     .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-#else
-                    .newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-#endif
                     .srcQueueFamilyIndex = mainQueueIndex,
                     .dstQueueFamilyIndex = mainQueueIndex,
                     .image = overlayDrawColorImage,
                     .subresourceRange = vk::wholeColorSubresourceRange,
                 }});
-#ifdef USE_AMD
         overlayDrawColorImage->imageLayout() = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-#else
-        overlayDrawColorImage->imageLayout() = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-#endif
     }
 
     overlayMode = NONE;

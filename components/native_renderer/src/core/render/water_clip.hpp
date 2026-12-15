@@ -1,4 +1,5 @@
 #pragma once
+#include "common/render_abi.hpp"
 #include <glm/glm.hpp>
 #include <algorithm>
 #include <bit>
@@ -9,6 +10,21 @@
 #include <vector>
 
 namespace mcvr::water {
+// The source batches control geometry independently, so its removal must not
+// disturb visible model order or discard a surface bundled with a bad mask.
+template <typename Entry, typename Publish>
+void extractControls(std::vector<Entry> &pending, Publish publish) {
+    std::erase_if(pending, [&](const auto &entry) {
+        if (entry->rayTracingFlag != abi::QUERY_BOAT_WATER_MASK) return false;
+        if (entry->prebuiltBLAS >= 0 || entry->geometryTypes.empty() ||
+            std::ranges::any_of(entry->geometryTypes,
+                                [](auto kind) { return uint32_t(kind) != abi::GEOMETRY_BOAT_WATER_MASK; }))
+            throw std::invalid_argument("Water control volume must contain only source masks");
+        publish(*entry);
+        return true;
+    });
+}
+
 // The source adapter extends its depth cap to the actual hull floor before
 // submitting this finite control volume. It is never a world surface.
 inline std::vector<glm::vec4> clipPlanes(std::span<const glm::vec3> positions, std::span<const uint32_t> indices) {

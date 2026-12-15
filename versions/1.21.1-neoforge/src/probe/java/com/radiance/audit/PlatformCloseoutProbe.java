@@ -14,12 +14,11 @@ import net.neoforged.neoforge.client.event.RenderGuiEvent;
 import net.neoforged.neoforge.common.NeoForge;
 import org.lwjgl.system.MemoryUtil;
 
-/** Actual native graph, resource and reload consumers; runs after the pose sample, never in it. */
+/** Actual built-in graph, resource and reload consumers. */
 public final class PlatformCloseoutProbe {
     private static final boolean ENABLED = Boolean.getBoolean("radiance.audit.platformCloseout");
     private static final Path OUT = Path.of(System.getProperty("validation.result", "."));
     private static final java.util.Map<String, Object> results = new LinkedHashMap<>();
-    private static ScreenEffects.SpirvProgram custom;
     private static java.util.concurrent.CompletableFuture<Void> reload;
     private static int stage, rendered, draws, reference;
     private static boolean active, done;
@@ -37,12 +36,6 @@ public final class PlatformCloseoutProbe {
                 active = true;
                 resourceContract();
                 results.put("sources", com.radiance.api.render.RenderPlatform.integrations());
-                custom =
-                        new ScreenEffects.SpirvProgram(
-                                "probe:invert",
-                                Files.readAllBytes(
-                                        Path.of(System.getProperty("radiance.audit.screenSpirv"))),
-                                1);
                 stage = 1;
             }
             if (stage == 4) {
@@ -57,8 +50,7 @@ public final class PlatformCloseoutProbe {
                     image.writeToFile(OUT.resolve("effect-" + stage + ".png"));
                     if (stage == 1) reference = pixel;
                     if ((stage == 2 || stage == 5) && pixel != reference)
-                        throw new AssertionError(
-                                "Registered program differs from the original invert shader");
+                        throw new AssertionError("Built-in graph changed across reload");
                     if (stage == 3) {
                         for (int n = 0; n < 3; n++) {
                             int expected = Math.round(204f - .6f * ((reference >>> (n * 8)) & 255));
@@ -76,7 +68,6 @@ public final class PlatformCloseoutProbe {
                     stage = 4;
                     reload = mc.reloadResourcePacks();
                 } else if (stage == 7) {
-                    custom.close();
                     done = true;
                     results.put("normalReload", true);
                     results.put(
@@ -114,7 +105,7 @@ public final class PlatformCloseoutProbe {
             draws++;
             return;
         }
-        ScreenEffects.Kernel program = stage == 1 ? ScreenEffects.Program.INVERT : custom;
+        ScreenEffects.Program program = ScreenEffects.Program.INVERT;
         var sizes =
                 stage == 3
                         ? List.of(new ScreenEffects.Size(2, 2), ScreenEffects.Size.full())

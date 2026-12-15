@@ -3,8 +3,8 @@ package com.radiance.audit.mixin;
 import com.radiance.api.render.LocalModelBatch;
 import com.radiance.api.render.PersistentInstances;
 import com.radiance.api.render.RenderSpace;
-import com.radiance.client.texture.TextureTasks;
 import com.radiance.render.contract.DrawStateSnapshot;
+import com.radiance.render.contract.TextureHandle;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
@@ -30,14 +30,14 @@ public abstract class PersistentSelectionRegressionMixin {
 
     @Inject(
             method =
-                    "selectUnchanged(JLjava/lang/Object;JILcom/radiance/client/texture/TextureTasks$Owner;IDDDILorg/joml/Matrix4fc;Ljava/lang/String;Lcom/radiance/render/contract/DrawStateSnapshot;Lcom/radiance/api/render/RenderSpace;Lcom/radiance/api/render/LocalSurface;I)Z",
+                    "selectUnchanged(JLjava/lang/Object;JILcom/radiance/render/contract/TextureHandle;IDDDILorg/joml/Matrix4fc;Ljava/lang/String;Lcom/radiance/render/contract/DrawStateSnapshot;Lcom/radiance/api/render/RenderSpace;Lcom/radiance/api/render/LocalSurface;I)Z",
             at = @At("RETURN"))
     private void radianceAudit$retireSelected(
             long id,
             Object owner,
             long model,
             int type,
-            TextureTasks.Owner texture,
+            TextureHandle texture,
             int vertices,
             double x,
             double y,

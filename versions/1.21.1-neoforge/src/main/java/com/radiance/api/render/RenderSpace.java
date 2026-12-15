@@ -29,15 +29,29 @@ public final class RenderSpace implements AutoCloseable {
             composedVersion;
     private volatile boolean published, closed;
     private long publishedRevision;
-    private int lightScene;
-    private float lightSky;
-    private Matrix4d lightMatrix;
     private final float[] sectionColourPlane = new float[4], sectionColourTarget = new float[4];
     private long sectionColourRevision, publishedSectionColourRevision;
-    private PoseEndpoint motionBefore, motionAfter;
-    private double motionStart, motionEnd, sampleTime;
-    private long motionRevision, publishedMotionRevision;
-    private double publishedSampleTime = Double.NaN;
+
+    /** The host already applied the current entity pose. Name tags have their own basis. */
+    public static boolean entityPoseApplied() {
+        return com.radiance.client.proxy.world.EntityProxy.isSuppressingHostDispatcherRotation();
+    }
+
+    /** Collect local renderers against this space's current transform, also for a single model. */
+    public void blockEntities(
+            Collection<net.minecraft.world.level.block.entity.BlockEntity> members,
+            net.minecraft.client.renderer.blockentity.BlockEntityRenderDispatcher dispatcher,
+            float partialTick,
+            Vector3dc origin,
+            int identitySalt,
+            com.radiance.render.contract.LineContract.SourceKey lineSource,
+            it.unimi.dsi.fastutil.longs.Long2ObjectMap<
+                            SortedSet<net.minecraft.server.level.BlockDestructionProgress>>
+                    breaking) {
+        if (closed) throw new IllegalStateException("Render space closed");
+        com.radiance.client.proxy.world.EntityProxy.queueSpatialBlockEntities(
+                members, dispatcher, partialTick, this, origin, identitySalt, lineSource, breaking);
+    }
 
     public RenderSpace() {
         this(null);
@@ -56,45 +70,11 @@ public final class RenderSpace implements AutoCloseable {
 
     public synchronized void pose(Matrix4dc matrix, Matrix3fc normalMatrix) {
         live();
-        if (motionBefore == null && local.equals(matrix) && normal.equals(normalMatrix)) return;
+        if (local.equals(matrix) && normal.equals(normalMatrix)) return;
         if (!matrix.isFinite() || !normalMatrix.isFinite())
             throw new IllegalArgumentException("Non-finite scene space pose");
         local.set(matrix);
         normal.set(normalMatrix);
-        motionBefore = motionAfter = null;
-        revision = VERSIONS.incrementAndGet();
-        DIRTY.add(this);
-    }
-
-    /**
-     * Explicit source time; endpoints never cause implicit interpolation of an arbitrary matrix.
-     */
-    public synchronized void motion(
-            PoseEndpoint before, PoseEndpoint after, double start, double end, double time) {
-        live();
-        var sampled = before.interpolate(after, start, end, time);
-        var sampledNormal = sampledNormal(sampled);
-        motionBefore = before;
-        motionAfter = after;
-        motionStart = start;
-        motionEnd = end;
-        sampleTime = time;
-        local.set(sampled);
-        normal.set(sampledNormal);
-        motionRevision = revision = VERSIONS.incrementAndGet();
-        DIRTY.add(this);
-    }
-
-    public synchronized void sample(double time) {
-        live();
-        if (motionBefore == null)
-            throw new IllegalStateException("Scene space has no source motion");
-        if (sampleTime == time) return;
-        var sampled = motionBefore.interpolate(motionAfter, motionStart, motionEnd, time);
-        var sampledNormal = sampledNormal(sampled);
-        sampleTime = time;
-        local.set(sampled);
-        normal.set(sampledNormal);
         revision = VERSIONS.incrementAndGet();
         DIRTY.add(this);
     }
@@ -106,52 +86,12 @@ public final class RenderSpace implements AutoCloseable {
         return identity;
     }
 
-    private static Matrix3f sampledNormal(Matrix4dc matrix) {
-        var n = new Matrix3d(matrix).invert().transpose();
-        var result =
-                new Matrix3f()
-                        .set(
-                                (float) n.m00(),
-                                (float) n.m01(),
-                                (float) n.m02(),
-                                (float) n.m10(),
-                                (float) n.m11(),
-                                (float) n.m12(),
-                                (float) n.m20(),
-                                (float) n.m21(),
-                                (float) n.m22());
-        if (!result.isFinite())
-            throw new IllegalArgumentException(
-                    "Source interpolation produced an invalid normal pose");
-        return result;
-    }
-
     private void publish() {
         long parentId = parent == null ? 0 : parent.handle();
-        if (motionBefore == null) {
-            SpaceSceneNative.put(
-                    identity, parentId, local.get(new double[16]), normal.get(new float[9]));
-            publishedMotionRevision = 0;
-        } else if (!published || publishedMotionRevision != motionRevision) {
-            SpaceSceneNative.motion(
-                    identity,
-                    parentId,
-                    motionBefore.packet(),
-                    motionAfter.packet(),
-                    motionStart,
-                    motionEnd,
-                    sampleTime);
-            publishedMotionRevision = motionRevision;
-            publishedSampleTime = sampleTime;
-        } else if (publishedSampleTime != sampleTime) {
-            SpaceSceneNative.sample(identity, sampleTime);
-            publishedSampleTime = sampleTime;
-        }
+        SpaceSceneNative.put(
+                identity, parentId, local.get(new double[16]), normal.get(new float[9]));
         published = true;
         publishedRevision = revision;
-        if (lightMatrix != null)
-            SpaceSceneNative.lighting(
-                    identity, lightScene, lightSky, lightMatrix.get(new double[16]));
         if (sectionColourRevision != publishedSectionColourRevision) {
             SpaceSceneNative.sectionColour(identity, sectionColourPlane, sectionColourTarget);
             publishedSectionColourRevision = sectionColourRevision;
@@ -188,21 +128,6 @@ public final class RenderSpace implements AutoCloseable {
         Arrays.fill(sectionColourTarget, 0);
         revision = VERSIONS.incrementAndGet();
         sectionColourRevision = revision;
-        DIRTY.add(this);
-    }
-
-    public synchronized void lighting(int scene, float sky, Matrix4fc matrix) {
-        live();
-        if (scene < -1 || !Float.isFinite(sky) || sky < 0 || sky > 1 || !matrix.isFinite())
-            throw new IllegalArgumentException("Invalid scene space lighting");
-        if (lightMatrix != null
-                && lightScene == scene
-                && lightSky == sky
-                && lightMatrix.equals(new Matrix4d(matrix))) return;
-        lightScene = scene;
-        lightSky = sky;
-        lightMatrix = new Matrix4d(matrix);
-        revision = VERSIONS.incrementAndGet();
         DIRTY.add(this);
     }
 
@@ -342,8 +267,6 @@ public final class RenderSpace implements AutoCloseable {
                     if (!result.space.closed) {
                         result.space.publishedRevision =
                                 java.lang.Math.max(result.space.publishedRevision, result.revision);
-                        if (result.space.revision == result.revision)
-                            result.space.publishedMotionRevision = 0;
                     }
                 }
             }
@@ -354,9 +277,7 @@ public final class RenderSpace implements AutoCloseable {
     }
 
     private boolean needsSynchronousPosePublication() {
-        return motionBefore != null
-                || lightMatrix != null
-                || sectionColourRevision != publishedSectionColourRevision;
+        return sectionColourRevision != publishedSectionColourRevision;
     }
 
     private record PosePublication(RenderSpace space, long revision) {}

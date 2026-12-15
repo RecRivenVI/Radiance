@@ -25,11 +25,11 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
-import java.util.concurrent.PriorityBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 import net.minecraft.client.Camera;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.RenderType;
@@ -58,6 +58,7 @@ import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
 
 public class ChunkProxy {
+    private static final SectionRelocations sectionRelocations = new SectionRelocations();
 
     private static final org.slf4j.Logger LOG = com.mojang.logging.LogUtils.getLogger();
 
@@ -75,7 +76,8 @@ public class ChunkProxy {
                     return false;
                 }
             };
-    private static final Map<Integer, ChunkBuildState> chunkBuildStates = new ConcurrentHashMap<>();
+    private static volatile AtomicReferenceArray<ChunkBuildState> chunkBuildStates =
+            new AtomicReferenceArray<>(0);
     private static final SectionBuildQueue<BuildRequest> rebuildQueue =
             new SectionBuildQueue<>(
                     BuildRequest::index,
@@ -83,8 +85,6 @@ public class ChunkProxy {
                     request -> request.state().primary ? 0 : request.state().renderSpace.handle(),
                     request -> request.distanceSquared().ring(),
                     request -> !request.interactive());
-    private static final PriorityBlockingQueue<ColumnRequest> columnQueue =
-            new PriorityBlockingQueue<>();
     private static final SectionBuildQueue<ColumnRequest> sectionColumnQueue =
             new SectionBuildQueue<>(
                     ColumnRequest::column,
@@ -93,6 +93,7 @@ public class ChunkProxy {
                     request -> 0,
                     request -> false);
     private static final Set<Long> queuedColumns = ConcurrentHashMap.newKeySet();
+    private static final Set<Long> neighborRefreshColumns = ConcurrentHashMap.newKeySet();
     private static final Map<SectionRenderDispatcher.RenderSection, ExternalChunk> externalChunks =
             new ConcurrentHashMap<>();
     private static final List<Future<?>> rebuildTasks = new ArrayList<>();
@@ -183,6 +184,7 @@ public class ChunkProxy {
         storageSizeZ = sizeZ;
         storageBottomSection = bottomSectionCoord;
         initNative(numChunks, sizeX, sizeY, sizeZ, bottomSectionCoord);
+        chunkBuildStates = new AtomicReferenceArray<>(numChunks);
         RenderAuditBridge.counter(
                 "CHUNK_BUILD",
                 "RESET",
@@ -199,6 +201,7 @@ public class ChunkProxy {
     }
 
     public static void storageCreated(ViewArea storage) {
+        flushRelocations();
         currentStorage = storage;
         blockEntitySections.reset(java.util.Arrays.asList(storage.sections));
         acceptingSectionEvents = true;
@@ -238,37 +241,24 @@ public class ChunkProxy {
     }
 
     public static void storageRepositioned(ViewArea storage, double cameraX, double cameraZ) {
+        flushRelocations();
         currentStorage = storage;
         if (!initialSeedPending || storage == null || storage.sections == null) {
             return;
         }
         initialSeedPending = false;
 
-        Set<Long> loadedColumns = ConcurrentHashMap.newKeySet();
-        for (SectionRenderDispatcher.RenderSection section : storage.sections) {
-            if (section == null) {
-                continue;
-            }
-            BlockPos origin = section.getOrigin();
-            long column =
-                    ChunkPos.asLong(
-                            SectionPos.blockToSectionCoord(origin.getX()),
-                            SectionPos.blockToSectionCoord(origin.getZ()));
-            if (!loadedColumns.add(column)) {
-                continue;
-            }
-        }
         cameraSectionX = SectionPos.blockToSectionCoord(Mth.floor(cameraX));
         cameraSectionZ = SectionPos.blockToSectionCoord(Mth.floor(cameraZ));
-        loadedColumns.stream()
-                .sorted(
-                        Comparator.comparingLong(
-                                column -> {
-                                    long dx = ChunkPos.getX(column) - cameraSectionX;
-                                    long dz = ChunkPos.getZ(column) - cameraSectionZ;
-                                    return dx * dx + dz * dz;
-                                }))
-                .forEach(column -> requestColumn(ChunkPos.getX(column), ChunkPos.getZ(column)));
+        // ViewArea stores [z][y][x]. One row per z covers every column; the column queue
+        // already orders its requests by distance from the camera.
+        for (int z = 0; z < storageSizeZ; z++) {
+            int row = z * storageSizeY * storageSizeX;
+            for (int x = 0; x < storageSizeX; x++) {
+                BlockPos origin = storage.sections[row + x].getOrigin();
+                requestColumn(origin.getX() >> 4, origin.getZ() >> 4);
+            }
+        }
     }
 
     private static int getChunkRebuildThreadCount() {
@@ -318,6 +308,7 @@ public class ChunkProxy {
     }
 
     public static void clear() {
+        sectionRelocations.clear();
         PlayerSectionUpdates.clear();
         acceptingSectionEvents = false;
         initialSeedPending = false;
@@ -341,10 +332,10 @@ public class ChunkProxy {
                         Thread.MIN_PRIORITY);
 
         rebuildQueue.clear();
-        columnQueue.clear();
         sectionColumnQueue.clear();
         queuedColumns.clear();
-        chunkBuildStates.clear();
+        neighborRefreshColumns.clear();
+        chunkBuildStates = new AtomicReferenceArray<>(0);
         for (ExternalChunk external : externalChunks.values()) {
             external.buildState.generation.incrementAndGet();
         }
@@ -362,12 +353,35 @@ public class ChunkProxy {
         enqueueRebuild(chunk, chunk.isDirtyFromPlayer());
     }
 
+    private static ChunkBuildState primaryState(int slot) {
+        // setDirty also reaches this lookup for sections outside the main ViewArea.
+        var states = chunkBuildStates;
+        return slot >= 0 && slot < states.length() ? states.get(slot) : null;
+    }
+
+    private static ChunkBuildState getOrCreatePrimary(
+            SectionRenderDispatcher.RenderSection section) {
+        var states = chunkBuildStates;
+        int slot = section.index;
+        var area = currentStorage;
+        if (area == null
+                || slot < 0
+                || slot >= states.length()
+                || area.sections.length != states.length()
+                || area.sections[slot] != section) return null;
+        var state = states.get(slot);
+        if (state != null) return state;
+        var created = new ChunkBuildState(section);
+        var existing = states.compareAndExchange(slot, null, created);
+        return existing == null ? created : existing;
+    }
+
     public static void sectionChanged(SectionRenderDispatcher.RenderSection section) {
         if (!acceptingSectionEvents) return;
         // Even an already-dirty section may change a neighbor snapshot reused later
         // in this preparation round. Coalescing requests must not hide invalidation.
         regionSnapshotRevision.incrementAndGet();
-        var state = chunkBuildStates.get(section.index);
+        var state = primaryState(section.index);
         if (state != null && state.section == section) {
             state.changedAt = System.nanoTime();
             if (state.waitingForSource) {
@@ -380,9 +394,8 @@ public class ChunkProxy {
 
     public static void promoteRebuild(SectionRenderDispatcher.RenderSection chunk) {
         if (!acceptingSectionEvents) return;
-        ChunkBuildState state =
-                chunkBuildStates.computeIfAbsent(
-                        chunk.index, ignored -> new ChunkBuildState(chunk));
+        ChunkBuildState state = getOrCreatePrimary(chunk);
+        if (state == null) return;
         synchronized (state) {
             state.interactive = true;
             state.section = chunk;
@@ -402,9 +415,8 @@ public class ChunkProxy {
         if (!acceptingSectionEvents) {
             return;
         }
-        ChunkBuildState state =
-                chunkBuildStates.computeIfAbsent(
-                        chunk.index, ignored -> new ChunkBuildState(chunk));
+        ChunkBuildState state = getOrCreatePrimary(chunk);
+        if (state == null) return;
         synchronized (state) {
             state.section = chunk;
             state.interactive |= interactive;
@@ -451,12 +463,11 @@ public class ChunkProxy {
     public static void relocateSection(
             SectionRenderDispatcher.RenderSection section, int originX, int originY, int originZ) {
         if (!acceptingSectionEvents) {
-            relocateSingle(section.index, originX, originY, originZ, 0L);
+            sectionRelocations.add(section.index, originX, originY, originZ, 0L);
             return;
         }
-        ChunkBuildState state =
-                chunkBuildStates.computeIfAbsent(
-                        section.index, ignored -> new ChunkBuildState(section));
+        ChunkBuildState state = getOrCreatePrimary(section);
+        if (state == null) return;
         synchronized (state) {
             state.section = section;
             // ViewArea reuses native slots as the camera moves. Occupancy belongs to the old
@@ -468,10 +479,12 @@ public class ChunkProxy {
             rebuildQueue.removeSection(state.nativeIndex);
             state.queued.set(false);
             long generation = state.generation.incrementAndGet();
-            relocateSingle(section.index, originX, originY, originZ, generation);
+            sectionRelocations.add(section.index, originX, originY, originZ, generation);
         }
-        if (section.isDirty()
-                || section.getCompiled() == SectionRenderDispatcher.CompiledSection.UNCOMPILED) {
+        if (!initialSeedPending
+                && (section.isDirty()
+                        || section.getCompiled()
+                                == SectionRenderDispatcher.CompiledSection.UNCOMPILED)) {
             requestColumn(
                     SectionPos.blockToSectionCoord(originX),
                     SectionPos.blockToSectionCoord(originZ));
@@ -576,6 +589,12 @@ public class ChunkProxy {
 
     public static native void joinHandoffNative(long handoff, long other);
 
+    /** A reused ViewArea slot must relinquish its old group's hold before testing readiness. */
+    public static boolean commitHandoff(long handoff) {
+        flushRelocations();
+        return commitHandoffNative(handoff);
+    }
+
     public static native boolean commitHandoffNative(long handoff);
 
     public static native String handoffStatusNative(long handoff);
@@ -595,6 +614,7 @@ public class ChunkProxy {
     public static void holdWorldSections(long handoff, BlockPos minimum, BlockPos maximum) {
         ViewArea storage = currentStorage;
         if (storage == null) return;
+        flushRelocations();
         for (int z = minimum.getZ() >> 4; z <= maximum.getZ() >> 4; z++)
             for (int x = minimum.getX() >> 4; x <= maximum.getX() >> 4; x++)
                 for (int y = minimum.getY() >> 4; y <= maximum.getY() >> 4; y++) {
@@ -618,6 +638,7 @@ public class ChunkProxy {
             long handoff, BlockPos minimum, BlockPos maximum) {
         ViewArea storage = currentStorage;
         if (storage == null) return false;
+        flushRelocations();
         boolean held = false;
         for (int z = minimum.getZ() >> 4; z <= maximum.getZ() >> 4; z++)
             for (int x = minimum.getX() >> 4; x <= maximum.getX() >> 4; x++)
@@ -625,7 +646,7 @@ public class ChunkProxy {
                     var position = new BlockPos(x << 4, y << 4, z << 4);
                     var section = storage.getRenderSectionAt(position);
                     if (section != null && section.getOrigin().equals(position)) {
-                        var state = chunkBuildStates.get(section.index);
+                        var state = primaryState(section.index);
                         if (state != null && state.contentChangeGeneration >= 0)
                             held |=
                                     holdChangedHandoffNative(
@@ -642,7 +663,7 @@ public class ChunkProxy {
         var section = storage.getRenderSectionAt(position);
         if (section == null || !SectionPos.of(position).origin().equals(section.getOrigin()))
             return;
-        var state = chunkBuildStates.get(section.index);
+        var state = primaryState(section.index);
         if (state != null && state.section == section)
             state.contentChangeGeneration = state.generation.get();
     }
@@ -683,7 +704,9 @@ public class ChunkProxy {
             for (int dz = -1; dz <= 1; dz++) {
                 int candidateX = loadedChunk.x + dx;
                 int candidateZ = loadedChunk.z + dz;
-                invalidateCompiledColumn(candidateX, candidateZ);
+                // Arrival only schedules bounded work. Adjacent packets share the same refresh;
+                // the existing region revision already invalidated their preparation snapshots.
+                neighborRefreshColumns.add(ChunkPos.asLong(candidateX, candidateZ));
                 requestColumn(candidateX, candidateZ);
             }
         }
@@ -723,7 +746,7 @@ public class ChunkProxy {
                     || SectionPos.blockToSectionCoord(origin.getZ()) != sectionZ) {
                 continue;
             }
-            ChunkBuildState state = chunkBuildStates.get(section.index);
+            ChunkBuildState state = primaryState(section.index);
             if (state != null && state.section == section) state.changedAt = System.nanoTime();
             if (section.isDirty()
                     || section.getCompiled() == SectionRenderDispatcher.CompiledSection.UNCOMPILED)
@@ -792,9 +815,8 @@ public class ChunkProxy {
                             != SectionRenderDispatcher.CompiledSection.UNCOMPILED) {
                 continue;
             }
-            ChunkBuildState state =
-                    chunkBuildStates.computeIfAbsent(
-                            section.index, ignored -> new ChunkBuildState(section));
+            ChunkBuildState state = getOrCreatePrimary(section);
+            if (state == null) continue;
             synchronized (state) {
                 state.section = section;
             }
@@ -901,8 +923,6 @@ public class ChunkProxy {
     }
 
     /** Refresh after source scopes have registered holds, before checking their completion. */
-    public static void completePendingBuilds() {}
-
     private static Queue<ColumnRequest> activeColumnQueue() {
         return sectionColumnQueue;
     }
@@ -912,6 +932,7 @@ public class ChunkProxy {
     }
 
     public static void rebuild(Camera camera) {
+        flushRelocations();
         long frameStart = System.nanoTime();
         rebuildTasks.removeIf(Future::isDone);
         BlockPos blockPos = camera.getBlockPosition();
@@ -946,6 +967,8 @@ public class ChunkProxy {
             }
             long column = request.column();
             queuedColumns.remove(column);
+            if (neighborRefreshColumns.remove(column))
+                invalidateCompiledColumn(ChunkPos.getX(column), ChunkPos.getZ(column));
             scanColumn(ChunkPos.getX(column), ChunkPos.getZ(column));
             columns++;
         }
@@ -968,13 +991,17 @@ public class ChunkProxy {
             while (attempts < MAX_REBUILD_ATTEMPTS_PER_FRAME
                     && (attempts < minimumAttempts
                             || System.nanoTime() - frameStart < REBUILD_BUDGET_NANOS)) {
-                attempts++;
                 boolean fairness = (buildAdmissionSequence & 3) == 3 && !fairnessAttempted;
                 fairnessAttempted |= fairness;
-                BuildRequest request = fairness ? round.pollBackground() : round.poll();
+                BuildRequest request =
+                        round.pollAdmissible(
+                                outstandingAtRoundStart + preparedThisRound,
+                                nativeBacklog,
+                                fairness);
                 if (request == null) {
                     break;
                 }
+                attempts++;
                 ChunkBuildState state = request.state();
                 if (!currentOwner(state)) {
                     continue;
@@ -1195,7 +1222,7 @@ public class ChunkProxy {
     }
 
     private static boolean currentOwner(ChunkBuildState state) {
-        if (state.primary) return chunkBuildStates.get(state.section.index) == state;
+        if (state.primary) return primaryState(state.section.index) == state;
         ExternalChunk external = externalChunks.get(state.section);
         return external != null
                 && external.buildState == state
@@ -1314,15 +1341,18 @@ public class ChunkProxy {
                     "COMPILE_BEGIN",
                     requestedRevision,
                     "id=" + nativeIndex + "; java_ns=" + System.nanoTime());
-        SectionCompiler.Results renderData =
-                ((IChunkBuilderExt) chunkBuilder)
-                        .radiance$getSectionBuilder()
-                        .compile(
-                                chunkSectionPos,
-                                chunkRendererRegion,
-                                vertexSorter,
-                                storage,
-                                additionalRenderers);
+        SectionCompiler.Results renderData;
+        try (var samples = external ? null : SectionBiomes.open(Minecraft.getInstance().level)) {
+            renderData =
+                    ((IChunkBuilderExt) chunkBuilder)
+                            .radiance$getSectionBuilder()
+                            .compile(
+                                    chunkSectionPos,
+                                    chunkRendererRegion,
+                                    vertexSorter,
+                                    storage,
+                                    additionalRenderers);
+        }
         if (compileStart != 0L) {
             RenderAuditBridge.counter(
                     "CHUNK_PERF", "COMPILE_NS", System.nanoTime() - compileStart, "");
@@ -1729,8 +1759,11 @@ public class ChunkProxy {
 
     private static native void markChunkDirtyNative(long index, long generation);
 
-    public static native void relocateSingle(
-            long index, int originX, int originY, int originZ, long generation);
+    private static void flushRelocations() {
+        sectionRelocations.flush(words -> relocateBatch(words));
+    }
+
+    public static native void relocateBatch(long[] records);
 
     public static native void invalidateSingle(long index, long generation);
 
@@ -1743,15 +1776,6 @@ public class ChunkProxy {
         long dx = sectionX - cameraSectionX;
         long dz = sectionZ - cameraSectionZ;
         return dx * dx + dz * dz;
-    }
-
-    private static void reprioritizeQueues() {
-        List<ColumnRequest> columns = new ArrayList<>();
-        columnQueue.drainTo(columns);
-        for (ColumnRequest request : columns) {
-            columnQueue.offer(columnPriority(request));
-        }
-        rebuildQueue.reprioritize(ChunkProxy::sectionRequestPriority);
     }
 
     private static ColumnRequest columnPriority(ColumnRequest request) {

@@ -127,6 +127,68 @@ class SectionBuildQueueTest {
     }
 
     @Test
+    void saturationLeavesBackgroundInPlaceAndKeepsTheInteractiveReserve() {
+        var queue = queue();
+        var near = new Request(1, 1, 1, false, 9);
+        var sameBand = new Request(2, 1, 2, false, 15);
+        var player = new Request(3, 49, 3, true, 12);
+        queue.addAll(List.of(near, sameBand, player));
+        int full = SectionUpdatePolicy.MAX_OUTSTANDING;
+        int reserve = full - SectionUpdatePolicy.INTERACTIVE_RESERVE;
+        try (var round = new ChunkBuildDispatch.Round<>(queue, 256)) {
+            assertNull(round.pollAdmissible(full, 0, false));
+            assertEquals(player, round.pollAdmissible(reserve, 0, true));
+            assertNull(round.pollAdmissible(reserve + 1, 0, false));
+            assertEquals(2, queue.size());
+        }
+        try (var round = new ChunkBuildDispatch.Round<>(queue, 256)) {
+            assertNull(round.pollAdmissible(0, SectionUpdatePolicy.INPUT_BUDGET << 32, true));
+            assertEquals(near, round.pollAdmissible(0, 0, true));
+            assertEquals(sameBand, round.pollAdmissible(0, 0, true));
+        }
+    }
+
+    @Test
+    void partialPriorityRefreshMatchesRebuildingBothHeaps() {
+        var queue = queue();
+        var reference = queue();
+        var random = new Random(198301);
+        for (int i = 0; i < 300; ++i) {
+            var request = new Request(i, random.nextInt(4096), i, i % 13 == 0, i % 9);
+            queue.offer(request);
+            reference.offer(request);
+        }
+        for (int step = 0; step < 40; step++) {
+            queue.invalidatePriorities();
+            int seed = random.nextInt(500);
+            int budget = random.nextInt(1, 100);
+            java.util.function.UnaryOperator<Request> edit =
+                    r -> {
+                        int k = seed + r.id();
+                        if (k % 37 == 0) return null;
+                        return new Request(
+                                r.id(),
+                                (r.distance() + k * 5) % 4000,
+                                r.age(),
+                                k % 7 == 0,
+                                k % 5 == 0 ? k % 8 : r.source());
+                    };
+            queue.refreshPriorities(budget, edit);
+            var old = new ArrayList<>(reference);
+            for (var r : old.subList(0, Math.min(budget, old.size()))) {
+                reference.removeSection(r.id());
+                var next = edit.apply(r);
+                if (next != null) reference.offer(next);
+            }
+            assertEquals(new ArrayList<>(reference), new ArrayList<>(queue));
+            boolean background = random.nextBoolean();
+            assertEquals(reference.poll(background), queue.poll(background));
+        }
+        while (!reference.isEmpty()) assertEquals(reference.poll(), queue.poll());
+        assertTrue(queue.isEmpty());
+    }
+
+    @Test
     void largeBacklogSelectionAndPromotionFollowHeapHeight() {
         AtomicInteger comparisons = new AtomicInteger();
         Comparator<Request> measured =

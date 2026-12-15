@@ -24,7 +24,7 @@ public abstract class ProfileRigidModelMixin {
                     @At(
                             value = "INVOKE",
                             target =
-                                    "Lcom/radiance/api/render/LocalModelBatch;selectUnchanged(JLjava/lang/Object;JILcom/radiance/client/texture/TextureTasks$Owner;IDDDILorg/joml/Matrix4fc;Ljava/lang/String;Lcom/radiance/render/contract/DrawStateSnapshot;Lcom/radiance/api/render/RenderSpace;Lcom/radiance/api/render/LocalSurface;I)Z"))
+                                    "Lcom/radiance/api/render/LocalModelBatch;selectUnchanged(JLjava/lang/Object;JILcom/radiance/render/contract/TextureHandle;IDDDILorg/joml/Matrix4fc;Ljava/lang/String;Lcom/radiance/render/contract/DrawStateSnapshot;Lcom/radiance/api/render/RenderSpace;Lcom/radiance/api/render/LocalSurface;I)Z"))
     private boolean audit$unchangedEntity(boolean unchanged) {
         FrameProfiler.persistentEntityMatch(sourceOwner, unchanged);
         return unchanged;
@@ -36,7 +36,7 @@ public abstract class ProfileRigidModelMixin {
                     @At(
                             value = "INVOKE",
                             target =
-                                    "Lcom/radiance/client/render/MaterialFaces;captureSnapshot(Lnet/minecraft/client/renderer/RenderType;)Lcom/radiance/render/contract/DrawStateSnapshot;"))
+                                    "Lcom/radiance/client/render/MaterialFaces;drawState(Lnet/minecraft/client/renderer/RenderType;)Lcom/radiance/render/contract/DrawStateSnapshot;"))
     private com.radiance.render.contract.DrawStateSnapshot audit$faces(
             net.minecraft.client.renderer.RenderType layer,
             com.llamalad7.mixinextras.injector.wrapoperation.Operation<

@@ -89,6 +89,18 @@ final class ChunkBuildDispatch {
             return queue.poll(true);
         }
 
+        T pollAdmissible(int outstanding, long nativeState, boolean preferBackground) {
+            // The backlog is frozen for this round and outstanding only increases.
+            // Leave both heaps intact once only the player reserve is available.
+            if (SectionUpdatePolicy.canPrepare(outstanding, nativeState, false))
+                return preferBackground ? pollBackground() : poll();
+            if (remaining <= 0 || !SectionUpdatePolicy.canPrepare(outstanding, nativeState, true))
+                return null;
+            var next = queue.pollInteractive();
+            if (next != null) remaining--;
+            return next;
+        }
+
         void defer(T item) {
             deferred.add(item);
         }

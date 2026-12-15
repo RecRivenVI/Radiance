@@ -120,7 +120,7 @@ public final class RenderCaptureContract {
         }
     }
 
-    public static final class ScopeToken implements AutoCloseable {
+    public static final class ScopeToken implements com.radiance.api.render.RasterPass.Scope {
         private final ScopeFrame frame;
         private final Thread owner;
         private boolean closed;

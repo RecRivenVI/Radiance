@@ -14,69 +14,7 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Redirect;
 
 @Mixin(PaintingRenderer.class)
-public abstract class PaintingRendererMixins
-        implements com.radiance.adapter.vanilla.VanillaEntityReplacement.Source {
-    @org.spongepowered.asm.mixin.Shadow
-    public abstract ResourceLocation getTextureLocation(
-            net.minecraft.world.entity.decoration.Painting entity);
-
-    @org.spongepowered.asm.mixin.gen.Invoker("renderPainting")
-    protected abstract void radiance$generatePainting(
-            com.mojang.blaze3d.vertex.PoseStack pose,
-            com.mojang.blaze3d.vertex.VertexConsumer consumer,
-            net.minecraft.world.entity.decoration.Painting painting,
-            int width,
-            int height,
-            net.minecraft.client.renderer.texture.TextureAtlasSprite front,
-            net.minecraft.client.renderer.texture.TextureAtlasSprite back);
-
-    public boolean radiance$supportsEntity(net.minecraft.world.entity.Entity entity) {
-        return com.radiance.client.vertex.PaintingModelCapture.ENABLED
-                && com.radiance.client.vertex.PaintingModelCapture.sourceCompatible();
-    }
-
-    public boolean radiance$collectEntity(
-            net.minecraft.world.entity.Entity value,
-            float yaw,
-            float partial,
-            com.mojang.blaze3d.vertex.PoseStack pose,
-            net.minecraft.client.renderer.MultiBufferSource buffers,
-            com.radiance.client.vertex.BoundPartCapture requests,
-            int light) {
-        var painting = (net.minecraft.world.entity.decoration.Painting) value;
-        pose.pushPose();
-        pose.mulPose(com.mojang.math.Axis.YP.rotationDegrees(180 - yaw));
-        var variant = painting.getVariant().value();
-        var textures = net.minecraft.client.Minecraft.getInstance().getPaintingTextures();
-        var front = textures.get(variant);
-        var back = textures.getBackSprite();
-        var consumer =
-                buffers.getBuffer(RADIANCE_PAINTING_LAYER.apply(getTextureLocation(painting)));
-        int result =
-                com.radiance.client.vertex.PaintingModelCapture.capture(
-                        pose,
-                        consumer,
-                        painting,
-                        variant.width(),
-                        variant.height(),
-                        front,
-                        back,
-                        (local, target) ->
-                                radiance$generatePainting(
-                                        local,
-                                        target,
-                                        painting,
-                                        variant.width(),
-                                        variant.height(),
-                                        front,
-                                        back));
-        if (result == com.radiance.client.vertex.PaintingModelCapture.NOT_HANDLED)
-            radiance$generatePainting(
-                    pose, consumer, painting, variant.width(), variant.height(), front, back);
-        pose.popPose();
-        return true;
-    }
-
+public abstract class PaintingRendererMixins {
     @com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod(method = "renderPainting")
     private void radiance$persistentPainting(
             com.mojang.blaze3d.vertex.PoseStack pose,

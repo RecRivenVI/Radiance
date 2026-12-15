@@ -17,14 +17,6 @@ JNIEXPORT void JNICALL Java_com_radiance_client_proxy_vulkan_PipelineStateProxy_
 
 /*
  * Class:     com_radiance_client_proxy_vulkan_PipelineStateProxy_ColorBlendState
- * Method:    setColorBlendConstants
- * Signature: (FFFF)V
- */
-JNIEXPORT void JNICALL Java_com_radiance_client_proxy_vulkan_PipelineStateProxy_00024ColorBlendState_setColorBlendConstants
-  (JNIEnv *, jclass, jfloat, jfloat, jfloat, jfloat);
-
-/*
- * Class:     com_radiance_client_proxy_vulkan_PipelineStateProxy_ColorBlendState
  * Method:    setColorLogicOpEnable
  * Signature: (Z)V
  */

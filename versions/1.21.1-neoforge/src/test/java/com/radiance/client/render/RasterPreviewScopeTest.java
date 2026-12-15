@@ -2,6 +2,7 @@ package com.radiance.client.render;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import com.radiance.api.render.RasterPreviewScope;
 import com.radiance.render.contract.DrawTargetContract;
 import org.junit.jupiter.api.Test;
 
@@ -73,6 +74,21 @@ class RasterPreviewScopeTest {
                         }
                     });
             assertTrue(RasterPreviewScope.active());
+        }
+        assertFalse(RasterPreviewScope.active());
+    }
+
+    @Test
+    void anOutOfOrderCloseCannotCancelAnInnerPreview() {
+        var outer = RasterPreviewScope.enter();
+        try {
+            try (var inner = RasterPreviewScope.enter()) {
+                assertThrows(IllegalStateException.class, outer::close);
+                assertTrue(RasterPreviewScope.active());
+            }
+            assertTrue(RasterPreviewScope.active());
+        } finally {
+            outer.close();
         }
         assertFalse(RasterPreviewScope.active());
     }

@@ -1,7 +1,6 @@
 package com.radiance.client.pipeline;
 
 import com.radiance.client.RadianceClient;
-import com.radiance.client.pipeline.config.ImageConfig;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
@@ -104,12 +103,6 @@ public class ModuleEntry {
             }
             Module module = yaml.load(inputStream);
             module.name = name;
-            for (ImageConfig imageConfig : module.inputImageConfigs) {
-                imageConfig.owner = module;
-            }
-            for (ImageConfig imageConfig : module.outputImageConfigs) {
-                imageConfig.owner = module;
-            }
             module.staticAttributeConfigs = Module.copyAttributeConfigs(module.attributeConfigs);
             return module;
         } catch (Exception e) {

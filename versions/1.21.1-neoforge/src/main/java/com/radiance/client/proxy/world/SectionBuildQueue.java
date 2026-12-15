@@ -112,7 +112,11 @@ final class SectionBuildQueue<T> extends AbstractQueue<T> {
             position(removed, -1);
             if (index >= values.size()) return;
             place(index, tail);
-            if (index > 0 && before(tail, values.get((index - 1) / 2))) up(index);
+            repair(index);
+        }
+
+        void repair(int index) {
+            if (index > 0 && before(values.get(index), values.get((index - 1) / 2))) up(index);
             else down(index);
         }
     }
@@ -141,10 +145,14 @@ final class SectionBuildQueue<T> extends AbstractQueue<T> {
 
     private void index(Source source) {
         if (source.heap.values.isEmpty()) {
+            unindex(source);
             sources.remove(source.id);
             return;
         }
-        source.band = bandOf.applyAsDouble(source.heap.values.getFirst().value);
+        double nextBand = bandOf.applyAsDouble(source.heap.values.getFirst().value);
+        if (source.indexed && Double.compare(source.band, nextBand) == 0) return;
+        unindex(source);
+        source.band = nextBand;
         bands.computeIfAbsent(source.band, ignored -> new TreeMap<>()).put(source.id, source);
         source.indexed = true;
     }
@@ -160,7 +168,6 @@ final class SectionBuildQueue<T> extends AbstractQueue<T> {
         priority.add(entry);
         if (background.test(value)) {
             entry.source = sources.computeIfAbsent(sourceOf.applyAsLong(value), Source::new);
-            unindex(entry.source);
             entry.source.heap.add(entry);
             index(entry.source);
         }
@@ -171,7 +178,6 @@ final class SectionBuildQueue<T> extends AbstractQueue<T> {
         entries.remove(entry.id);
         priority.remove(entry.priorityIndex);
         if (entry.source != null) {
-            unindex(entry.source);
             entry.source.heap.remove(entry.sourceIndex);
             index(entry.source);
         }
@@ -187,10 +193,27 @@ final class SectionBuildQueue<T> extends AbstractQueue<T> {
         Entry entry = entries.get(section);
         if (entry == null) return;
         T next = Objects.requireNonNull(update.apply(entry.value));
-        if (identity.applyAsLong(next) != section)
-            throw new IllegalArgumentException("Section identity changed during reprioritization");
-        take(entry);
-        offer(next);
+        replace(entry, next);
+    }
+
+    private void replace(Entry entry, T value) {
+        checkIdentity(entry, value);
+        if (value == null) {
+            take(entry);
+        } else if ((entry.source != null) != background.test(value)
+                || (entry.source != null && entry.source.id != sourceOf.applyAsLong(value))) {
+            take(entry);
+            offer(value);
+        } else {
+            entry.value = value;
+            entry.priorityGeneration = priorityGeneration;
+            entries.putLast(entry.id, entry);
+            priority.repair(entry.priorityIndex);
+            if (entry.source != null) {
+                entry.source.heap.repair(entry.sourceIndex);
+                index(entry.source);
+            }
+        }
     }
 
     private Entry next(boolean preferBackground) {
@@ -211,6 +234,12 @@ final class SectionBuildQueue<T> extends AbstractQueue<T> {
         // Advance on attempts as well: one capacity/source-blocked owner cannot monopolize a round.
         if (entry.source != null) lastSource = entry.source.id;
         return take(entry);
+    }
+
+    synchronized T pollInteractive() {
+        if (priority.values.isEmpty()) return null;
+        Entry entry = priority.values.getFirst();
+        return entry.source == null ? take(entry) : null;
     }
 
     @Override
@@ -242,10 +271,7 @@ final class SectionBuildQueue<T> extends AbstractQueue<T> {
         for (int consumed = 0; consumed < budget && !entries.isEmpty(); consumed++) {
             Entry entry = entries.firstEntry().getValue();
             if (entry.priorityGeneration == priorityGeneration) return;
-            T value = update.apply(entry.value);
-            checkIdentity(entry, value);
-            take(entry);
-            if (value != null) offer(value);
+            replace(entry, update.apply(entry.value));
         }
     }
 

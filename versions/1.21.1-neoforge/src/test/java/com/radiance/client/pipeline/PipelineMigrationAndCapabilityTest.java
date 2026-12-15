@@ -89,9 +89,9 @@ class PipelineMigrationAndCapabilityTest {
                         "shaders/world/ray_tracing/restir-di.zip")) {
             assertEquals(
                     "shaders/world/ray_tracing/default.zip",
-                    Pipeline.normalizeRetiredBuiltInPackPath(retired),
+                    ShaderPackRepository.normalizeRetiredBuiltInPackPath(retired),
                     retired);
-            assertTrue(Pipeline.isBuiltInDefaultPackPath(retired), retired);
+            assertTrue(ShaderPackRepository.isBuiltInDefaultPackPath(retired), retired);
         }
 
         for (String custom :
@@ -99,8 +99,9 @@ class PipelineMigrationAndCapabilityTest {
                         "shaderpacks/vanilla-pt.zip",
                         "shaderpacks/default.zip",
                         "shaders/world/ray_tracing/custom.zip")) {
-            assertEquals(custom, Pipeline.normalizeRetiredBuiltInPackPath(custom), custom);
-            assertFalse(Pipeline.isBuiltInDefaultPackPath(custom), custom);
+            assertEquals(
+                    custom, ShaderPackRepository.normalizeRetiredBuiltInPackPath(custom), custom);
+            assertFalse(ShaderPackRepository.isBuiltInDefaultPackPath(custom), custom);
         }
     }
 
@@ -117,7 +118,7 @@ class PipelineMigrationAndCapabilityTest {
                 StandardCharsets.UTF_8);
         Path defaultSidecar = packDir.resolve("default.zip.txt");
 
-        Pipeline.migrateRetiredPackSettingsFileIfNeeded(defaultSidecar);
+        PipelineConfigStore.migrateRetiredPackSettingsFileIfNeeded(defaultSidecar);
         assertTrue(Files.isRegularFile(defaultSidecar));
 
         AttributeConfig reflections = new AttributeConfig();
@@ -125,7 +126,8 @@ class PipelineMigrationAndCapabilityTest {
         reflections.type = "int_range:2-128";
         reflections.value = "4";
 
-        List<String> dropped = Pipeline.applyPackSettingsFile(defaultSidecar, List.of(reflections));
+        List<String> dropped =
+                PipelineConfigStore.applyPackSettingsFile(defaultSidecar, List.of(reflections));
         assertEquals("6", reflections.value);
         assertEquals(
                 List.of("render_pipeline.module.ray_tracing.attribute.retired_wavefront_only"),
@@ -136,88 +138,129 @@ class PipelineMigrationAndCapabilityTest {
     void legacyPipelineAndPresetsMigrateToClosestSupportedPreset() {
         assertEquals(
                 Presets.RT_NRD_FSR.key,
-                Pipeline.migratePresetName("render_pipeline.preset.rt_nrd"));
-        assertEquals(Presets.RT_NRD_XESS.key, Pipeline.migratePresetName(Presets.RT_NRD_XESS.key));
-        assertEquals(Presets.RT_DLSSRR.key, Pipeline.migratePresetName(Presets.RT_DLSSRR.key));
-        assertEquals(Presets.RT_NRD_DLSS.key, Pipeline.migratePresetName(Presets.RT_NRD_DLSS.key));
+                PipelineConfigStore.migratePresetName("render_pipeline.preset.rt_nrd"));
+        assertEquals(
+                Presets.RT_NRD_XESS.key,
+                PipelineConfigStore.migratePresetName(Presets.RT_NRD_XESS.key));
+        assertEquals(
+                Presets.RT_DLSSRR.key,
+                PipelineConfigStore.migratePresetName(Presets.RT_DLSSRR.key));
+        assertEquals(
+                Presets.RT_NRD_DLSS.key,
+                PipelineConfigStore.migratePresetName(Presets.RT_NRD_DLSS.key));
 
         Pipeline.PipelineStorage rrPipeline = new Pipeline.PipelineStorage();
         Pipeline.StoredModule dlss = new Pipeline.StoredModule();
         dlss.entryName = "render_pipeline.module.dlss.name";
         rrPipeline.modules = List.of(dlss);
-        assertEquals(Presets.RT_DLSSRR.key, Pipeline.inferPresetFromPipeline(rrPipeline));
+        assertEquals(
+                Presets.RT_DLSSRR.key, PipelineConfigStore.inferPresetFromPipeline(rrPipeline));
 
         Pipeline.PipelineStorage dlssSrPipeline = new Pipeline.PipelineStorage();
         Pipeline.StoredModule sr = new Pipeline.StoredModule();
         sr.entryName = "render_pipeline.module.dlss_sr.name";
         dlssSrPipeline.modules = List.of(sr);
-        assertEquals(Presets.RT_NRD_DLSS.key, Pipeline.inferPresetFromPipeline(dlssSrPipeline));
+        assertEquals(
+                Presets.RT_NRD_DLSS.key,
+                PipelineConfigStore.inferPresetFromPipeline(dlssSrPipeline));
 
         Pipeline.PipelineStorage fsrPipeline = new Pipeline.PipelineStorage();
         Pipeline.StoredModule fsr = new Pipeline.StoredModule();
         fsr.entryName = "render_pipeline.module.fsr_upscaler.name";
         fsrPipeline.modules = List.of(fsr);
-        assertEquals(Presets.RT_NRD_FSR.key, Pipeline.inferPresetFromPipeline(fsrPipeline));
+        assertEquals(
+                Presets.RT_NRD_FSR.key, PipelineConfigStore.inferPresetFromPipeline(fsrPipeline));
 
         Pipeline.PipelineStorage xessPipeline = new Pipeline.PipelineStorage();
         Pipeline.StoredModule xess = new Pipeline.StoredModule();
         xess.entryName = "render_pipeline.module.xess_sr.name";
         xessPipeline.modules = List.of(xess);
-        assertEquals(Presets.RT_NRD_XESS.key, Pipeline.inferPresetFromPipeline(xessPipeline));
+        assertEquals(
+                Presets.RT_NRD_XESS.key, PipelineConfigStore.inferPresetFromPipeline(xessPipeline));
     }
 
     @Test
-    void nrdColorUpscalersConsumeTheSameWorldAndGuidePorts() throws Exception {
-        Pipeline previous = Pipeline.INSTANCE;
-        try {
-            for (String upscalerName : List.of("xess_sr", "fsr_upscaler")) {
-                Pipeline.INSTANCE = newTestPipeline();
-                Module world =
-                        new ModuleEntry(
-                                        "render_pipeline.module.ray_tracing.name",
-                                        "modules/ray_tracing.yaml")
-                                .loadModule();
-                Module nrd =
-                        new ModuleEntry("render_pipeline.module.nrd.name", "modules/nrd.yaml")
-                                .loadModule();
-                Module upscaler =
-                        new ModuleEntry(
-                                        "render_pipeline.module." + upscalerName + ".name",
-                                        "modules/" + upscalerName + ".yaml")
-                                .loadModule();
-                Module tone =
-                        new ModuleEntry(
-                                        "render_pipeline.module.tone_mapping.name",
-                                        "modules/tone_mapping.yaml")
-                                .loadModule();
-                Module post =
-                        new ModuleEntry(
-                                        "render_pipeline.module.post_render.name",
-                                        "modules/post_render.yaml")
-                                .loadModule();
-                Pipeline.connectNRDWithColorUpscaler(world, nrd, upscaler, tone, post);
-
-                var connections = Pipeline.INSTANCE.getModuleConnections();
-                assertTrue(
-                        connections
-                                .get(nrd.getOutputImageConfig("denoised_radiance"))
-                                .contains(upscaler.getInputImageConfig("color")),
-                        upscalerName);
-                assertTrue(
-                        connections
-                                .get(world.getOutputImageConfig("first_hit_refraction"))
-                                .contains(nrd.getInputImageConfig("first_hit_refraction")),
-                        upscalerName);
-                assertTrue(
-                        connections
-                                .get(upscaler.getOutputImageConfig("upscaled_motion_vector"))
-                                .contains(post.getInputImageConfig("motion_vector")),
-                        upscalerName);
-                assertTrue(post.getOutputImageConfig("post_rendered").finalOutput, upscalerName);
+    void everyReconstructionRouteConsumesItsWorldAndGuidePorts() {
+        for (var preset : Presets.values()) {
+            var modules =
+                    PipelineAssembler.moduleNames(preset).stream()
+                            .map(PipelineMigrationAndCapabilityTest::load)
+                            .toList();
+            var graph = new PipelineAssembler(preset, modules);
+            var world = modules.getFirst();
+            var post = modules.getLast();
+            var tone = modules.get(modules.size() - 2);
+            var up = modules.get(modules.size() - 3);
+            boolean dlss = preset == Presets.RT_DLSSRR || preset == Presets.RT_NRD_DLSS;
+            if (preset != Presets.RT_DLSSRR) {
+                var nrd = modules.get(1);
+                assertEquals(
+                        graph.imageId(nrd.getOutputImageConfig("denoised_radiance")),
+                        graph.imageId(up.getInputImageConfig(dlss ? "radiance" : "color")),
+                        preset.name);
+                for (var guide :
+                        List.of(
+                                "reflection_guide",
+                                "reflection_motion_depth",
+                                "transmission_guide",
+                                "transmission_motion_depth",
+                                "reflection_material_factor",
+                                "transmission_material_factor"))
+                    assertEquals(
+                            graph.imageId(world.getOutputImageConfig(guide)),
+                            graph.imageId(nrd.getInputImageConfig(guide)),
+                            preset.name);
             }
-        } finally {
-            Pipeline.INSTANCE = previous;
+            assertEquals(
+                    graph.imageId(world.getOutputImageConfig("first_hit_refraction")),
+                    graph.imageId(modules.get(1).getInputImageConfig("first_hit_refraction")),
+                    preset.name);
+            assertEquals(
+                    graph.imageId(up.getOutputImageConfig("upscaled_motion_vector")),
+                    graph.imageId(post.getInputImageConfig("motion_vector")),
+                    preset.name);
+            assertEquals(
+                    graph.imageId(
+                            up.getOutputImageConfig(dlss ? "processed" : "upscaled_radiance")),
+                    graph.imageId(tone.getInputImageConfig("denoised_radiance")),
+                    preset.name);
+            if (dlss)
+                for (var name :
+                        List.of("diffuse_albedo_metallic", "specular_albedo", "specular_hit_depth"))
+                    assertEquals(
+                            graph.imageId(world.getOutputImageConfig(name)),
+                            graph.imageId(up.getInputImageConfig(name)),
+                            preset.name);
+            assertEquals(0, graph.imageId(post.getOutputImageConfig("post_rendered")), preset.name);
+            for (var m : modules)
+                for (var input : m.inputImageConfigs) assertTrue(graph.imageId(input) > 0);
         }
+    }
+
+    @Test
+    void malformedGraphIsRejectedBeforeCallingNative() {
+        var preset = Presets.RT_NRD_FSR;
+        var modules =
+                PipelineAssembler.moduleNames(preset).stream()
+                        .map(PipelineMigrationAndCapabilityTest::load)
+                        .toList();
+        var nrd = modules.get(1);
+        var port = nrd.getInputImageConfig("transmission_guide");
+        var format = port.format;
+        port.format = "R8_UNORM";
+        assertThrows(IllegalArgumentException.class, () -> new PipelineAssembler(preset, modules));
+        port.format = format;
+        var unknown = new com.radiance.client.pipeline.config.ImageConfig();
+        unknown.name = "new_unlinked_port";
+        nrd.inputImageConfigs.add(unknown);
+        assertThrows(IllegalArgumentException.class, () -> new PipelineAssembler(preset, modules));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> new PipelineAssembler(preset, modules.reversed()));
+    }
+
+    private static Module load(String id) {
+        return new ModuleEntry(id, "modules/" + id.split("\\.")[2] + ".yaml").loadModule();
     }
 
     @Test
@@ -264,7 +307,7 @@ class PipelineMigrationAndCapabilityTest {
                                     externalFull.toAbsolutePath().toString()));
             assertTrue(RenderPlatform.worldCapabilities().supportsDistantLodScene());
             assertTrue(
-                    Pipeline.isShaderPackSelectable(
+                    ShaderPackRepository.isShaderPackSelectable(
                             new Pipeline.ShaderPackChoice(
                                     externalFull.toString(),
                                     "External Full",
@@ -287,10 +330,11 @@ class PipelineMigrationAndCapabilityTest {
             var badChoice =
                     new Pipeline.ShaderPackChoice(
                             mismatchCompact.toString(), "Mismatch", mismatchCompact.toString());
-            assertFalse(Pipeline.isShaderPackSelectable(badChoice));
+            assertFalse(ShaderPackRepository.isShaderPackSelectable(badChoice));
             assertEquals(
                     "shader_pack_screen.invalid_contract",
-                    Pipeline.getShaderPackUnavailabilityReasonTranslationKey(badChoice));
+                    ShaderPackRepository.getShaderPackUnavailabilityReasonTranslationKey(
+                            badChoice));
         } finally {
             Pipeline.INSTANCE = prevPipeline;
             RadianceClient.radianceDir = prevRadianceDir;

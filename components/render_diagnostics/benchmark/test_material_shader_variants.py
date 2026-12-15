@@ -1,10 +1,9 @@
 """No-height surfaces must inherit shared material/light/medium behavior."""
-import json
 from pathlib import Path
 import unittest
 from unittest.mock import Mock
 
-from compile_world_materials import shader_attribute_values
+from compile_world_materials import requests, shader_attribute_values
 
 ROOT = Path(__file__).resolve().parents[3]
 PACKS = ROOT / 'components/native_renderer/src/shader/world/ray_tracing/internal'
@@ -21,25 +20,17 @@ class MaterialShaderVariantsTest(unittest.TestCase):
         self.assertEqual('retained',values['preset'])
 
     def test_no_height_groups_use_shared_shading_and_explicit_capability(self):
-        def groups(item):
-            if isinstance(item, dict):
-                for key, value in item.items():
-                    if key == 'entity_solid_z_offset_forward':
-                        yield value
-                    else:
-                        yield from groups(value)
-            elif isinstance(item, list):
-                for value in item:
-                    yield from groups(value)
-        for name in ('default',):
-            with self.subTest(pack=name):
-                selected = list(groups(json.loads((PACKS / name / 'configs.json').read_text())))
-                self.assertTrue(selected)
-                for group in selected:
-                    self.assertTrue(group['shaders']['rchit'].endswith('/default.rchit'))
-                    self.assertEqual('1', group['definitions']['RADIANCE_NO_HEIGHT_SURFACE'])
+        native = (ROOT/'components/native_renderer/src/core/world_pipeline/primary_hit_stage.cpp').read_text()
+        self.assertRegex(native, r'"entity_solid_z_offset_forward",\s*defRchit,\s*defRahit,\s*std::nullopt,\s*priorityMap\(\{\{"RADIANCE_NO_HEIGHT_SURFACE", "1"\}\}\)')
         primary = (PACKS / 'default/world/default.rchit').read_text()
-        self.assertIn('surfaceCachePackedData', primary)
+        self.assertRegex(primary, r'#ifdef RADIANCE_NO_HEIGHT_SURFACE\s+bool parallaxEnabled = false;')
+        self.assertIn('sampleSurfaceState(', primary)
+
+    def test_builtin_preflight_has_real_registered_requests_without_json_graph(self):
+        selected = list(requests(PACKS/'default'))
+        self.assertEqual(20, len(selected))
+        self.assertTrue(any(shader == 'world/world_secondary.rgen' and defines.get('RADIANCE_SER_MODE') == '2' for shader, defines in selected))
+        self.assertTrue(all((PACKS/'default'/shader).is_file() for shader, _ in selected))
 
 
 if __name__ == '__main__':

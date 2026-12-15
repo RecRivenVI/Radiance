@@ -89,6 +89,7 @@ struct RtPassPipelineConfig {
     };
     std::vector<CompiledHitGroup> hitGroups;
     std::string defaultHitGroupName = "default";
+    std::vector<std::string> hitPalette;
     uint32_t frameCount = 0;
     bool isSharcUpdate = false;
 };
@@ -99,7 +100,6 @@ struct RtPassPipelineInstance {
     std::unordered_map<std::string, uint32_t> hitGroupNameToIndex;
     uint32_t fallbackHitGroupIndex = 0;
     uint32_t shadowHitGroupIndex = 0;
-    std::vector<mcvr::hitgroups::ResolvedLayout> hitGroupLayouts;
 };
 
 RtPassPipelineInstance buildRtPassPipeline(const std::shared_ptr<Framework> &framework,

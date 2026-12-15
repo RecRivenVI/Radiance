@@ -58,7 +58,8 @@ int main(int argc, char **argv) {
             VkPhysicalDeviceFeatures2 f{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
             f.pNext = &rq;
             vkGetPhysicalDeviceFeatures2(d, &f);
-            if (rq.rayQuery && asFeatures.accelerationStructure && addressFeatures.bufferDeviceAddress) {
+            if (rq.rayQuery && asFeatures.accelerationStructure && addressFeatures.bufferDeviceAddress &&
+                (!optics || f.features.shaderInt64)) {
                 physical = d;
                 break;
             }
@@ -95,6 +96,11 @@ int main(int argc, char **argv) {
         di.pQueueCreateInfos = &qi;
         di.enabledExtensionCount = 3;
         di.ppEnabledExtensionNames = extensions;
+        VkPhysicalDeviceFeatures supported{};
+        vkGetPhysicalDeviceFeatures(physical, &supported);
+        VkPhysicalDeviceFeatures enabled{};
+        enabled.shaderInt64 = supported.shaderInt64;
+        di.pEnabledFeatures = &enabled;
         VkDevice device;
         check(vkCreateDevice(physical, &di, nullptr, &device));
         volkLoadDevice(device);

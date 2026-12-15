@@ -90,13 +90,18 @@ glm::dvec3 World::getCameraPos() {
 }
 
 mcvr::scene::Spaces &World::spaces() {
-    if (auto *context = executingWorldInputs()) return *context->sceneSpaces;
     return spaces_;
+}
+const mcvr::scene::SpacesState &World::spaceState() const {
+    if (auto *context = executingWorldInputs()) return *context->sceneSpaces;
+    return spaces_.state();
 }
 
 void World::releaseScene() {
     auto framework = Renderer::instance().framework();
     if (framework == nullptr) return;
+    const auto scheduler = chunks_->chunkBuildScheduler();
+    auto chunkPause = scheduler ? scheduler->pauseWorker() : mcvr::ChunkBuildWorker::Pause{};
     // The client acquires the next context at the end of the previous frame. It
     // may therefore have recorded uploads/world commands which have not reached a
     // queue yet: waiting for the device alone does not complete that work.

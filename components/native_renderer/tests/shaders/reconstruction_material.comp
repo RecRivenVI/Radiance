@@ -112,6 +112,22 @@ void main() {
     vec3 to = normalize(vec3(-2, 1, float(i) - 3.5));
     passed = passed && length(reconstructionRotation(from, to) * from - to) < 1e-4;
     passed = passed && length(reconstructionRotation(from, -from) * from + from) < 1e-4;
+    // Snell's law for a slab. Sliding along the interface must not rotate or
+    // shrink a lateral displacement, even off-centre or on a moving object.
+    vec3 face = vec3(0, 0, -1);
+    vec3 lateral = vec3(.125, -.25, 0);
+    vec3 incoming = normalize(vec3(float(i) * .05, .15, 1));
+    vec3 inside = refract(incoming, face, 1.0 / 1.5);
+    mat3 enter = reconstructionRefraction(incoming, inside, face, 1.0 / 1.5);
+    mat3 leave = reconstructionRefraction(inside, incoming, face, 1.5);
+    passed = passed && length(enter * inside - incoming / 1.5) < 1e-5
+        && length(enter * lateral - lateral) < 1e-6 && length(enter * leave * from - from) < 1e-5;
+    mat3 slab = mat3(1);
+    vec3 shift = vec3(0);
+    reconstructionUnfold(slab, shift, reconstructionRefraction(-face, -face, face, 1.0 / 1.5), vec3(0, 0, 47.5));
+    reconstructionUnfold(slab, shift, reconstructionRefraction(-face, -face, face, 1.5), vec3(0, 0, 48.5));
+    passed = passed && length(slab * (vec3(0, 0, 62.5) + lateral) + shift
+        - (vec3(0, 0, 61.5 + 1.0 / 1.5) + lateral)) < 1e-4;
     mat3 unfolded = mat3(1);
     vec3 translation = vec3(0);
     vec3 pivot = vec3(-32.0 + float(i), 3.0, 7.0);
@@ -125,6 +141,11 @@ void main() {
     reconstructionUnfold(previousUnfolded, previousTranslation, reconstructionReflection(n), pivot + delta);
     vec3 previousPoint = previousUnfolded * point + previousTranslation;
     passed = passed && length(previousPoint - expected - 2.0 * n * dot(n, delta)) < 1e-4;
+    vec3 bias = n * 0.0009765625;
+    reconstructionRemoveBias(unfolded, translation, bias);
+    reconstructionRemoveBias(previousUnfolded, previousTranslation, bias);
+    passed = passed && length(unfolded * (point + bias) + translation - expected) < 1e-4
+        && length(previousUnfolded * (point + bias) + previousTranslation - previousPoint) < 1e-4;
     mat4 previousCamera = mat4(1);
     previousCamera[3].xyz = delta;
     vec3 previousHit = delta + vec3(0, 0, -2);
@@ -139,14 +160,18 @@ void main() {
     mat4 tilted = mat4(vec4(0.48, 0.64, -0.6, 0), vec4(-0.8, 0.6, 0, 0),
         vec4(0.36, 0.48, 0.8, 0), vec4(24, -13, 28, 1));
     vec3 barycentricHit = vec3(7.502, 11.367, 2.124);
-    vec3 stationaryMotion = reconstructionInterfaceDisplacement(mat4x3(tilted), tilted,
-        barycentricHit, vec3(0));
+    tilted[3].xyz = vec3(2.125003, -4.640062, 3.437511);
+    vec3 sceneOffset = vec3(-80.91083, -109.25151, -26.77229);
+    mat4x3 scene = mat4x3(tilted);
+    scene[3] += sceneOffset;
+    vec3 stationaryMotion = reconstructionInterfaceDisplacement(scene, tilted,
+        sceneOffset, barycentricHit, vec3(0));
     passed = passed && all(equal(stationaryMotion, vec3(0))) &&
         length(normalize(reconstructionPreviousSegment(from, 2e-7, stationaryMotion, stationaryMotion)) - from) < 1e-6;
     mat4 tiltedPrevious = tilted;
     tiltedPrevious[3].xyz += delta;
-    vec3 changedMotion = reconstructionInterfaceDisplacement(mat4x3(tilted), tiltedPrevious,
-        barycentricHit, deformation);
+    vec3 changedMotion = reconstructionInterfaceDisplacement(scene, tiltedPrevious,
+        sceneOffset, barycentricHit, deformation);
     passed = passed && length(changedMotion - delta - mat3(tilted) * deformation) < 1e-6;
     vec4 sky = reconstructionSkyDirection(previousUnfolded, from);
     passed = passed && sky.w == 0.0 && length(sky.xyz - reflect(from, n)) < 1e-5

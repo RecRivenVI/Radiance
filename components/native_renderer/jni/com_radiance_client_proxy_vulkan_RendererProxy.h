@@ -159,26 +159,10 @@ JNIEXPORT jboolean JNICALL Java_com_radiance_client_proxy_vulkan_RendererProxy_c
 
 /*
  * Class:     com_radiance_client_proxy_vulkan_RendererProxy
- * Method:    postBlur
- * Signature: ()Z
- */
-JNIEXPORT jboolean JNICALL Java_com_radiance_client_proxy_vulkan_RendererProxy_postBlur
-  (JNIEnv *, jclass);
-
-/*
- * Class:     com_radiance_client_proxy_vulkan_RendererProxy
  * Method:    setGuiDrawRole
  * Signature: (I)I
  */
 JNIEXPORT jint JNICALL Java_com_radiance_client_proxy_vulkan_RendererProxy_setGuiDrawRole
-  (JNIEnv *, jclass, jint);
-
-/*
- * Class:     com_radiance_client_proxy_vulkan_RendererProxy
- * Method:    postEntityEffect
- * Signature: (I)Z
- */
-JNIEXPORT jboolean JNICALL Java_com_radiance_client_proxy_vulkan_RendererProxy_postEntityEffect
   (JNIEnv *, jclass, jint);
 
 /*

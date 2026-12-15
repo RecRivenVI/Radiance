@@ -2131,7 +2131,7 @@ bool ShaderPackLoader::validateAlgorithmContract(const ShaderPack &pack, std::st
         "out:first_hit_specular",
         "out:first_hit_clear",
         "out:first_hit_base_emission",
-        "out:fog_image",
+        "out:priority_composite",
         "out:first_hit_refraction",
         "out:reflection_guide",
         "out:reflection_motion_depth",
@@ -2523,13 +2523,25 @@ void ShaderPack::restartRuntime() {
     initStageRuntime(postRenderStageRuntime_, shaderPack_.postRenderExecution);
 }
 
+namespace {
+std::string pairedTraversalSource(ShaderPackLoader::Stage stage, std::string source) {
+    if (stage != ShaderPackLoader::Stage::RayTracing) return source;
+    return std::string(
+               "#define traceRayEXT(as,flags,mask,offset,stride,miss,origin,minimum,direction,maximum,payload) "
+               "traceRayEXT(as,flags,mask,offset,0u*uint(stride),miss,origin,minimum,direction,maximum,payload)\n"
+               "#define hitObjectTraceRayNV(hit,as,flags,mask,offset,stride,miss,origin,minimum,direction,maximum,payload) "
+               "hitObjectTraceRayNV(hit,as,flags,mask,offset,0u*uint(stride),miss,origin,minimum,direction,maximum,payload)\n") +
+           source;
+}
+} // namespace
+
 std::shared_ptr<vk::Shader> ShaderPack::createShader(std::shared_ptr<vk::Device> device,
                                                      const std::filesystem::path &path,
                                                      VkShaderStageFlagBits stage,
                                                      const std::unordered_map<std::string, std::string> &definitions,
                                                      ShaderPackLoader::Stage executionStage,
                                                      uint32_t executionSet) const {
-    const std::string source = executionSource(executionStage, executionSet);
+    const std::string source = pairedTraversalSource(executionStage, executionSource(executionStage, executionSet));
     ShaderCreateInfo request{
         .path = path,
         .stage = stage,
@@ -2779,7 +2791,8 @@ std::vector<std::shared_ptr<vk::Shader>> ShaderPack::createShaders(std::shared_p
     std::vector<size_t> missRequestIndices;
     missRequestIndices.reserve(requests.size());
     for (size_t i = 0; i < requests.size(); ++i) {
-        executionSources[i] = executionSource(requests[i].executionStage, requests[i].executionSet);
+        executionSources[i] = pairedTraversalSource(
+            requests[i].executionStage, executionSource(requests[i].executionStage, requests[i].executionSet));
         objectKeys[i] = shaderObjectCacheKey(device, requests[i], executionSources[i]);
         if (auto existing = shaderObjectCache_.find(objectKeys[i]); existing != shaderObjectCache_.end()) {
             shaders[i] = existing->second;
@@ -2832,7 +2845,8 @@ std::vector<std::shared_ptr<vk::Shader>> ShaderPack::createShaders(std::shared_p
     std::vector<std::unordered_map<std::string, std::string>> requestDefinitions(requests.size());
 
     for (size_t i : missRequestIndices) {
-        executionSources[i] = executionSource(requests[i].executionStage, requests[i].executionSet);
+        executionSources[i] = pairedTraversalSource(
+            requests[i].executionStage, executionSource(requests[i].executionStage, requests[i].executionSet));
         const auto definitions =
             mergeDefinitions(shaderAttributes_, stripAttributeDefinitions(requests[i].definitions, attributeKeys));
         requestDefinitions[i] = filterShaderInputs(definitions, requests[i].path, definitionKeys, includeDirectories,
@@ -3159,7 +3173,8 @@ void ShaderPack::uploadExecutionBuffer(ShaderPackLoader::Stage stage,
 
     std::vector<uint32_t> words(values.size());
     std::memcpy(words.data(), values.data(), values.size() * sizeof(float));
-    vk::recordInlineUpdate(commandBuffer->vkCommandBuffer(), executionBuffer->vkBuffer(), words);
+    vk::recordInlineUpdate(commandBuffer->vkCommandBuffer(), executionBuffer->vkBuffer(), words, dstStageMask,
+                           VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
     descriptorTable->bindBuffer(executionBuffer, executionSet, ShaderPackLoader::EXECUTION_BINDING);
     commandBuffer->barriersBufferImage({{
                                            .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,

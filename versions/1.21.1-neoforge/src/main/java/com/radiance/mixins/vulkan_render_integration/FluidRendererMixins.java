@@ -95,7 +95,7 @@ public abstract class FluidRendererMixins {
             BlockState blockState,
             FluidState fluidState,
             CallbackInfo ci) {
-        if (com.radiance.client.render.RasterPreviewScope.active()) {
+        if (com.radiance.api.render.RasterPreviewScope.active()) {
             return; // Raster previews keep the pinned Minecraft/NeoForge fluid renderer.
         }
         TextureAtlasSprite[] fluidSprites =

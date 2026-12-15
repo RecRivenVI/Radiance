@@ -23,21 +23,24 @@ class SourceCompatibilityTest {
 
     @Test
     void actualForeignMixinAndNonMixinTransformsRejectWithoutAListOfInstalledMods() {
-        assertNull(SourceCompatibility.rejection("REASON", new String[] {"classloading"}));
+        assertNull(SourceCompatibility.rejection(null, "REASON", new String[] {"classloading"}));
         assertNull(
                 SourceCompatibility.rejection(
+                        null,
                         "PLUGIN",
                         new String[] {
                             "mixin", "APP", "radiance.mixins.json:ModelPartPersistentMixins"
                         }));
-        assertNull(SourceCompatibility.rejection("PLUGIN", new String[] {"mixin", "A"}));
+        assertNull(SourceCompatibility.rejection(null, "PLUGIN", new String[] {"mixin", "A"}));
         assertNotNull(
                 SourceCompatibility.rejection(
+                        null,
                         "PLUGIN",
                         new String[] {"mixin", "APP", "unregistered.json:ModelMutation"}));
         assertNotNull(
-                SourceCompatibility.rejection("TRANSFORMER", new String[] {"foreign", "shape"}));
-        assertNotNull(SourceCompatibility.rejection("PLUGIN", new String[] {"foreign"}));
-        assertNotNull(SourceCompatibility.rejection("PLUGIN", new String[0]));
+                SourceCompatibility.rejection(
+                        null, "TRANSFORMER", new String[] {"foreign", "shape"}));
+        assertNotNull(SourceCompatibility.rejection(null, "PLUGIN", new String[] {"foreign"}));
+        assertNotNull(SourceCompatibility.rejection(null, "PLUGIN", new String[0]));
     }
 }

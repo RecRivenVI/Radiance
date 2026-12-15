@@ -20,7 +20,7 @@ inputImageConfigs:
     format: "R16G16B16A16_SFLOAT"
   - name: "first_hit_base_emission"
     format: "R16G16B16A16_SFLOAT"
-  - name: "fog_image"
+  - name: "priority_composite"
     format: "R16G16B16A16_SFLOAT"
   - name: "specularHitDepthImage"
     format: "R16_SFLOAT"

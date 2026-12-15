@@ -1,5 +1,7 @@
 package com.radiance.mixins.vulkan_render_integration;
 
+import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.mojang.blaze3d.vertex.VertexConsumer;
 import com.radiance.client.vertex.GlyphLocalModel;
 import com.radiance.mixin_related.SourceCompatibility;
@@ -50,5 +52,37 @@ public abstract class VanillaGlyphDefinitionMixins {
                         u1,
                         v0,
                         v1)) ci.cancel();
+    }
+
+    // Font draws backgrounds and decorations after glyphs. Keep them in the same ordered stream.
+    @WrapMethod(method = "renderEffect")
+    private void radiance$effect(
+            BakedGlyph.Effect effect,
+            Matrix4f matrix,
+            VertexConsumer output,
+            int light,
+            Operation<Void> original) {
+        if (GlyphLocalModel.eligible(output)
+                && (Object) effect instanceof GlyphLocalModel.EffectSource source
+                && SourceCompatibility.producer(getClass())
+                && SourceCompatibility.producer(effect.getClass())
+                && GlyphLocalModel.layout(
+                        source.radiance$effectShape(this),
+                        matrix,
+                        output,
+                        light,
+                        (pose, out, packed, color) ->
+                                original.call(effect, pose.pose(), out, packed))) return;
+        original.call(effect, matrix, output, light);
+    }
+
+    @Mixin(BakedGlyph.Effect.class)
+    public abstract static class Effect implements GlyphLocalModel.EffectSource {
+        @Shadow @Final protected float x0, y0, x1, y1, depth, r, g, b, a;
+
+        @Override
+        public GlyphLocalModel.EffectShape radiance$effectShape(Object glyph) {
+            return new GlyphLocalModel.EffectShape(glyph, x0, y0, x1, y1, depth, r, g, b, a);
+        }
     }
 }

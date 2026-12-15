@@ -35,7 +35,7 @@ public final class InstanceCensusMixins {
     public static class Versions {
         @Inject(
                 method =
-                        "localVersion(Lcom/radiance/client/vertex/PartModelCapture$Snapshot;Lnet/minecraft/client/renderer/RenderType;Lcom/radiance/client/texture/TextureTasks$Owner;Lnet/minecraft/client/renderer/texture/TextureAtlasSprite;Lcom/radiance/render/contract/SurfaceMaterial$MaterialPolicy;IIILnet/minecraft/client/renderer/RenderType;Lcom/radiance/client/texture/TextureTasks$Owner;)Lcom/radiance/client/vertex/PartModelCapture$Entry;",
+                        "localVersion(Lcom/radiance/client/vertex/PartModelCapture$Snapshot;Lnet/minecraft/client/renderer/RenderType;Lcom/radiance/render/contract/TextureHandle;Lnet/minecraft/client/renderer/texture/TextureAtlasSprite;Lcom/radiance/render/contract/SurfaceMaterial$MaterialPolicy;IIILnet/minecraft/client/renderer/RenderType;Lcom/radiance/render/contract/TextureHandle;)Lcom/radiance/client/vertex/PartModelCapture$Entry;",
                 at = @At("RETURN"))
         private static void rejected(CallbackInfoReturnable<?> ci) {
             if (ci.getReturnValue() == null) InstanceInputCensus.rejectedVersion();

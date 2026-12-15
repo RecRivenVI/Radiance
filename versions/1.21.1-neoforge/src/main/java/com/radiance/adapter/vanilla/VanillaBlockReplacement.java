@@ -4,16 +4,22 @@ import com.mojang.blaze3d.vertex.PoseStack;
 import com.radiance.api.render.RenderSpace;
 import com.radiance.client.vertex.*;
 import com.radiance.mixin_related.SourceCompatibility;
-import java.util.List;
-import java.util.function.Function;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.*;
 import net.minecraft.client.renderer.blockentity.BeaconRenderer;
+import net.minecraft.client.renderer.blockentity.BedRenderer;
 import net.minecraft.client.renderer.blockentity.BlockEntityRenderDispatcher;
 import net.minecraft.client.renderer.blockentity.BlockEntityRenderer;
+import net.minecraft.client.renderer.blockentity.ChestRenderer;
+import net.minecraft.client.renderer.blockentity.SignRenderer;
 import net.minecraft.client.renderer.texture.OverlayTexture;
-import net.minecraft.client.resources.model.Material;
+import net.minecraft.world.level.block.AbstractChestBlock;
+import net.minecraft.world.level.block.ChestBlock;
+import net.minecraft.world.level.block.entity.BedBlockEntity;
 import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.entity.LidBlockEntity;
+import net.minecraft.world.level.block.entity.SignBlockEntity;
+import net.minecraft.world.level.block.entity.SignText;
 import net.minecraft.world.phys.Vec3;
 
 /** World-only dispatch; GUI item/preview renderers keep their original execution. */
@@ -36,45 +42,24 @@ public final class VanillaBlockReplacement {
 
     private VanillaBlockReplacement() {}
 
-    public interface Source {
-        default boolean radiance$supportsBlock(BlockEntity entity) {
-            return true;
-        }
-
-        /** Immutable equality key for sources that can select their last complete publication. */
-        default Object radiance$stableInputs(BlockEntity entity, float partial) {
-            return null;
-        }
-
-        /**
-         * True when every change of the stable inputs is announced by a block event, a block state
-         * change, a data packet, {@code setChanged} or removal. A source that can change on its own
-         * tick must keep the default.
-         */
-        default boolean radiance$restable(BlockEntity entity) {
-            return false;
-        }
-
-        void radiance$collect(
-                BlockEntity entity,
-                float partial,
-                PoseStack pose,
-                StorageVertexConsumerProvider buffers,
-                BoundPartCapture requests,
-                int light,
-                int overlay);
+    public interface SignOutline {
+        boolean radiance$outlined(SignBlockEntity sign, SignText text);
     }
+
+    private record SignInputs(
+            SignText front,
+            SignText back,
+            boolean filtered,
+            boolean frontOutline,
+            boolean backOutline,
+            long atlas) {}
 
     public static boolean eligible(BlockEntityRenderer<?> renderer) {
         return PartModelCapture.ENABLED
-                && renderer instanceof Source
+                && renderer != null
                 && PartModelCapture.sourceCompatible()
                 && SourceCompatibility.producer(renderer.getClass())
                 && SourceCompatibility.compatible(SourceCompatibility.Source.STATIC_STATE);
-    }
-
-    public static boolean eligible(BlockEntityRenderer<?> renderer, BlockEntity entity) {
-        return eligible(renderer) && ((Source) renderer).radiance$supportsBlock(entity);
     }
 
     private record Inputs(
@@ -91,17 +76,49 @@ public final class VanillaBlockReplacement {
             BlockEntity entity,
             float partial,
             RenderSpace.Placement placement) {
-        if (!eligible(renderer, entity) || !valid(entity) || !distanceOnly(renderer)) return null;
-        Object content = ((Source) renderer).radiance$stableInputs(entity, partial);
-        return content == null
-                ? null
-                : new Inputs(
-                        renderer,
-                        entity.getBlockState(),
-                        content,
-                        placement == null ? null : placement.space(),
-                        placement == null ? null : placement.origin(),
-                        ((Source) renderer).radiance$restable(entity));
+        if (!eligible(renderer) || !valid(entity) || !distanceOnly(renderer)) return null;
+        // Retain only blocks with explicit invalidation. All other renderers run every visible
+        // frame.
+        Object content;
+        boolean restable = true;
+        if (entity instanceof BedBlockEntity bed && renderer instanceof BedRenderer) {
+            content = bed.getColor();
+        } else if (entity instanceof SignBlockEntity sign
+                && renderer instanceof SignRenderer
+                && renderer instanceof SignOutline style) {
+            var front = sign.getFrontText();
+            var back = sign.getBackText();
+            content =
+                    new SignInputs(
+                            front,
+                            back,
+                            Minecraft.getInstance().isTextFilteringEnabled(),
+                            style.radiance$outlined(sign, front),
+                            style.radiance$outlined(sign, back),
+                            com.radiance.client.texture.FontAtlasLifecycle.revision());
+            // Outlines depend on camera distance, even with immutable text.
+            restable = !front.hasGlowingText() && !back.hasGlowingText();
+        } else if (entity instanceof LidBlockEntity chest
+                && renderer instanceof ChestRenderer<?>
+                && entity.getBlockState().getBlock() instanceof AbstractChestBlock<?> block) {
+            var openness =
+                    block.combine(
+                                    entity.getBlockState(),
+                                    entity.getLevel(),
+                                    entity.getBlockPos(),
+                                    true)
+                            .apply(ChestBlock.opennessCombiner(chest));
+            float previous = openness.get(0);
+            if (previous != openness.get(1)) return null;
+            content = previous;
+        } else return null;
+        return new Inputs(
+                renderer,
+                entity.getBlockState(),
+                content,
+                placement == null ? null : placement.space(),
+                placement == null ? null : placement.origin(),
+                restable);
     }
 
     public static boolean distanceOnly(BlockEntityRenderer<?> renderer) {
@@ -114,20 +131,6 @@ public final class VanillaBlockReplacement {
         return !entity.isRemoved()
                 && entity.hasLevel()
                 && entity.getType().isValid(entity.getBlockState());
-    }
-
-    /** Tick-driven Vanilla materials and poses need evaluation even if a short sample agrees. */
-    public static boolean canObserveRest(BlockEntity entity) {
-        return !(entity instanceof net.minecraft.world.level.block.entity.BannerBlockEntity
-                || entity instanceof net.minecraft.world.level.block.entity.BellBlockEntity
-                || entity instanceof net.minecraft.world.level.block.entity.BeaconBlockEntity
-                || entity
-                        instanceof net.minecraft.world.level.block.entity.EnchantingTableBlockEntity
-                || entity instanceof net.minecraft.world.level.block.entity.SpawnerBlockEntity
-                || entity instanceof net.minecraft.world.level.block.entity.TrialSpawnerBlockEntity
-                || entity instanceof net.minecraft.world.level.block.entity.TheEndPortalBlockEntity
-                || entity
-                        instanceof net.minecraft.world.level.block.piston.PistonMovingBlockEntity);
     }
 
     public static void renderWorldFallback(
@@ -151,7 +154,6 @@ public final class VanillaBlockReplacement {
         return WORLD_FALLBACK.get() == entity && distanceOnly(renderer);
     }
 
-    @SuppressWarnings({"rawtypes", "unchecked"})
     public static void render(
             BlockEntity entity,
             float partial,
@@ -165,45 +167,42 @@ public final class VanillaBlockReplacement {
                 Minecraft.getInstance().getBlockEntityRenderDispatcher().camera.getPosition());
     }
 
-    @SuppressWarnings({"rawtypes", "unchecked"})
     public static void render(
             BlockEntity entity,
             float partial,
             PoseStack pose,
             StorageVertexConsumerProvider buffers,
             net.minecraft.world.phys.Vec3 cameraPosition) {
-        BlockEntityRenderer renderer =
-                Minecraft.getInstance().getBlockEntityRenderDispatcher().getRenderer(entity);
+        var renderer = Minecraft.getInstance().getBlockEntityRenderDispatcher().getRenderer(entity);
         if (!valid(entity)
                 || !distanceOnly(renderer) && !renderer.shouldRender(entity, cameraPosition))
             return;
         buffers.declaredParts(System.identityHashCode(entity), renderer.getClass().getName());
         buffers.sourceOwner = entity;
-        try (var evaluation = VanillaModelPose.source(entity)) {
-            var requests = new BoundPartCapture(buffers);
-            ((Source) renderer)
-                    .radiance$collect(
-                            entity,
-                            partial,
-                            pose,
-                            buffers,
-                            requests,
-                            LevelRenderer.getLightColor(entity.getLevel(), entity.getBlockPos()),
-                            OverlayTexture.NO_OVERLAY);
-            requests.submit();
-        }
+        capture(
+                renderer,
+                entity,
+                partial,
+                pose,
+                buffers,
+                LevelRenderer.getLightColor(entity.getLevel(), entity.getBlockPos()),
+                OverlayTexture.NO_OVERLAY);
     }
 
-    public static void add(
-            List<VanillaModelPose.Part> parts,
-            Material material,
-            Function<net.minecraft.resources.ResourceLocation, RenderType> factory,
+    @SuppressWarnings("unchecked")
+    public static void capture(
+            BlockEntityRenderer<?> renderer,
+            BlockEntity entity,
+            float partial,
+            PoseStack pose,
             StorageVertexConsumerProvider buffers,
-            BoundPartCapture requests,
             int light,
             int overlay) {
-        if (parts.isEmpty()) return;
-        var type = material.renderType(factory);
-        requests.add(parts, type, material.sprite().wrap(buffers.getBuffer(type)), light, overlay);
+        BoundPartCapture.collect(
+                buffers,
+                null,
+                () ->
+                        ((BlockEntityRenderer<BlockEntity>) renderer)
+                                .render(entity, partial, pose, buffers, light, overlay));
     }
 }

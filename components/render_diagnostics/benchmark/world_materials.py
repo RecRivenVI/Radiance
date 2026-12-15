@@ -32,6 +32,17 @@ def world_probe_jar():
     base = ROOT / f'versions/{TARGET}'
     classes = base / 'build/classes/java/probe'
     for relative in ('com/radiance/audit/WorldMaterialsProbe', 'com/radiance/audit/AlgorithmPackContractProbe', 'com/radiance/audit/FarCoordinatesProbe', 'com/radiance/audit/SceneStoreProbe', 'com/radiance/audit/FluidBoundaryProbe', 'com/radiance/audit/EndSeaWorldMaterialProbe', 'com/radiance/audit/DisplayOutputProbe', 'com/radiance/audit/OpticalMotionProbe',
+                     'com/radiance/audit/OpticalQualityProbe', 'com/radiance/audit/OpticalBalanceProbe',
+                     'com/radiance/audit/BlockPublicationProbe',
+                     'com/radiance/audit/EntityPublicationProbe',
+                     'com/radiance/audit/MovingModelsProbe',
+                     'com/radiance/audit/RendererReplacementProbe',
+                     'com/radiance/audit/PipelineSettingsProbe',
+                     'com/radiance/audit/SettingsPersistenceProbe',
+                     'com/radiance/audit/GeometryBudgetProbe',
+                     'com/radiance/audit/UnregisteredSourceProbe',
+                     'com/radiance/audit/mixin/ModelFacesAccessor',
+                     'com/radiance/audit/MediumContactFixture',
                      'com/radiance/audit/NativeSceneReplayProbe',
                      'com/radiance/audit/mixin/MinecraftAuditMixin'):
         source = base / ('src/probe/java/' + relative + '.java')
@@ -183,10 +194,62 @@ def far_coordinate_result(case):
                 screenshots={f'{k[0]}-{k[1]}-{k[2]}':v for k,v in silhouettes.items()})
 
 
+def prepare_optical_city(case, archive, tilted=False):
+    # Never load an in-place player save. The two cities share the terrain,
+    # but only the second has the tilted, independently transformed tower.
+    source = archive.resolve(strict=True)
+    if not source.is_relative_to(ROOT / 'validations') or 'result' not in source.parts:
+        raise ValueError('Optical city input must be a frozen validation result')
+    expected = ('18289e0226ace5b77a98d5ee99cc6e8fb2c323f874ba0c2eb6902be833d6f5c8' if tilted else
+                '598258dd12712d3039afc589f216e7868c61d91bf4f8407003a23dd4e296846e')
+    if digest(source) != expected:
+        raise ValueError('Expected a matching frozen Newport City snapshot and mod set')
+    home = CLIENT / 'saves' / 'Audit Benchmark'
+    home.mkdir(parents=True, exist_ok=False)
+    with zipfile.ZipFile(source) as world:
+        for member in world.infolist():
+            if member.is_dir():
+                continue
+            entry = Path(member.filename)
+            config = tilted and entry.parts[0] == 'config'
+            root = CLIENT / 'config' if config else home
+            target = root / entry.relative_to('config' if config else 'world')
+            if not target.resolve().is_relative_to(root.resolve()):
+                raise ValueError('City archive leaves owned instance')
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with world.open(member) as input_file, target.open('xb') as output:
+                shutil.copyfileobj(input_file, output)
+    (CLIENT / '.radiance-audit-test-instance').touch()
+    (CLIENT / '.radiance-optical-city').touch()
+    write(case / 'city-input.json', dict(path=str(source), sha256=expected, tilted=tilted))
+
+
 def run(mode, label, core, extra=None, reuse_cache=None, shader_pack=None, shader_preflight=None, workspace_limit_gib=WORKSPACE_HARD_LIMIT_GIB, algorithm="default", external_limit_gib=EXTERNAL_LIMIT_GIB, settings_input=None, settings_archive=None,
         diagnostics=None, temporary_storage_waiver=False, profile_seconds=0, profile_delay_seconds=0,
-        shared_native_runtime=False):
+        shared_native_runtime=False, city_world=None, optical_audit=None):
     check_global_stop(ROOT, RESULT)
+    if mode in ('source-pack', 'diagram-preview') and not extra:
+        raise ValueError('The requested probe needs the matching Extra release')
+    optical_water = mode == 'optical-water'
+    cost = mode == 'optical-cost'
+    balance = mode == 'optical-balance'
+    if optical_audit is not None and (not balance or optical_audit not in ('auto', '0', '1')):
+        raise ValueError('--optical-audit requires optical-balance and an explicit SER mode')
+    tilted = balance and extra is not None
+    city = mode == 'optical-city' or balance
+    optics = optical_water or city or cost or mode in ('optical-quality', 'optical-coverage')
+    if city != (city_world is not None):
+        raise ValueError('The two optical city routes require --city-world')
+    if optics:
+        if (extra and not tilted) or settings_input or shader_pack or profile_seconds or os.environ.get('RADIANCE_SCENE_CAPTURE'):
+            raise ValueError('The fixed optical fixture uses only the packaged renderer and its registered settings')
+        name = 'prism_optics_20261212'
+        registry = tomllib.loads((ROOT / 'inputs.toml').read_text(encoding='utf8'))
+        local = tomllib.loads((ROOT / 'local.toml').read_text(encoding='utf8'))
+        optical_input = Path(local['inputs'][name]).resolve()
+        if (digest(optical_input) not in registry[name]['sha256'] or
+                (settings_archive is not None and digest(settings_archive) != digest(optical_input))):
+            raise RuntimeError('Optical preset or resource pack changed')
     if not 0 <= profile_seconds <= 120 or not 0 <= profile_delay_seconds <= 120:
         raise ValueError('Profile duration must be within the existing probe limit')
     if shader_pack is not None:
@@ -206,6 +269,10 @@ def run(mode, label, core, extra=None, reuse_cache=None, shader_pack=None, shade
         # capture images or frame profiles. Unlinked package data still counts.
         minimum = 225_000_000 if mode == 'scene-store-auxiliary' else 250_000_000
         reserve = max(minimum, reserve - sum(entry['bytes'] for entry in runtime_links.values()))
+    if optics:
+        # Up to 80 cropped GPU readbacks, 21 full screenshots and the evidence archive.
+        # The display burst adds 48 RGBA16F strips and their archived copy.
+        reserve = 2 * 1024**3 + (2 * 48 * 560 * 1440 * 8 if tilted else 0)
     occupancy = storage_preflight(workspace_limit_gib=workspace_limit_gib, external_limit_gib=external_limit_gib,
                                   temporary_waiver=temporary_storage_waiver, reserve_bytes=reserve)
     if temporary_storage_waiver:
@@ -214,8 +281,15 @@ def run(mode, label, core, extra=None, reuse_cache=None, shader_pack=None, shade
         raise RuntimeError('Retained client or device-loss boundary; inspect before continuing')
     case = RESULT / (label + '-' + mode + '-' + time.strftime('%Y%m%d-%H%M%S'))
     case.mkdir(parents=True, exist_ok=False)
+    if optical_water:
+        # Use the complete media sweep, with the pinned RR viewport and an
+        # additional image check only for this explicit optical profile.
+        mode = 'media'
     fixture.REPOSITORY_RUN = VALIDATION / 'instance'
-    fixture.create(CLIENT, '1.21.1', modded=False, tier=1)
+    if city:
+        prepare_optical_city(case, city_world, tilted)
+    else:
+        fixture.create(CLIENT, '1.21.1', modded=False, tier=1)
     if runtime_links:
         runtime = CLIENT / '.radiance/runtime' / runtime_id
         for name, entry in runtime_links.items():
@@ -226,6 +300,8 @@ def run(mode, label, core, extra=None, reuse_cache=None, shader_pack=None, shade
     settings_source = Path(settings_archive).resolve() if settings_archive is not None else VALIDATION/'result/settings-template.zip'
     if settings_archive is not None and not settings_source.is_relative_to(ROOT/'validations'):
         raise ValueError('A frozen settings archive must be owned validation data')
+    if optics and settings_archive is None:
+        settings_source = optical_input
     extract(settings_source, CLIENT)
     write(case/'frozen-settings-input.json',dict(path=str(settings_source),sha256=digest(settings_source)))
     if settings_input is not None:
@@ -278,7 +354,17 @@ def run(mode, label, core, extra=None, reuse_cache=None, shader_pack=None, shade
         settings.write_text(text,encoding='utf8')
         write(case/'shader-isolation.json',dict(path=str(shader_pack),sha256=digest(shader_pack),worldEntered=False))
     resolved_algorithm = 'default' if algorithm in ('default', 'vanilla-pt', 'advanced') else algorithm
-    if shader_pack is None:
+    contract_check = mode in ('wave2-case-b', 'wave2-case-b-restart')
+    if contract_check:
+        import external_fixture
+        external_fixture.install(CLIENT)
+        external = CLIENT / 'shaderpacks/wave2-valid-v1.zip'
+        paths = [external, external.with_name('wave2-bad-contract.zip'), external.with_name('wave2-bad-shader.zip')]
+        write(case / 'external-selection.json', dict(
+            restart=mode.endswith('-restart'), hashes={p.name: digest(p) for p in paths}))
+        if mode.endswith('-restart') and recorded_shader_pack(settings.read_text(encoding='utf8'), '') != str(external.resolve()):
+            raise ValueError('Restart requires the exact saved selection of the owned external pack')
+    if shader_pack is None and mode != 'wave2-case-b-restart':
         text,count=re.subn(r'(name: render_pipeline.module.ray_tracing.attribute.shader_pack_path\n\s+type: string\n\s+value: )[^\n]+',
                            lambda m:m[1]+"'shaders/world/ray_tracing/"+resolved_algorithm+".zip'",settings.read_text(encoding='utf8'))
         if count!=1:raise RuntimeError('Built-in shader selection missing')
@@ -289,6 +375,11 @@ def run(mode, label, core, extra=None, reuse_cache=None, shader_pack=None, shade
         destination=CLIENT/('radiance/shaders/world/ray_tracing/'+resolved_algorithm+'.zip.txt')
         if not destination.is_file():
             destination.write_text(''.join(a['name']+'='+str(a['default_value'])+'\n' for a in attributes),encoding='utf8')
+        if mode == 'optical-coverage':
+            attributes = destination.read_text(encoding='utf8')
+            if attributes.count('.coverage_mode.layered') != 1:
+                raise RuntimeError('Expected the registered layered preset')
+            destination.write_text(attributes.replace('.coverage_mode.layered', '.coverage_mode.stochastic'), encoding='utf8')
 
     if resolved_algorithm != 'default' or mode == 'light-toggle':
         collect_emission = mode != 'light-toggle'
@@ -359,13 +450,13 @@ def run(mode, label, core, extra=None, reuse_cache=None, shader_pack=None, shade
     products = [core.resolve(), world_probe_jar()]
     if extra is not None:
         products.append(extra.resolve())
-        if mode in ('handoff','levitite','levitite-ponder','levitite-stress'):
+        if mode in ('diagram-preview', 'handoff','levitite','levitite-ponder','levitite-stress'):
             base = EXTRA_ROOT / f'versions/{TARGET}/build'
-            probe_name={'levitite-stress':'LevititeStressProbe','levitite':'LevititeWorldProbe','levitite-ponder':'LevititePonderProbe','handoff':'SableHandoffProbe'}[mode]
+            probe_name={'diagram-preview':'DiagramParityProbe','levitite-stress':'LevititeStressProbe','levitite':'LevititeWorldProbe','levitite-ponder':'LevititePonderProbe','handoff':'SableHandoffProbe'}[mode]
             source = base.parent / ('src/probe/java/com/radiance/extra/audit/'+probe_name+'.java')
             compiled = base / ('classes/java/probe/com/radiance/extra/audit/'+source.stem+'.class')
             if not compiled.is_file() or source.stat().st_mtime_ns > compiled.stat().st_mtime_ns:
-                raise RuntimeError('Compile the active Extra handoff probe first')
+                raise RuntimeError('Compile the active Extra probe first')
             probe = base / 'libs/radiance_extra-handoff-probe.jar'
             with zipfile.ZipFile(probe, 'w', zipfile.ZIP_DEFLATED) as archive:
                 for directory in (base/'classes/java/probe', base/'resources/probe'):
@@ -375,7 +466,7 @@ def run(mode, label, core, extra=None, reuse_cache=None, shader_pack=None, shade
         local = tomllib.loads((ROOT / 'local.toml').read_text(encoding='utf8'))
         registry = tomllib.loads((ROOT / 'inputs.toml').read_text(encoding='utf8'))
         inputs = ('create', 'sable', 'aeronautics_bundled')
-        if mode not in ('endsea-end','endsea-far', 'handoff','levitite','levitite-ponder','levitite-stress','scene-store','scene-store-auxiliary','frame-execution') and not os.environ.get('RADIANCE_SCENE_CAPTURE'):
+        if not tilted and mode not in ('endsea-end','endsea-far', 'diagram-preview', 'handoff','levitite','levitite-ponder','levitite-stress','scene-store','scene-store-auxiliary','frame-execution','source-pack') and not os.environ.get('RADIANCE_SCENE_CAPTURE'):
             inputs += ('voxy',)
         for name in inputs:
             path = Path(local['inputs'][name])
@@ -391,6 +482,19 @@ def run(mode, label, core, extra=None, reuse_cache=None, shader_pack=None, shade
     (case / 'classpath.args').write_text('-cp\n"' + argument + '"\n', encoding='utf8')
     java = next((Path.home() / '.gradle/jdks').glob('eclipse_adoptium-21*/bin/java.exe'))
     moddev = ROOT / f'versions/{TARGET}/build/moddev'
+    width, height = (2560, 1440) if optics else (1920, 1080)
+    program = moddev / 'packagedClientRunProgramArgs.txt'
+    overrides = {'--username': 'RecRivenVI', '--width': str(width), '--height': str(height)}
+    if optics:
+        # ModDev already supplies all three. A duplicate flag can select the
+        # development viewport instead of the one used for these measurements.
+        lines = program.read_text(encoding='utf8').splitlines()
+        for option, value in overrides.items():
+            if lines.count(option) != 1:
+                raise ValueError('Expected exactly one ModDev option ' + option)
+            lines[lines.index(option) + 1] = value
+        program = case / 'optics-program.args'
+        program.write_text('\n'.join(lines) + '\n', encoding='utf8')
     args = [str(java),
             f'-javaagent:{ROOT / "components/render_diagnostics/build/benchmark-support/radiance-benchmark-agent.jar"}',
             f'-agentpath:{ROOT / "components/render_diagnostics/build/native/aftermath/RelWithDebInfo/radiance-aftermath-agent.dll"}=gpu-diagnostics',
@@ -399,12 +503,18 @@ def run(mode, label, core, extra=None, reuse_cache=None, shader_pack=None, shade
             '-Dradiance.audit.correctnessOnly=true',
             '-Dradiance.extra.sourceAudit=true',
             '-Dradiance.audit.worldMaterials134=' + mode, '-Dvalidation.result=' + str(case),
-            '-Dradiance.audit.cityWidth=1920', '-Dradiance.audit.cityHeight=1080',
+            f'-Dradiance.audit.cityWidth={width}', f'-Dradiance.audit.cityHeight={height}',
             '-Dradiance.audit.cityBorderless=true',
             f'-XX:StartFlightRecording=filename={case / "startup.jfr"},settings=profile,dumponexit=true,maxsize=32m',
             f'@{case / "classpath.args"}', f'@{moddev / "packagedClientRunVmArgs.txt"}',
-            '-Xmx4G', f'@{moddev / "packagedClientRunProgramArgs.txt"}',
-            '--username', 'RecRivenVI', '--width', '1920', '--height', '1080']
+            '-Xmx12G' if optics else '-Xmx4G', f'@{program}']
+    if not optics:
+        for option, value in overrides.items():
+            args.extend((option, value))
+    if mode == 'wave2-case-b':
+        args.insert(1, '-Dradiance.audit.verifyFailedExternalRebuild=true')
+    if mode == 'source-admission':
+        args.insert(1, '-Dradiance.audit.unregisteredSource=true')
     if mode != 'startup':
         args += ['--quickPlaySingleplayer', 'Audit Benchmark']
     if profile_seconds:
@@ -414,10 +524,17 @@ def run(mode, label, core, extra=None, reuse_cache=None, shader_pack=None, shade
         args.insert(1, '-Xms512M')
         args[next(i for i,value in enumerate(args) if value.startswith('-Xmx'))] = '-Xmx16G'
     env = dict(os.environ, MCVR_DEVICE_LOSS_TRACE='1', MCVR_LOCAL_AFTERMATH='1')
+    if optics:
+        args = [value for value in args if not value.startswith('-XX:StartFlightRecording=')]
+        env.update(RADIANCE_SER_MODE=optical_audit or 'auto',
+                   RADIANCE_SHARC_AUDIT='1' if optical_audit is not None else '0',
+                   RADIANCE_NATIVE_FRAME_WORKER='1', RADIANCE_CAPTURE_CENTER_FRACTION='0.16')
+        env.pop('RADIANCE_CAPTURE_SINGLE_FRAME', None)
+        env.pop('RADIANCE_REPLAY_LIVE_SEED', None)
     if mode in ('reconstruction-nrd', 'reconstruction-rr'):
         env['RADIANCE_SER_MODE'] = '0'
         env.pop('RADIANCE_RECONSTRUCTION', None)
-    if mode == 'light-toggle':
+    if mode == 'light-toggle' or city or cost:
         env['RADIANCE_CHUNK_PERF'] = '1'
     if mode == 'frame-execution':
         write(case/'frame-execution-input.json', dict(worker=env.get('RADIANCE_NATIVE_FRAME_WORKER'),
@@ -429,7 +546,19 @@ def run(mode, label, core, extra=None, reuse_cache=None, shader_pack=None, shade
         env['RADIANCE_CHUNK_PERF'] = '1'
     if mode == 'levitite':
         env['RADIANCE_AUDIT_COMPUTED_SURFACES'] = '1'
-    if mode in ('pbr-distance', 'optical-motion'):
+    if optical_water:
+        args[1:1] = ['-Dradiance.audit.paneCapture=true', '-Dradiance.audit.capture=true']
+        env['RADIANCE_CAPTURE_CENTER_FRACTION'] = '0.94'
+        env['RADIANCE_CAPTURE_SINGLE_FRAME'] = '1'
+    if balance or cost:
+        args[1:1] = ['-Dradiance.audit.nativePerformance=true', '-Dradiance.audit.profileControl=true']
+    if balance:
+        if tilted:
+            args.insert(1, '-Dradiance.audit.tiltedCity=true')
+        args.insert(1, '-Dradiance.audit.capture=true')
+        env['RADIANCE_CAPTURE_CENTER_FRACTION'] = '0.78'
+        env['RADIANCE_CAPTURE_SINGLE_FRAME'] = '1'
+    if mode in ('optical-quality', 'optical-coverage', 'pbr-distance', 'optical-motion'):
         args.insert(1, '-Dradiance.audit.capture=true')
     if mode == 'display':
         args = [value for value in args if not value.startswith('-XX:StartFlightRecording=')]
@@ -445,7 +574,7 @@ def run(mode, label, core, extra=None, reuse_cache=None, shader_pack=None, shade
         write(case / 'process.json', dict(pid=process.pid))
         stopped = threading.Event()
         observers = [threading.Thread(target=memory_diagnostics.observe, args=(case, stopped, process.pid), daemon=True)]
-        if mode in ('levitite-stress', 'media') or os.environ.get('RADIANCE_SCENE_CAPTURE'):
+        if mode in ('levitite-stress', 'media', 'optical-balance', 'optical-cost') or os.environ.get('RADIANCE_SCENE_CAPTURE'):
             from vanilla_performance import monitor
             from renderer_campaign import observe_wddm
             observers.extend([threading.Thread(target=monitor, args=(case, stopped, process.pid), daemon=True),
@@ -453,7 +582,7 @@ def run(mode, label, core, extra=None, reuse_cache=None, shader_pack=None, shade
         for observer in observers:
             observer.start()
         try:
-            deadline = time.monotonic() + (480 if mode.startswith('scene-store') else 300)
+            deadline = time.monotonic() + (480 if cost or balance or mode.startswith('scene-store') else 300)
             profile_requested = False
             profile_ready_at = None
             while process.poll() is None and time.monotonic() < deadline:
@@ -479,7 +608,7 @@ def run(mode, label, core, extra=None, reuse_cache=None, shader_pack=None, shade
             stopped.set()
             for observer in observers:
                 observer.join(timeout=16)
-    retain_completed_run(case, process.returncode)
+    retain_completed_run(case, process.returncode, optical_water=optical_water, optical_audit=optical_audit)
 
 
 def verify_display_output(case):
@@ -624,6 +753,177 @@ def verify_optical_motion(case):
     return {root: {label: captures[root, label] for label in labels} for root in sorted({root for root, _ in captures})}
 
 
+def settings_visits(log, visits, tone):
+    """Associate each screen return with the actual native update or rebuild."""
+    expected = ['monochrome', 'restore'] if tone else [
+        'view', 'inspect', 'revert', 'features', 'apply', 'reload', 'reopen']
+    windows = re.findall(r'SETTINGS_VISIT begin (\w+)\s(.*?)SETTINGS_VISIT end ', log, re.DOTALL)
+    if [action for action, _ in windows] != expected or [v['action'] for v in visits] != expected:
+        raise ValueError('Missing or reordered render settings visits')
+    cases = {}
+    for (_, trace), visit in zip(windows, visits):
+        name = visit['action']
+        rebuild = name in ('apply', 'reload')
+        count = len(re.findall(r'radiance-recreate[^\n]*rebuild images=[^\n]*worldChanged=1', trace))
+        updates = trace.count('Applied runtime attributes to ')
+        ok = (count == int(rebuild) and updates == int(tone)
+              and visit['immediateReturn'] == (not rebuild)
+              and visit['packWrite'] == (name == 'apply')
+              and (visit['yamlWrite'] if tone else not visit['yamlWrite'] or name == 'apply'))
+        cases[name] = dict(**visit, rebuilds=count, updates=updates, passed=ok)
+    return dict(visits=cases, passed=all(item['passed'] for item in cases.values()))
+
+
+def publication_pixels(case, mode):
+    """Check what the fixed world fixture displayed, independent of Java callback counts."""
+    from PIL import Image
+    import numpy as np
+
+    def frame(name):
+        with Image.open(case / 'screenshots' / (name + '.png')) as shot:
+            if shot.size != (1920, 1080):
+                raise ValueError('Publication fixtures require the audited 1920x1080 viewport')
+            return np.asarray(shot.convert('RGB'), dtype=np.int16)
+
+    def warmth(pixels):
+        return float((pixels[:, :, 0] - pixels[:, :, 2]).mean())
+
+    if mode in ('wave2-case-b', 'wave2-case-b-restart'):
+        labels = ('restarted',) if mode.endswith('restart') else (
+            'valid-ext', 'after-failed-rebuild', 'default-reloaded', 'before-restart')
+        samples = {}
+        for tag in labels:
+            rgb = frame('case-b-' + tag)
+            left = warmth(rgb[270:810, 180:630])
+            right = warmth(rgb[270:810, 1290:1740])
+            marked = left > 45 and right < -45
+            samples[tag] = dict(leftRedMinusBlue=left, rightRedMinusBlue=right,
+                                passed=marked == (tag != 'default-reloaded'))
+        return dict(passed=all(row['passed'] for row in samples.values()), samples=samples)
+
+    if mode == 'particle-sheets':
+        # Unobstructed rows of the flame grid above the equipment stands.
+        r, g, b = np.moveaxis(frame('flame-256')[434:579, 811:1104], 2, 0)
+        orange = (r > g + 12) & (r > b + 24) & (g > b + 6)
+        rows = int((orange.sum(axis=1) > 12).sum())
+        cols = int((orange.sum(axis=0) > 5).sum())
+        return dict(flamePixels=int(orange.sum()), rows=rows, columns=cols,
+                    passed=rows >= 95 and cols >= 205 and 5100 <= int(orange.sum()) <= 9500)
+
+    if mode == 'pipeline-tone':
+        # The probe changes the actual saturation slider, not the screenshot data.
+        def chroma(name):
+            rgb = frame('tone-' + name)[135:-135, 240:-240]
+            return float(np.ptp(rgb, axis=2).mean())
+
+        a, b, c = (chroma(k) for k in ('before', 'zero', 'after'))
+        return dict(chromaBefore=a, chromaAtZero=b, chromaAfter=c,
+                    passed=min(a, c) > 3 and b < 1 and c > a * .7)
+
+    if mode == 'actor-layers':
+        def signals(image):
+            # Each mask samples one fixed subject, including after changing its equipment.
+            def region(x, y, w, h):
+                return np.moveaxis(image[y:y+h, x:x+w], 2, 0)
+
+            def red(r, g, b):
+                return int(((r > 43) & (r > g * 3) & (r > b * 2)).sum())
+
+            def diamond(r, g, b):
+                return int(((b > 40) & (g >= b * .9) & (r < g * .8)).sum())
+
+            r, g, b = region(1525, 353, 72, 47)
+            glow = int(((b > 40) & (r > 20) & (b > g * 1.2) & (r > g * 1.2)).sum())
+            r, g, b = region(330, 476, 139, 207)
+            shell = int(((b > 69) & (g > 70) & (b > r * 1.09)).sum())
+            return dict(spider=red(*region(801, 587, 74, 40)), enderman=glow, charged=shell,
+                        armor=diamond(*region(528, 484, 165, 104)), sword=diamond(*region(480, 530, 80, 60)),
+                        wool=red(*region(1020, 537, 120, 105)))
+
+        frames = {k: signals(frame('actors-' + k)) for k in ('armored', 'changed', 'night')}
+        before = frames['armored']
+        mixed = frame('actors-composite')
+        coating = signals(mixed)
+
+        def glow(image):
+            r,g,b = np.moveaxis(image[590:651, 590:655], 2, 0)
+            return int(((r > 74) & (r > 1.55 * g) & (r > 1.7 * b)).sum())
+
+        legs = [glow(frame('actors-armored')), glow(mixed), glow(frame('actors-changed'))]
+        ok = (before['armor'] > 4000 and before['wool'] > 4500
+              and all(f['armor'] < before['armor'] * .4 and f['wool'] < 250
+                      for f in (frames['changed'], frames['night']))
+              and all(f['spider'] > 300 and f['enderman'] > 110
+                      and f['charged'] > 5000 and f['sword'] > 500 for f in frames.values()))
+        result = json.loads((case / 'world-materials.json').read_text(encoding='utf8'))
+        day, night = (result[k] for k in ('lightmapNoon', 'lightmapNight'))
+        # Keep the two checks off the crosshair and paddles. Both patches are inside
+        # the oak hull and see the submerged lanterns again when the boat is gone.
+        def interior(name):
+            pixels = frame('actors-' + name)
+            return [warmth(pixels[509:583, x:x+100]) for x in (830, 985)]
+
+        boat, pool = interior('boat'), interior('pool')
+        ok = (ok and result['boatInWaterAndRemoved'] and min(boat) > 6 and max(pool) < -3
+              and (result['noon'], result['midnight']) == (6000, 18000)
+            and len(day) == len(night) == 256 and day != night
+            and (day[240] & 255) > (night[240] & 255)
+              and result['declaredStateComparisons'] >= 360 and result['loadedLayerCalls'] >= 40
+            and coating['armor'] > 4000 and coating['sword'] > 500
+            and legs[1] > max(legs[0],legs[2]) + 300)
+        return dict(frames=frames, boatWarmth=boat, poolWarmth=pool, mixed=coating,
+                    legPixels=legs, passed=ok)
+
+    if mode == 'geometry-budget':
+        report = json.loads((case / 'world-materials.json').read_text(encoding='utf8'))
+        wall = [frame(f'panels-{i}') for i in (84, 204, 236)]
+        patch = [warmth(im[486:546, 974:1030]) for im in wall]
+        adjacent = [warmth(im[490:530, 884:932]) for im in wall]
+        ok = (report['requests'] == [2400, 4800, 1280, 1920]
+              and report['definitions'] == [40, 0, 1, 40] and report['fallback'] == [0] * 4
+              and patch[0] < -10 and min(patch[1:]) > 40 and max(adjacent) < -10)
+        return dict(patch=patch, adjacent=adjacent, passed=ok)
+
+    if mode == 'block-publication':
+        # The gold tile moves one block up for four frames. The idle background is blue.
+        lower, raised = frame('publication-96'), frame('publication-127')
+        top = [warmth(f[382:459, 1029:1107]) for f in (lower, raised)]
+        bottom = [warmth(f[520:572, 1030:1106]) for f in (lower, raised)]
+        return dict(top=top, bottom=bottom, passed=top[0] < 0 and top[1] > 30
+                    and bottom[0] > 30 and bottom[0] - bottom[1] > 25)
+
+    live, hidden, canceled = (frame('listener-' + str(index)) for index in (72, 108, 150))
+    # The listener can emit geometry, hide the labels, then cancel the framed stone.
+    marker = [warmth(f[430:476, 724:790]) for f in (live, hidden, canceled)]
+    labels = [[int((f[y:y+h, x:x+w, 0] > 77).sum()) for f in (live, hidden, canceled)]
+              for x, y, w, h in ((925, 442, 72, 24), (1114, 416, 82, 28))]
+    item = [warmth(f[504:525, 950:970]) for f in (live, hidden, canceled)]
+    return dict(marker=marker, labels=labels, item=item, passed=marker[0] > 25
+                and max(marker[1:]) < 8 and all(a > 100 and max(b, c) < 40 for a, b, c in labels)
+                and max(abs(item[0]), abs(item[1])) < 12 and item[2] > 25)
+
+def preview_pixels(directory):
+    from PIL import Image
+    import numpy as np
+    stats = {}
+    passed = True
+    for target in ('fbo', 'finalFbo', 'screen'):
+        stats[target] = {}
+        for frame in ('initial', 'rotated', 'note', 'scale3', 'reloaded'):
+            path = (directory/'screenshots'/('diagram-' + frame + '.png') if target == 'screen'
+                    else directory/'diagram-parity'/(frame + '-' + target + '.png'))
+            with Image.open(path) as image:
+                rgb = np.asarray(image.convert('RGB'))
+                sizes = list(image.size)
+            variation = int(np.count_nonzero(np.any(rgb != rgb[0, 0], axis=2)))
+            stats[target][frame] = dict(size=sizes, varied=variation, sha256=digest(path))
+            passed &= variation >= 100
+        samples = stats[target]
+        passed &= (samples['initial']['sha256'] != samples['rotated']['sha256']
+                   and samples['scale3']['size'] == samples['reloaded']['size'])
+    return dict(passed=passed, targets=stats)
+
+
 def contact_faces_result(case):
     from PIL import Image
 
@@ -651,7 +951,7 @@ def contact_faces_result(case):
                 acrossSection=next(iter(relations)) if len(relations) == 1 else None, cases=cases)
 
 
-def retain_completed_run(case, exit_code):
+def retain_completed_run(case, exit_code, *, optical_water, optical_audit):
     # Read evidence back before recycling its environment. Fault evidence is never discarded.
     evidence_hashes = {}
     def retain(archive, path):
@@ -662,10 +962,13 @@ def retain_completed_run(case, exit_code):
         for relative in ('options.txt','radiance/options.properties','radiance/pipeline.yaml','radiance/shaders/world/ray_tracing/default.zip.txt','radiance/shaders/world/ray_tracing/vanilla-pt.zip.txt','radiance/shaders/world/ray_tracing/advanced.zip.txt'):
             path=CLIENT/relative
             if path.is_file():retain(archive,path)
+        sidecar = CLIENT / 'shaderpacks/wave2-valid-v1.zip.txt'
+        if sidecar.is_file():
+            retain(archive, sidecar)
         for pattern in ('hs_err_pid*','*.nv-gpudmp','radiance-*.log','radiance-*.jsonl'):
             for path in CLIENT.glob(pattern):
                 if path.is_file(): retain(archive, path)
-        for directory in ('logs', 'crash-reports', 'gpu-diagnostics', 'radiance-gpu-shaders', 'radiance-audit', 'screenshots', 'computed-surface-audit', 'radiance-display-captures', 'radiance-world-captures', 'radiance-nrd-captures'):
+        for directory in ('logs', 'crash-reports', 'gpu-diagnostics', 'radiance-gpu-shaders', 'radiance-audit', 'screenshots', 'diagram-parity', 'computed-surface-audit', 'radiance-display-captures', 'radiance-world-captures', 'radiance-nrd-captures'):
             for path in (CLIENT / directory).rglob('*'):
                 if path.is_file():
                     retain(archive, path)
@@ -674,8 +977,8 @@ def retain_completed_run(case, exit_code):
             if hashlib.sha256(archive.read(name)).hexdigest() != expected:
                 raise RuntimeError('Evidence readback failed; client retained: ' + name)
     write(case / 'evidence-index.json', evidence_hashes)
+    from takeover_experiment import archive
     if (CLIENT/'radiance/cache').is_dir():
-        from takeover_experiment import archive
         archive([p for p in (CLIENT/'radiance/cache').rglob('*') if p.is_file()],CLIENT,case/'owned-cache.zip')
     # Keep this bounded case's captures directly viewable after retiring its copied client.
     for path in (CLIENT / 'screenshots').glob('*.png'):
@@ -691,7 +994,16 @@ def retain_completed_run(case, exit_code):
             write(case/'DEVICE_LOST.json', dict(case=str(case), automaticRetry=False))
     requested='shader-packs/startup-isolation.zip' if (case/'shader-isolation.json').exists() else 'shaders/world/ray_tracing/'+json.loads((case/'algorithm.json').read_text())['builtIn']+'.zip'
     actual = recorded_shader_pack((CLIENT/'radiance/pipeline.yaml').read_text(encoding='utf8'), log)
-    algorithm_matches=actual==requested
+    contract = case / 'external-selection.json'
+    external_verified = True
+    if contract.is_file():
+        selection = json.loads(contract.read_text())
+        if not selection['restart']:
+            requested = str((CLIENT / 'shaderpacks/wave2-valid-v1.zip').resolve())
+        external_verified = (
+            'external algorithm pack initialized:' in log
+            and all(digest(CLIENT / 'shaderpacks' / name) == sha for name, sha in selection['hashes'].items()))
+    algorithm_matches=actual==requested and external_verified
     write(case/'algorithm-result.json',dict(requested=requested,actual=actual,matches=algorithm_matches))
     passed = report.is_file() and json.loads(report.read_text())['passed'] and not lost and algorithm_matches
     mode = json.loads(report.read_text()).get('mode') if report.is_file() else None
@@ -699,6 +1011,24 @@ def retain_completed_run(case, exit_code):
         from renderer_settings import reconstruction_result
         result = reconstruction_result(log, ray_reconstruction=mode == 'reconstruction-rr')
         write(case/'reconstruction-result.json', result)
+        passed = result['passed']
+    if passed and mode == 'wave2-case-b':
+        verdict = json.loads(report.read_text())
+        passed = (all(verdict.get(k) for k in ('caseB_badContractRejected', 'caseB_badShaderRejected',
+                                               'caseB_resumedAfterFailedExternalRebuild', 'caseB_validExtSwitched'))
+                  and ('Keeping the running pipeline.' in log or 'Preserved active world pipeline' in log))
+    if passed and mode in ('pipeline-settings', 'pipeline-tone'):
+        result = settings_visits(log, json.loads(report.read_text())['settingsVisits'], mode == 'pipeline-tone')
+        write(case / 'settings-visits.json', result)
+        passed = result['passed']
+    if passed and mode in ('block-publication', 'entity-publication', 'geometry-budget', 'actor-layers',
+                           'particle-sheets', 'pipeline-tone', 'wave2-case-b', 'wave2-case-b-restart'):
+        result = publication_pixels(case, mode)
+        write(case / 'publication-pixels.json', result)
+        passed = result['passed']
+    if passed and mode == 'diagram-preview':
+        result = preview_pixels(CLIENT)
+        write(case/'diagram-pixels.json', result)
         passed = result['passed']
     if passed and mode == 'far-coordinates':
         result = far_coordinate_result(case)
@@ -716,8 +1046,33 @@ def retain_completed_run(case, exit_code):
         verify_display_output(case)
     if passed and mode == 'optical-motion':
         write(case / 'optical-motion-result.json', verify_optical_motion(case))
+    if passed and optical_water:
+        from optical_quality import verify_water
+        result = verify_water(case)
+        write(case / 'optical-water.json', result)
+        passed = result['passed']
+    if passed and mode in ('optical-quality', 'optical-coverage', 'optical-city', 'optical-balance', 'optical-cost'):
+        from optical_quality import verify
+        result = verify(case, audit=optical_audit is not None)
+        if optical_audit is not None:
+            modes = set(re.findall(r'SER requested=(\w+) enabled=(\d+)', log))
+            result['diagnosticOnly'] = True
+            result['serModes'] = sorted(modes)
+            result['passed'] = (result['passed'] and len(modes) == 1
+                                and all(m == optical_audit and (m == 'auto' or m == actual_mode)
+                                        for m, actual_mode in modes))
+        write(case / (mode + '.json'), result)
+        passed = result['passed']
     if (case/'gameplay-settings-input.json').exists() and not (case/'effective-levitite-stress.json').is_file():
         passed = False
+    if passed and not exit_code and (mode == 'wave2-case-b' or mode.startswith('settings-persistence-write-')):
+        # Only carry over settings actually saved by the first process, never its caches or screenshots.
+        paths = [CLIENT / name for name in (
+            'options.txt', 'radiance/options.properties', 'radiance/pipeline.yaml',
+            'radiance/shaders/world/ray_tracing/default.zip.txt')]
+        if mode == 'wave2-case-b':
+            paths.append(CLIENT / 'shaderpacks/wave2-valid-v1.zip.txt')
+        archive(paths, CLIENT, case / 'restart-settings.zip')
     write(case / 'summary.json', dict(exitCode=exit_code, passed=passed,
                                     automaticRetry=False, visualAcceptance='pending'))
     if lost:
@@ -730,7 +1085,7 @@ def retain_completed_run(case, exit_code):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
-    parser.add_argument('mode', choices=('startup', 'end','surfaces','normals','parallax','pbr-distance','media','contact-faces','lights','light-toggle','handoff','levitite','levitite-ponder','levitite-stress','endsea','endsea-end','endsea-far','height','environment','display','scene-store','scene-store-auxiliary','frame-execution','optical-motion','reconstruction-nrd','reconstruction-rr','far-coordinates'))
+    parser.add_argument('mode', choices=('startup', 'end','surfaces','normals','parallax','pbr-distance','media','contact-faces','lights','light-toggle','handoff','levitite','levitite-ponder','levitite-stress','endsea','endsea-end','endsea-far','height','environment','display','scene-store','scene-store-auxiliary','frame-execution','diagram-preview','block-publication','entity-publication','source-admission','source-pack','geometry-budget','particle-sheets', 'moving-models','debug-lines','actor-layers','pipeline-settings','pipeline-tone','settings-persistence-write-stochastic-true-false','settings-persistence-read-stochastic-true-false','wave2-case-b','wave2-case-b-restart','optical-motion','optical-quality','optical-coverage','optical-city','optical-balance','optical-cost','optical-water','reconstruction-nrd','reconstruction-rr','far-coordinates'))
     parser.add_argument('label')
     parser.add_argument('core', type=Path)
     parser.add_argument('--extra', type=Path)
@@ -742,10 +1097,14 @@ if __name__ == '__main__':
                         help='Use byte-verified files from the owned Native build in the isolated instance')
     parser.add_argument('--settings-input')
     parser.add_argument('--settings-archive',type=Path,help='Frozen settings archive in project validation data')
+    parser.add_argument('--city-world', type=Path, help='Phase 1 frozen Newport City archive for optical-city and optical-balance')
+    parser.add_argument('--optical-audit', choices=('auto', '0', '1'),
+                        help='Check optical-balance secondary ray identity. Diagnostic only, not a timing run.')
     parser.add_argument('--shader-pack', type=Path)
     parser.add_argument('--shader-preflight', type=Path)
     parser.add_argument('--workspace-limit-gib', type=int, choices=range(1,WORKSPACE_HARD_LIMIT_GIB+1), default=WORKSPACE_HARD_LIMIT_GIB,
                         help='Combined workspace limit including the estimated runtime reserve')
     arguments = parser.parse_args()
     run(arguments.mode, arguments.label, arguments.core, arguments.extra, arguments.reuse_cache, arguments.shader_pack, arguments.shader_preflight, None if arguments.workspace_limit_suspended else arguments.workspace_limit_gib, arguments.algorithm, arguments.external_limit_gib, arguments.settings_input, arguments.settings_archive,
-        shared_native_runtime=arguments.shared_native_runtime)
+        shared_native_runtime=arguments.shared_native_runtime, city_world=arguments.city_world,
+        optical_audit=arguments.optical_audit)

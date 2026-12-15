@@ -2,7 +2,7 @@ package com.radiance.audit;
 
 import com.radiance.mixin_related.SourceCompatibility;
 
-/** Counts actual altered-source execution; no diagnostic source is accepted by the product. */
+/** Compares a mutating source with a separately applied, read-only accessor. */
 public final class UnregisteredSourceProbe {
     private static long cubes;
 
@@ -10,6 +10,54 @@ public final class UnregisteredSourceProbe {
 
     public static void changedCube() {
         cubes++;
+    }
+
+    static void verifyPack(java.util.Map<String, Object> result) {
+        if (Boolean.getBoolean("radiance.audit.unregisteredSource"))
+            throw new IllegalStateException("Pack admission needs unmodified vanilla sources");
+        var decisions = new java.util.LinkedHashMap<String, Boolean>();
+        for (var source : SourceCompatibility.Source.values())
+            decisions.put(source.name(), SourceCompatibility.compatible(source));
+        for (var type :
+                java.util.List.of(
+                        net.minecraft.client.renderer.entity.EntityRenderer.class,
+                        net.minecraft.client.renderer.entity.LivingEntityRenderer.class,
+                        net.minecraft.client.renderer.entity.player.PlayerRenderer.class,
+                        net.minecraft.client.model.HumanoidModel.class,
+                        net.minecraft.client.renderer.entity.layers.HumanoidArmorLayer.class,
+                        net.minecraft.client.model.AgeableListModel.class,
+                        net.minecraft.client.gui.Font.class,
+                        net.minecraft.client.particle.Particle.class,
+                        net.minecraft.client.particle.FlameParticle.class,
+                        net.minecraft.client.renderer.block.BlockRenderDispatcher.class))
+            decisions.put(type.getName(), SourceCompatibility.declaredProducer(type));
+        result.put("decisions", decisions);
+        var verdicts = SourceCompatibility.coverage();
+        result.put("sources", verdicts);
+        if (decisions.containsValue(false))
+            throw new IllegalStateException("Unexpected source fallback " + decisions);
+        if (verdicts.values().stream()
+                .flatMap(v -> v.evidence().stream())
+                .noneMatch(entry -> entry.contains("Accessor from mod ")))
+            throw new IllegalStateException("No accessor applied in the integration pack");
+    }
+
+    static void verifyAdmission(java.util.Map<String, Object> result) {
+        if (!Boolean.getBoolean("radiance.audit.unregisteredSource"))
+            throw new IllegalStateException("Missing test mutation");
+        verify();
+        var source = SourceCompatibility.Source.BAKED;
+        boolean compatible = SourceCompatibility.compatible(source);
+        var verdict = SourceCompatibility.coverage().get(source.name());
+        result.put("facesAccessor", verdict);
+        result.put("changedCubeCalls", cubes);
+        if (!compatible
+                || verdict.evidence().stream()
+                        .noneMatch(
+                                text ->
+                                        text.contains(
+                                                "radiance-audit.mixins.json:ModelFacesAccessor from mod radiance_probe")))
+            throw new IllegalStateException("Pure accessor was missing or disabled baked models");
     }
 
     public static void verify() {

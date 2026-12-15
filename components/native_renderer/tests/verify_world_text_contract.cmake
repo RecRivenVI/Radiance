@@ -27,19 +27,23 @@ foreach(required_file IN LISTS REQUIRED_TEXT_FILES)
     endif()
 endforeach()
 
-file(READ "${DEFAULT_CONFIG}" config_source)
+file(READ "${DEFAULT_CONFIG}" metadata_source)
+file(READ "${MCVR_SOURCE_DIR}/src/core/world_pipeline/primary_hit_stage.cpp" groups_source)
+file(READ "${MCVR_SOURCE_DIR}/src/core/world_pipeline/priority_stage.cpp" priority_source)
+file(READ "${MCVR_SOURCE_DIR}/src/core/render/hit_groups.hpp" canonical_source)
+set(config_source "${metadata_source}\n${groups_source}\n${priority_source}\n${canonical_source}")
 
 foreach(required_marker IN ITEMS
-        "\"name\": \"priority_background\""
-        "\"name\": \"priority_geometry\""
-        "\"name\": \"priority_composite\""
+        "\"priority_background\""
+        "\"priority_geometry\""
+        "\"priority_composite\""
         "priority/priority.rgen"
         "priority/background.rgen"
         "priority/composite.comp"
-        "\"priority_outline\":"
-        "\"text\":"
-        "\"text_intensity\":"
-        "\"text_background\":"
+        "\"priority_outline\""
+        "\"text\""
+        "\"text_intensity\""
+        "\"text_background\""
         text_background_see_through
         text_see_through
         text_intensity_see_through
@@ -57,10 +61,10 @@ foreach(forbidden_marker IN ITEMS
         post_render/render_text.vert
         post_render/render_text.frag
         "\"content\": \"name_tag_see_through\""
-        "\"name\": \"post_render_name_tag\""
+        "\"post_render_name_tag\""
         "\"content\": \"name_tag_normal\""
         text_non_occluding.rahit
-        "\"name\": \"post_render_text\"")
+        "\"post_render_text\"")
     string(FIND "${config_source}" "${forbidden_marker}" marker_index)
     if(NOT marker_index EQUAL -1)
         message(FATAL_ERROR "Local world-text hit-group override remains: ${forbidden_marker}")
@@ -146,9 +150,9 @@ set(native_source "${post_render_source}\n${post_render_header}\n${shader_pack_h
 file(READ "${MCVR_SOURCE_DIR}/src/core/world_pipeline/primary_hit_stage.cpp" world_pt_source)
 foreach(required_marker IN ITEMS
         "worldDir / \"text.rahit\""
-        "for (const char *name : kTextRegularGroups)"
-        "for (const char *name : kTextBackgroundGroups)"
-        "groups.push_back({name, defRchit, textRahit")
+        "groups.push_back({\"text\", defRchit, textRahit"
+        "groups.push_back({\"text_background\", defRchit, textRahit"
+        "if (isPriority) background[\"MCVR_PRIORITY_LAYER\"] = \"2\"")
     string(FIND "${world_pt_source}" "${required_marker}" marker_index)
     if(marker_index EQUAL -1)
         message(FATAL_ERROR "World path tracing is missing text hit-group routing: ${required_marker}")
@@ -237,26 +241,27 @@ foreach(world_ray_source IN ITEMS "${DEFAULT_ROOT}/world/world_trace.glsl")
     endforeach()
 endforeach()
 
-foreach(priority_input_marker IN ITEMS
-        "\"name\": \"priority_background\""
-        "\"name\": \"priority_geometry\""
-        "priority/background.rgen"
-            "\"priority_geometry\","
-        "\"priority_background\"")
-    string(FIND "${config_source}" "${priority_input_marker}" marker_index)
+# Check actual Native registration and recording order instead of retired JSON graph text.
+string(FIND "${groups_source}" "std::unordered_map<std::string, std::string> background;" background_start)
+string(FIND "${groups_source}" "groups.push_back({\"transparent_only\"" background_end)
+if(background_start LESS 0 OR background_end LESS background_start)
+    message(FATAL_ERROR "Native priority text-background registration is missing")
+endif()
+math(EXPR background_length "${background_end} - ${background_start}")
+string(SUBSTRING "${groups_source}" ${background_start} ${background_length} background_registration)
+foreach(marker IN ITEMS
+        "background[\"MCVR_PRIORITY_LAYER\"] = \"2\""
+        "groups.push_back({\"text_background\", defRchit, textRahit, std::nullopt, std::move(background)})")
+    string(FIND "${background_registration}" "${marker}" marker_index)
     if(marker_index EQUAL -1)
-        message(FATAL_ERROR
-            "Priority geometry lacks ordered foreground/background composition: ${priority_input_marker}")
+        message(FATAL_ERROR "Native normal name-tag background route changed: ${marker}")
     endif()
 endforeach()
-
-string(REGEX MATCH
-    "\"text_background\"[ \t\r\n]*:[ \t\r\n]*\\{[ \t\r\n]*\"type\"[ \t\r\n]*:[ \t\r\n]*\"triangle\"[ \t\r\n]*,[ \t\r\n]*\"shaders\"[ \t\r\n]*:[ \t\r\n]*\\{[ \t\r\n]*\"rchit\"[ \t\r\n]*:[ \t\r\n]*\"world/default.rchit\""
-    priority_normal_background_route
-    "${config_source}")
-if(priority_normal_background_route STREQUAL "")
-    message(FATAL_ERROR
-        "Priority background pass must accept normal name-tag backgrounds")
+string(FIND "${priority_source}" "recordRtPass(backgroundPass_" background_index)
+string(FIND "${priority_source}" "recordRtPass(geometryPass_" geometry_index)
+string(FIND "${priority_source}" "GpuStageScope gpuScope(frame, \"priority_composite\")" composite_index)
+if(background_index LESS 0 OR geometry_index LESS background_index OR composite_index LESS geometry_index)
+    message(FATAL_ERROR "Native priority background/foreground/composition recording order changed")
 endif()
 
 foreach(priority_rgen IN ITEMS
@@ -273,7 +278,7 @@ file(READ "${DEFAULT_ROOT}/priority/composite.comp" priority_composite_source)
 foreach(required_marker IN ITEMS
         priorityBackgroundImage
         firstHitClearImage
-        fogImage
+        priorityCompositeImage
         "base.rgb * (1.0 - clamp(background.a"
         "composed * (1.0 - clamp(foreground.a")
     string(FIND "${priority_composite_source}" "${required_marker}" marker_index)

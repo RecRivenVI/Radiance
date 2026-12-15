@@ -17,8 +17,10 @@
 #include "core/vulkan/render_pass.hpp"
 #include "core/vulkan/sbt.hpp"
 #include "core/vulkan/sync.hpp"
+#include "core/vulkan/staging_ring.hpp"
 
 #include <iostream>
+#include <array>
 
 auto commandPoolCout() {
     return mcvr::log::info("CommandPool");
@@ -96,6 +98,7 @@ VkCommandBuffer &vk::CommandBuffer::vkCommandBuffer() {
 }
 
 std::shared_ptr<vk::CommandBuffer> vk::CommandBuffer::begin(VkCommandBufferUsageFlags flags) {
+    cancelStagingUploads(commandBuffer_);
     VkCommandBufferBeginInfo bufferBeginInfo = {};
     bufferBeginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     bufferBeginInfo.flags = flags;
@@ -125,50 +128,57 @@ vk::CommandBuffer::copyToDeviceLocalImage(std::shared_ptr<DeviceLocalImage> devi
 std::shared_ptr<vk::CommandBuffer>
 vk::CommandBuffer::barriersBufferImage(std::vector<BufferMemoryBarrier> bufferBarriers,
                                        std::vector<ImageMemoryBarrier> imageBarriers) {
-    std::vector<VkBufferMemoryBarrier2> vkBufferBarriers;
-    for (int i = 0; i < bufferBarriers.size(); i++) {
-        VkBufferMemoryBarrier2 vkBufferBarrier{};
-        vkBufferBarrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
-        vkBufferBarrier.srcStageMask = bufferBarriers[i].srcStageMask;
-        vkBufferBarrier.srcAccessMask = bufferBarriers[i].srcAccessMask;
-        vkBufferBarrier.dstStageMask = bufferBarriers[i].dstStageMask;
-        vkBufferBarrier.dstAccessMask = bufferBarriers[i].dstAccessMask;
-        vkBufferBarrier.srcQueueFamilyIndex = bufferBarriers[i].srcQueueFamilyIndex;
-        vkBufferBarrier.dstQueueFamilyIndex = bufferBarriers[i].dstQueueFamilyIndex;
-        vkBufferBarrier.buffer = bufferBarriers[i].buffer->vkBuffer();
-        vkBufferBarrier.offset = bufferBarriers[i].offset;
-        vkBufferBarrier.size = bufferBarriers[i].size;
+    return barriersBufferImageSpan(bufferBarriers, imageBarriers);
+}
 
-        vkBufferBarriers.push_back(vkBufferBarrier);
+std::shared_ptr<vk::CommandBuffer>
+vk::CommandBuffer::barriersBufferImageSpan(std::span<const BufferMemoryBarrier> bufferBarriers,
+                                           std::span<const ImageMemoryBarrier> imageBarriers) {
+    std::array<VkBufferMemoryBarrier2, 64> localBuffers{};
+    std::array<VkImageMemoryBarrier2, 64> localImages{};
+    // External packs may exceed the built-in fixed resource count. Only those large lists spill.
+    std::vector<VkBufferMemoryBarrier2> extraBuffers(
+        bufferBarriers.size() > localBuffers.size() ? bufferBarriers.size() : 0);
+    std::vector<VkImageMemoryBarrier2> extraImages(imageBarriers.size() > localImages.size() ? imageBarriers.size() :
+                                                                                               0);
+    auto *buffers = extraBuffers.empty() ? localBuffers.data() : extraBuffers.data();
+    auto *images = extraImages.empty() ? localImages.data() : extraImages.data();
+    for (size_t i = 0; i < bufferBarriers.size(); ++i) {
+        const auto &source = bufferBarriers[i];
+        buffers[i] = {.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+                      .srcStageMask = source.srcStageMask,
+                      .srcAccessMask = source.srcAccessMask,
+                      .dstStageMask = source.dstStageMask,
+                      .dstAccessMask = source.dstAccessMask,
+                      .srcQueueFamilyIndex = source.srcQueueFamilyIndex,
+                      .dstQueueFamilyIndex = source.dstQueueFamilyIndex,
+                      .buffer = source.buffer->vkBuffer(),
+                      .offset = source.offset,
+                      .size = source.size};
     }
-
-    std::vector<VkImageMemoryBarrier2> vkImageBarriers;
-    for (int i = 0; i < imageBarriers.size(); i++) {
-        VkImageMemoryBarrier2 vkImageBarrier{};
-        vkImageBarrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-        vkImageBarrier.srcStageMask = imageBarriers[i].srcStageMask;
-        vkImageBarrier.srcAccessMask = imageBarriers[i].srcAccessMask;
-        vkImageBarrier.dstStageMask = imageBarriers[i].dstStageMask;
-        vkImageBarrier.dstAccessMask = imageBarriers[i].dstAccessMask;
-        vkImageBarrier.oldLayout = imageBarriers[i].oldLayout;
-        vkImageBarrier.newLayout = imageBarriers[i].newLayout;
-        vkImageBarrier.srcQueueFamilyIndex = imageBarriers[i].srcQueueFamilyIndex;
-        vkImageBarrier.dstQueueFamilyIndex = imageBarriers[i].dstQueueFamilyIndex;
-        vkImageBarrier.image = imageBarriers[i].image->vkImage();
-        vkImageBarrier.subresourceRange = imageBarriers[i].subresourceRange;
-
-        vkImageBarriers.push_back(vkImageBarrier);
+    for (size_t i = 0; i < imageBarriers.size(); ++i) {
+        const auto &source = imageBarriers[i];
+        images[i] = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                     .srcStageMask = source.srcStageMask,
+                     .srcAccessMask = source.srcAccessMask,
+                     .dstStageMask = source.dstStageMask,
+                     .dstAccessMask = source.dstAccessMask,
+                     .oldLayout = source.oldLayout,
+                     .newLayout = source.newLayout,
+                     .srcQueueFamilyIndex = source.srcQueueFamilyIndex,
+                     .dstQueueFamilyIndex = source.dstQueueFamilyIndex,
+                     .image = source.image->vkImage(),
+                     .subresourceRange = source.subresourceRange};
     }
-
-    VkDependencyInfo dependencyInfo{};
-    dependencyInfo.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-    dependencyInfo.bufferMemoryBarrierCount = vkBufferBarriers.size();
-    dependencyInfo.pBufferMemoryBarriers = vkBufferBarriers.data();
-    dependencyInfo.imageMemoryBarrierCount = vkImageBarriers.size();
-    dependencyInfo.pImageMemoryBarriers = vkImageBarriers.data();
-    dependencyInfo.dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
-
-    vkCmdPipelineBarrier2(commandBuffer_, &dependencyInfo);
+    const VkDependencyInfo dependency{.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                                      .dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT,
+                                      .bufferMemoryBarrierCount = uint32_t(bufferBarriers.size()),
+                                      .pBufferMemoryBarriers = buffers,
+                                      .imageMemoryBarrierCount = uint32_t(imageBarriers.size()),
+                                      .pImageMemoryBarriers = images};
+    vkCmdPipelineBarrier2(commandBuffer_, &dependency);
+    for (const auto &source : imageBarriers)
+        source.image->noteAccess({source.newLayout, source.dstStageMask, source.dstAccessMask});
     return shared_from_this();
 }
 
@@ -305,6 +315,7 @@ std::shared_ptr<vk::CommandBuffer> vk::CommandBuffer::reset(VkCommandBufferReset
         "vkResetCommandBuffer", [&] { return vkResetCommandBuffer(commandBuffer_, flags); },
         [&](VkResult result, const char *name) { device_->recordFailure(result, name); });
     recording_ = false;
+    cancelStagingUploads(commandBuffer_);
     return shared_from_this();
 }
 
@@ -320,7 +331,7 @@ VkResult vk::CommandBuffer::submitMainQueueIndividual(std::shared_ptr<vk::Device
     submitInfo.pCommandBuffers = &commandBuffer_;
 
     const VkResult result =
-        vkQueueSubmit(device->mainVkQueue(), 1, &submitInfo, fence == nullptr ? VK_NULL_HANDLE : fence->vkFence());
+        device->submit(device->mainVkQueue(), 1, &submitInfo, fence == nullptr ? VK_NULL_HANDLE : fence->vkFence());
     mcvr::diagnostics::device_loss::note("main-queue-submit", result, 1, 0, (uint64_t)commandBuffer_,
                                          (uint64_t)(fence ? fence->vkFence() : VK_NULL_HANDLE), 0,
                                          (uint64_t)device->mainVkQueue());
@@ -348,7 +359,7 @@ VkResult vk::CommandBuffer::submitMainQueue(std::shared_ptr<Device> device, Subm
     vkSubmitInfo.signalSemaphoreCount = signalSemaphores.size();
     vkSubmitInfo.pSignalSemaphores = signalSemaphores.data();
 
-    const VkResult result = vkQueueSubmit(device->mainVkQueue(), 1, &vkSubmitInfo, submitInfo.signalFence);
+    const VkResult result = device->submit(device->mainVkQueue(), 1, &vkSubmitInfo, submitInfo.signalFence);
     mcvr::diagnostics::device_loss::note("main-queue-submit", result, 1, 0, (uint64_t)commandBuffer_,
                                          (uint64_t)submitInfo.signalFence, 0, (uint64_t)device->mainVkQueue());
     if (result != VK_SUCCESS) { device->recordFailure(result, "vkQueueSubmit(CommandBuffer)"); }

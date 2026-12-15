@@ -2,10 +2,10 @@ package com.radiance.api.render;
 
 import com.mojang.blaze3d.vertex.*;
 import com.radiance.client.constant.Constants;
-import com.radiance.client.proxy.vulkan.TextureProxy;
 import com.radiance.client.render.MaterialFaces;
 import com.radiance.client.vertex.PBRVertexConsumer;
 import com.radiance.client.vertex.StorageVertexConsumerProvider;
+import com.radiance.render.contract.TextureHandle;
 import java.util.*;
 import java.util.function.Consumer;
 import net.minecraft.client.Minecraft;
@@ -15,19 +15,22 @@ import org.joml.Vector3dc;
 
 /** Explicit immutable local geometry. Only the source can decide when its contents change. */
 public final class LocalModel implements AutoCloseable {
-    public static final class Instance
-            implements com.radiance.client.vertex.SourceBindings.Owner, AutoCloseable {
+    public static final class Instance implements PersistentInstances.OwnerState, AutoCloseable {
         private final com.radiance.client.vertex.SourceBindings bindings =
                 new com.radiance.client.vertex.SourceBindings();
+        private boolean closed;
 
-        public com.radiance.client.vertex.SourceBindings radiance$bindings() {
-            return bindings;
+        @Override
+        public boolean radiance$isRetired() {
+            return closed;
         }
 
         @Override
         public void close() {
+            if (closed) return;
+            closed = true;
             PersistentInstances.removeOwner(this);
-            bindings.retire();
+            bindings.clear();
         }
     }
 
@@ -35,7 +38,7 @@ public final class LocalModel implements AutoCloseable {
             long id,
             MeshData mesh,
             int type,
-            com.radiance.client.texture.TextureTasks.Owner texture,
+            TextureHandle texture,
             String group,
             com.radiance.render.contract.DrawStateSnapshot state) {}
 
@@ -90,7 +93,7 @@ public final class LocalModel implements AutoCloseable {
                                 RenderResources.geometryIdentity(),
                                 mesh,
                                 type,
-                                TextureProxy.TASKS.owner(texture),
+                                RenderResources.textureHandle(texture),
                                 PBRVertexConsumer.normalizeTextLayerName(layer.name),
                                 state));
             }
@@ -102,19 +105,14 @@ public final class LocalModel implements AutoCloseable {
         }
     }
 
-    public int partCount() {
-        return parts.size();
-    }
-
     public void draw(Instance owner, long identity, RenderSpace space, Vector3dc position) {
-        if (closed) throw new IllegalStateException("Local model closed");
+        if (closed || owner.closed)
+            throw new IllegalStateException("Local model or instance closed");
         batch.reset();
         var matrix = new Matrix4f();
         int ordinal = 0;
         for (var part : parts) {
-            long history =
-                    com.radiance.client.vertex.SourceBindings.localHistory(
-                            owner, identity, ordinal++);
+            long history = owner.bindings.localHistory(identity, ordinal++);
             int vertices = part.mesh.drawState().vertexCount();
             if (batch.selectUnchanged(
                     history,
