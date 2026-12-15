@@ -23,7 +23,7 @@ jobs:
         shell: pwsh
         run: |
           $catalog = Get-Content gradle/libs.versions.toml -Raw
-          foreach ($name in @('python', 'vulkan-sdk')) {
+          foreach ($name in @('python', 'vulkan-sdk', 'spirv-reference-sdk')) {
             $pattern = '(?m)^' + [regex]::Escape($name) + '\s*=\s*"([^"]+)"\s*$'
             $match = [regex]::Match($catalog, $pattern)
             if (-not $match.Success) { throw "Missing build tool version: $name" }
@@ -34,21 +34,39 @@ jobs:
           python-version: ${{ steps.tools.outputs.python }}
       - name: Install render diagnostics dependencies
         run: python -m pip install -r components/render_diagnostics/benchmark/requirements.txt
-      - name: Install Vulkan SDK
+      - name: Restore SPIR-V size reference compiler
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/spirv-reference/Bin/glslc.exe
+          key: glslc-windows-x64-${{ steps.tools.outputs.spirv_reference_sdk }}
+      - name: Install Vulkan SDK and SPIR-V size reference compiler
         shell: pwsh
         env:
           SDK_VERSION: ${{ steps.tools.outputs.vulkan_sdk }}
+          REFERENCE_VERSION: ${{ steps.tools.outputs.spirv_reference_sdk }}
         run: |
-          $installer = Join-Path $env:RUNNER_TEMP 'vulkan-sdk-installer.exe'
+          function Install-VulkanSdkCopy($version, $directory) {
+            $installer = Join-Path $env:RUNNER_TEMP "vulkan-sdk-$version.exe"
+            $url = "https://sdk.lunarg.com/sdk/download/$version/windows/vulkan_sdk.exe?Human=true"
+            Invoke-WebRequest -Uri $url -OutFile $installer
+            $arguments = "--root `"$directory`" --accept-licenses --default-answer --confirm-command install copy_only=1"
+            $process = Start-Process -FilePath $installer -ArgumentList $arguments -WindowStyle Hidden -Wait -PassThru
+            if ($process.ExitCode -ne 0) { throw "Vulkan SDK $version installation failed: $($process.ExitCode)" }
+          }
           $sdk = Join-Path $env:RUNNER_TEMP 'vulkan-sdk'
-          $url = "https://sdk.lunarg.com/sdk/download/$env:SDK_VERSION/windows/vulkan_sdk.exe?Human=true"
-          Invoke-WebRequest -Uri $url -OutFile $installer
-          $arguments = "--root `"$sdk`" --accept-licenses --default-answer --confirm-command install copy_only=1"
-          $process = Start-Process -FilePath $installer -ArgumentList $arguments -WindowStyle Hidden -Wait -PassThru
-          if ($process.ExitCode -ne 0) { throw "Vulkan SDK installation failed: $($process.ExitCode)" }
-          foreach ($file in @('Include/vulkan/vulkan.h', 'Include/shaderc/shaderc.hpp', 'Lib/vulkan-1.lib', 'Lib/shaderc_combined.lib', 'Bin/glslangValidator.exe')) {
+          Install-VulkanSdkCopy $env:SDK_VERSION $sdk
+          foreach ($file in @('Include/vulkan/vulkan.h', 'Include/shaderc/shaderc.hpp', 'Lib/vulkan-1.lib', 'Lib/shaderc_combined.lib', 'Bin/glslangValidator.exe', 'Bin/glslc.exe', 'Bin/spirv-val.exe')) {
             if (-not (Test-Path (Join-Path $sdk $file))) { throw "Vulkan SDK file missing: $file" }
           }
+          $reference = Join-Path $env:RUNNER_TEMP 'spirv-reference'
+          $compiler = Join-Path $reference 'Bin/glslc.exe'
+          if (-not (Test-Path -LiteralPath $compiler -PathType Leaf)) {
+            Install-VulkanSdkCopy $env:REFERENCE_VERSION $reference
+          }
+          if ((Get-FileHash -LiteralPath $compiler -Algorithm SHA256).Hash -ne '6193189b7855666d1ef5104c4a759ca26d15fa85e2c1c5ea6c1e1b24a37c0e4b') {
+            throw "Unexpected SPIR-V reference compiler for SDK $env:REFERENCE_VERSION"
+          }
+          "SPIRV_REFERENCE_GLSLC=$compiler" >> $env:GITHUB_ENV
           "VULKAN_SDK=$sdk" >> $env:GITHUB_ENV
           (Join-Path $sdk 'Bin') >> $env:GITHUB_PATH
           & (Join-Path $sdk 'Bin/glslangValidator.exe') --version

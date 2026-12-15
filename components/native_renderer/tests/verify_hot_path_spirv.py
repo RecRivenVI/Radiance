@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -9,6 +10,12 @@ from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
 
+# The optimizer and front end both affect the byte counts, even with unchanged GLSL.
+REFERENCE_BUILD = (
+    "shaderc v2026.1 v2026.1",
+    "spirv-tools v2026.1 v2022.4-1089-gfbe4f3ad",
+    "glslang 11.1.0-1366-gf0bd0257",
+)
 COMMON = {
     "MCVR_SHARC_AUDIT": "0",
     "RADIANCE_COVERAGE_MODE": "2",
@@ -87,6 +94,25 @@ def attribute_definitions(pack):
     return definitions
 
 
+def compiler_build(compiler):
+    lines = subprocess.check_output([str(compiler), "--version"], text=True).splitlines()
+    return tuple(line.strip() for line in lines if line.strip().startswith(("shaderc ", "spirv-tools ", "glslang ")))
+
+
+def compile_validated(compiler, validator, pack, shader, definitions, output):
+    subprocess.run(
+        [str(compiler), "--target-env=vulkan1.4", "-O", f"-I{pack}",
+         *(f"-D{key}={value}" for key, value in definitions.items()),
+         str(pack / "world" / shader), "-o", str(output)],
+        check=True,
+    )
+    subprocess.run(
+        [str(validator), "--target-env", "vulkan1.4", "--scalar-block-layout", str(output)],
+        check=True,
+    )
+    return output.stat().st_size
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pack", type=Path, required=True)
@@ -99,6 +125,18 @@ def main():
     baselines = json.loads(args.baseline.read_text(encoding="utf-8"))
     if baselines.keys() != VARIANTS.keys() or any(type(size) is not int or size <= 0 for size in baselines.values()):
         parser.error("The baseline must list a positive SPIR-V byte count for every hot path.")
+    reference = Path(os.environ.get("SPIRV_REFERENCE_GLSLC", args.glslc))
+    build = compiler_build(reference)
+    if build != REFERENCE_BUILD:
+        parser.error(
+            f"The SPIR-V size baseline requires {', '.join(REFERENCE_BUILD)}. "
+            f"Found {', '.join(build)} at {reference}. Set SPIRV_REFERENCE_GLSLC to the glslc "
+            "from spirv-reference-sdk in gradle/libs.versions.toml."
+        )
+    separate = not reference.samefile(args.glslc)
+    print(f"SPIR-V size reference: {reference} ({', '.join(build)})", flush=True)
+    if separate:
+        print(f"Additional SDK validation: {args.glslc} ({', '.join(compiler_build(args.glslc))})", flush=True)
     args.work_dir.mkdir(parents=True, exist_ok=True)
     regressions = []
     with TemporaryDirectory(dir=args.work_dir) as directory:
@@ -110,17 +148,10 @@ def main():
         for label, (shader, variant) in VARIANTS.items():
             output = work / (label + ".spv")
             definitions = {**common, **variant}
-            subprocess.run(
-                [str(args.glslc), "--target-env=vulkan1.4", "-O", f"-I{pack}",
-                 *(f"-D{key}={value}" for key, value in definitions.items()),
-                 str(pack / "world" / shader), "-o", str(output)],
-                check=True,
-            )
-            subprocess.run(
-                [str(args.spirv_val), "--target-env", "vulkan1.4", "--scalar-block-layout", str(output)],
-                check=True,
-            )
-            size = output.stat().st_size
+            if separate:
+                sdk_size = compile_validated(args.glslc, args.spirv_val, pack, shader, definitions, work / "sdk.spv")
+                print(f"SDK {label}: {sdk_size:,} B", flush=True)
+            size = compile_validated(reference, args.spirv_val, pack, shader, definitions, output)
             baseline = baselines[label]
             growth = 100 * (size - baseline) / baseline
             print(f"{label}: {size:,} B (baseline {baseline:,} B, {growth:+.2f}%)", flush=True)

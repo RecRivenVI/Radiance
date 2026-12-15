@@ -35,7 +35,9 @@
 
 ## 验收
 
-`mcvr.shaders` 用 Vulkan SDK 的 `glslc -O` 编译已安装内置算法包的成像、分层覆盖、NRD 和 SHaRC 更新热路径，并用 `spirv-val` 校验。任一变体超过 [SPIR-V 基线](../../components/native_renderer/tests/hot_path_spirv_baseline.json) 3% 即失败。确认实际性能后，在同次变更中显式更新对应字节数。基线使用 Vulkan SDK 1.4.341.1 生成。
+`mcvr.shaders` 用当前 Vulkan SDK 的 `glslc -O` 编译内置算法包的 20 个热路径变体，并用 `spirv-val` 校验。体积检查固定使用[版本目录](../../gradle/libs.versions.toml)中 `spirv-reference-sdk` 对应的编译器。任一变体超过 [SPIR-V 基线](../../components/native_renderer/tests/hot_path_spirv_baseline.json) 3% 即失败。
+
+本机编译器与基线一致时只编译一次。工具版本不符时，将环境变量 `SPIRV_REFERENCE_GLSLC` 指向参考 SDK 的 `Bin/glslc.exe`，再执行检查。两套编译器使用同一份源码、宏和参数，两份输出都须通过校验。升级参考编译器时先用同一份已验收的包核对差异并确认实际性能，再同步更新编译器标识和基线。
 
 发行 JAR 位于 `versions/1.21.1-neoforge/build/libs/`；GAME JAR 位于 Target 的 `build/intermediates/`。目标是 `check`、`verifyRelease` 与显式 GPU 测试成功，标题界面日志包含 Radiance 且无崩溃报告。
 
