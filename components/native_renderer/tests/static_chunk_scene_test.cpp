@@ -1,4 +1,4 @@
-#include "core/render/static_chunk_scene.hpp"
+#include "core/render/scene_metadata_layout.hpp"
 #include "core/world_pipeline/scene_origin.hpp"
 #include "core/render/scene_table.hpp"
 #include <algorithm>
@@ -21,6 +21,10 @@ struct Published {
     std::vector<std::string> groups{"water", "block"};
     std::vector<uint32_t> flags{mcvr::faces::back, 0};
     std::shared_ptr<vk::BLAS> blas = std::make_shared<vk::BLAS>();
+    std::array<mcvr::ChunkBlasPartition, 1> partitions() const {
+        return {{{blas, 0, 2, uint8_t(mcvr::chunkGeometry::ChunkTraversalBucket::nonOpaque),
+                  VkDeviceAddress(uintptr_t(blas.get()))}}};
+    }
     std::shared_ptr<const mcvr::medium::Mesh> medium;
     glm::ivec3 origin{30000000, -64, -30000000};
 };
@@ -34,9 +38,9 @@ struct Fixture {
             auto &p = slots.at(slot);
             // Owner of the arrays, like ChunkRenderData in production. No cycle.
             auto metadata = std::make_shared<mcvr::ChunkSceneMetadata>(p, 2, p->indices, p->positions, p->materials,
-                                                                       p->groups, p->flags);
+                                                                       p->groups, p->flags, p->partitions());
             metadata->mediumMesh = p->medium;
-            next->add(slot, p->origin, p->blas, metadata, VkDeviceAddress(uintptr_t(p->blas.get())));
+            next->add(slot, p->origin, metadata);
         }
         return next;
     }
@@ -44,64 +48,68 @@ struct Fixture {
 void compare(const mcvr::StaticChunkScene &scene, const Fixture &fixture, uint32_t dynamicCount, glm::dvec3 camera) {
     std::vector<uint32_t> offsets(dynamicCount, 0), referenceOffsets = offsets;
     std::vector<mcvr::hitgroups::Id> groups(dynamicCount, mcvr::hitgroups::intern("prefix")), refGroups = groups;
-    std::vector<uint64_t> indices(dynamicCount, 3), positions(dynamicCount, 4), materials(dynamicCount, 5);
-    std::vector<uint64_t> lastI(dynamicCount, 6), lastP(dynamicCount, 7);
-    auto refI = indices, refP = positions, refM = materials, refLI = lastI, refLP = lastP;
-    std::vector<vk::VertexFormat::InstanceAppearance> appearance(dynamicCount), refA = appearance;
-    scene.append(dynamicCount, offsets, groups, indices, positions, materials, lastI, lastP, appearance);
+    mcvr::SceneMetadataScratch expected;
+    auto &columns = expected.geometry;
+    columns.indices.resize(dynamicCount, 3);
+    columns.positions.resize(dynamicCount, 4);
+    columns.materials.resize(dynamicCount, 5);
+    columns.lastIndices.resize(dynamicCount, 6);
+    columns.lastPositions.resize(dynamicCount, 7);
+    columns.appearances.resize(dynamicCount);
+    scene.appendHeader(dynamicCount, offsets, groups);
     uint32_t base = dynamicCount;
     scene.eachInstance([&](const auto &page, size_t i) {
         const auto &entry = page.instances[i];
         const auto &p = fixture.slots.at(entry.slot);
-        mcvr::ChunkSceneMetadata uncached(p, 2, p->indices, p->positions, p->materials, p->groups, p->flags);
+        mcvr::ChunkSceneMetadata uncached(p, 2, p->indices, p->positions, p->materials, p->groups, p->flags,
+                                          p->partitions());
         referenceOffsets.push_back(base);
-        uncached.append(false, refGroups, refI, refP, refM, refLI, refLP, refA);
+        uncached.append(false, columns, &refGroups);
         base += 2;
     });
-    check(offsets == referenceOffsets && groups == refGroups && indices == refI && positions == refP &&
-          materials == refM && lastI == refLI && lastP == refLP);
-    check(appearance.size() == refA.size());
-    check(!std::memcmp(appearance.data(), refA.data(), appearance.size() * sizeof(appearance[0])));
-    // Production upload layout: dynamic prefix + immutable primary chunks + external suffix.
-    auto compareUpload = [&]<class T>(const std::vector<T> &flat,
-                                      mcvr::StaticPageField<T> mcvr::StaticChunkPage::*member) {
-        std::vector<T> changing(flat.begin(), flat.begin() + dynamicCount);
-        auto expected = flat;
-        if (!flat.empty()) {
-            changing.push_back(flat.back());
-            expected.push_back(flat.back());
-        }
-        const auto table = scene.table<T>(changing, dynamicCount, member);
-        check(table.directory == scene.table<T>(changing, dynamicCount, member).directory && table.segments.empty());
-        std::vector<std::byte> packed(table.size());
-        table.write(packed);
-        const auto reference = std::as_bytes(std::span(expected));
-        check(std::equal(packed.begin(), packed.end(), reference.begin(), reference.end()));
-    };
-    compareUpload(refI, &mcvr::StaticChunkPage::indices);
-    compareUpload(refP, &mcvr::StaticChunkPage::positions);
-    compareUpload(refM, &mcvr::StaticChunkPage::materials);
-    compareUpload(refLI, &mcvr::StaticChunkPage::lastIndices);
-    compareUpload(refLP, &mcvr::StaticChunkPage::lastPositions);
-    compareUpload(refA, &mcvr::StaticChunkPage::appearances);
+    check(offsets == referenceOffsets && groups == refGroups);
+    // Dense snapshots have a dynamic prefix, the primary chunks and an external suffix.
+    for (bool suffix : {false, true}) {
+        mcvr::SceneMetadataScratch changing;
+        mcvr::forEachGeometryColumn(
+            [&](auto &rows, const auto &flat) {
+                rows.assign(flat.begin(), flat.begin() + dynamicCount);
+                if (suffix && !flat.empty()) rows.push_back(flat.back());
+            },
+            changing.geometry, columns);
+        const auto input = changing.view();
+        const auto tables = scene.captureTables(input.geometry, dynamicCount, {});
+        const auto again = scene.captureTables(input.geometry, dynamicCount, {});
+        mcvr::forEachGeometryColumn(
+            [&](const auto &table, const auto &second, auto flat) {
+                if (suffix && !flat.empty()) flat.push_back(flat.back());
+                check(table.directory == second.directory && table.segments.empty());
+                std::vector<std::byte> packed(table.size());
+                table.write(packed);
+                const auto reference = std::as_bytes(std::span(flat));
+                check(std::equal(packed.begin(), packed.end(), reference.begin(), reference.end()));
+            },
+            tables, again, columns);
+    }
     // A GPU selector uses the same global geometry offset as the TLAS, including
     // the static directory inserted between dynamic prefix and external suffix.
     for (uint32_t externalCount : {0u, 1u, 3u}) {
-        std::vector<uint64_t> changing(dynamicCount, 0);
-        changing.insert(changing.end(), externalCount, 0);
+        mcvr::SceneMetadataScratch changing;
         const uint64_t lodHeader = 0x123456789abcdef0ull;
-        changing.push_back(lodHeader);
+        mcvr::forEachGeometryColumn([&](auto &rows) { rows.resize(size_t(dynamicCount) + externalCount + 1); },
+                                    changing.geometry);
+        changing.geometry.materials.back() = lodHeader;
         std::vector<uint32_t> geometryOffsets(dynamicCount, 0);
         std::vector<mcvr::hitgroups::Id> geometryGroups;
         scene.appendHeader(dynamicCount, geometryOffsets, geometryGroups);
         const auto geometry = dynamicCount + uint32_t(scene.geometryCount) + externalCount;
         geometryOffsets.push_back(geometry);
-        auto upload = scene.table<uint64_t>(changing, dynamicCount, &mcvr::StaticChunkPage::materials);
+        auto upload = scene.captureTables(changing.view().geometry, dynamicCount, {}).materials;
         std::vector<uint64_t> gpu(upload.size() / sizeof(uint64_t));
         upload.write(std::as_writable_bytes(std::span(gpu)));
         const auto selector = geometryOffsets.back() + 1;
         check(gpu.at(selector - 1) == lodHeader);
-        if (scene.geometryCount) check(gpu.at(changing.size() - 1) != lodHeader);
+        if (scene.geometryCount) check(gpu.at(changing.geometry.materials.size() - 1) != lodHeader);
     }
     std::vector<const mcvr::StaticChunkPage::Instance *> ordered;
     scene.eachInstance([&](const auto &page, size_t i) { ordered.push_back(&page.instances[i]); });
@@ -176,6 +184,104 @@ void compare(const mcvr::StaticChunkScene &scene, const Fixture &fixture, uint32
     check(second.size() == packed.size() &&
           !std::memcmp(second.data(), packed.data(), packed.size() * sizeof(packed[0])));
 }
+
+template <typename T>
+std::vector<T> readRows(const mcvr::SceneTable &table, T unused = {}) {
+    check(table.size() % sizeof(T) == 0);
+    std::vector<T> rows(table.size() / sizeof(T), unused);
+    table.write(std::as_writable_bytes(std::span(rows)));
+    return rows;
+}
+
+void metadataLayout() {
+    using namespace mcvr;
+    Fixture chunks;
+    chunks.slots[0] = std::make_shared<Published>();
+    auto scene = std::make_shared<StaticChunkScene>();
+    scene->add(chunks.build({0}), 2);
+    RigidSceneColumns rigid;
+    rigid.resize(1, 1);
+    rigid.geometry.indices.set(0, 41);
+    rigid.geometry.positions.set(0, 42);
+    rigid.geometry.materials.set(0, 43);
+    rigid.geometry.lastIndices.set(0, 44);
+    rigid.geometry.lastPositions.set(0, 45);
+    vk::VertexFormat::InstanceAppearance appearance{};
+    appearance.textureOverride = 46;
+    rigid.geometry.appearances.set(0, appearance);
+
+    SceneMetadataScratch frame;
+    frame.geometry.indices = {51, 61};
+    frame.geometry.positions = {52, 62};
+    frame.geometry.materials = {53, 63};
+    frame.geometry.lastIndices = {54, 64};
+    frame.geometry.lastPositions = {55, 65};
+    frame.geometry.appearances.resize(2);
+    frame.geometry.appearances[0].textureOverride = 56;
+    frame.geometry.appearances[1].textureOverride = 66;
+    // A rigid model, an entity, the static chunk and an external model, in draw order.
+    frame.offsets = {8, 9, 2, 10};
+    frame.sampleKeys = {{0, 0}, {1, 1}, {2, 2}, {3, 4}};
+    frame.transforms = {glm::mat4(2), glm::mat4(3), glm::mat4(1), glm::mat4(4)};
+    ScenePartitions parts{.chunks = scene,
+                          .rigid = rigid.publish(),
+                          .reserved = {8, 4},
+                          .hostStaticRows = {2, 1},
+                          .staticSampleBase = glm::uvec2(2, 2)};
+    SceneMetadataLayout layout;
+    auto tables = layout.prepare(frame.view(), parts);
+    const auto addresses = readRows<uint64_t>(tables.geometry.indices, 77);
+    check(addresses == std::vector<uint64_t>({77, 77, 11, 12, 77, 77, 77, 77, 41, 51, 61}));
+    check(readRows<uint64_t>(tables.geometry.lastPositions)[8] == 45);
+    check(readRows<uint64_t>(tables.geometry.lastIndices)[10] == 64);
+    check(readRows<vk::VertexFormat::InstanceAppearance>(tables.geometry.appearances)[8].textureOverride == 46);
+    const auto offsets = readRows<uint32_t>(tables.offsets, 99);
+    check(offsets == std::vector<uint32_t>({2, 99, 99, 99, 8, 9, 10}));
+    const auto keys = readRows<glm::uvec2>(tables.sampleKeys);
+    check(keys[0] == glm::uvec2(2, 2) && keys[6] == glm::uvec2(3, 4));
+    const auto history = readRows<glm::mat4>(layout.history(frame.view(), parts));
+    check(history == std::vector<glm::mat4>({glm::mat4(1), glm::mat4(1), glm::mat4(1), glm::mat4(1), glm::mat4(2),
+                                             glm::mat4(3), glm::mat4(4)}));
+
+    // A recording uses dense IDs, in the original order, without spare capacity.
+    const auto dense = scene->captureTables(frame.view().geometry, 1, parts.rigid);
+    check(readRows<uint64_t>(dense.indices) == std::vector<uint64_t>({41, 51, 11, 12, 61}));
+    check(readRows<uint64_t>(dense.positions) == std::vector<uint64_t>({42, 52, 21, 22, 62}));
+    check(readRows<uint64_t>(dense.materials) == std::vector<uint64_t>({43, 53, 31, 32, 63}));
+    check(readRows<vk::VertexFormat::InstanceAppearance>(dense.appearances).back().textureOverride == 66);
+
+    // A normal live frame omits static host rows. Its resident layout must be identical.
+    frame.offsets.erase(frame.offsets.begin() + 2);
+    frame.sampleKeys.erase(frame.sampleKeys.begin() + 2);
+    frame.transforms.erase(frame.transforms.begin() + 2);
+    parts.hostStaticRows = {};
+    const auto compact = layout.prepare(frame.view(), parts);
+    check(readRows<uint32_t>(compact.offsets, 99) == offsets);
+    check(readRows<glm::uvec2>(compact.sampleKeys) == keys);
+    check(readRows<glm::mat4>(layout.history(frame.view(), parts)) == history);
+    check(compact.offsets.leading == tables.offsets.leading);
+    check(compact.sampleKeys.leading == tables.sampleKeys.leading);
+    parts.staticSampleBase = glm::uvec2(7, 17);
+    const auto moved = layout.prepare(frame.view(), parts);
+    check(moved.offsets.leading == compact.offsets.leading);
+    check(readRows<glm::uvec2>(moved.sampleKeys)[0] == glm::uvec2(7, 17));
+    check(readRows<glm::uvec2>(compact.sampleKeys)[0] == glm::uvec2(2, 2));
+
+    frame.clear();
+    const auto empty = layout.prepare(frame.view(), {});
+    check(!empty.offsets.size() && !empty.geometry.positions.size());
+    check(readRows<glm::uvec2>(empty.sampleKeys) == std::vector{glm::uvec2(UINT32_MAX)});
+    parts.rigid = {};
+    const auto onlyStatic = layout.prepare(frame.view(), parts);
+    check(readRows<uint32_t>(onlyStatic.offsets, 99) == std::vector<uint32_t>({2, 99, 99, 99}));
+    check(readRows<glm::uvec2>(onlyStatic.sampleKeys)[0] == glm::uvec2(7, 17));
+    frame.geometry.lastIndices.push_back(5);
+    try {
+        layout.prepare(frame.view(), parts);
+        check(false);
+    } catch (const std::invalid_argument &) {}
+}
+
 void movingWindow() {
     Fixture fixture;
     auto changes = std::make_shared<mcvr::ChunkScenePublications>();
@@ -211,9 +317,9 @@ void movingWindow() {
         auto scene = get();
         check(scene->geometryCount == changes->activeCount() * 2);
         check(scene->residentCount >= scene->geometryCount && scene->residentCount <= 4096);
-        auto dense = scene->table<uint64_t>({}, 0, &mcvr::StaticChunkPage::indices);
+        auto dense = scene->captureTables({}, 0, {}).indices;
         mcvr::SceneTable resident;
-        resident.directory = scene->residentDirectory(&mcvr::StaticChunkPage::indices);
+        resident.directory = scene->residentDirectories().indices;
         std::vector<uint64_t> device(scene->residentCount, UINT64_MAX), capture(scene->geometryCount);
         resident.write(std::as_writable_bytes(std::span(device)));
         dense.write(std::as_writable_bytes(std::span(capture)));
@@ -233,13 +339,20 @@ void movingWindow() {
 
 void partitionOrder() {
     auto p = std::make_shared<Published>();
-    std::vector<mcvr::ChunkBlasPartition> parts{{p->blas, 0, 1}, {std::make_shared<vk::BLAS>(), 1, 1}};
+    using Bucket = mcvr::chunkGeometry::ChunkTraversalBucket;
+    std::vector<mcvr::ChunkBlasPartition> parts{{p->blas, 0, 1, uint8_t(Bucket::opaqueBack), 110},
+                                                {std::make_shared<vk::BLAS>(), 1, 1, uint8_t(Bucket::nonOpaque), 220}};
     auto publish = [&] {
         return std::make_shared<mcvr::ChunkSceneMetadata>(p, 2, p->indices, p->positions, p->materials, p->groups,
                                                           p->flags, parts);
     };
     auto page = std::make_shared<mcvr::StaticChunkPage>();
-    page->add(4, p->origin, p->blas, publish(), 0);
+    page->add(4, p->origin, publish());
+    check(page->packedInstances.at(0).accelerationStructureReference == 110);
+    check(page->packedInstances.at(1).accelerationStructureReference == 220);
+    check(page->packedInstances[0].flags & VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR);
+    check(!(page->packedInstances[1].flags & VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR));
+    check(page->instanceModels[1] == parts[1].blas.get());
     check(page->offsets.size() == 2 && page->offsets[0] == 0 && page->offsets[1] == 1);
     std::swap(parts[0], parts[1]);
     try {
@@ -254,6 +367,29 @@ void partitionOrder() {
 }
 } // namespace
 int main() {
+    {
+        // Same row count after unload; new zero offsets must not reuse the retired directory.
+        mcvr::RigidSceneColumn<uint32_t, 64> column;
+        column.resize(1);
+        column.set(0, 37);
+        const auto old = column.publish();
+        column.resize(0);
+        check(!column.publish());
+        column.resize(1);
+        column.set(0, 0);
+        const auto current = column.publish();
+        if (old == current) {
+            std::cerr << "retired directory reused after empty scene: expected offset 0, stored 37\n";
+            return 26;
+        }
+        uint32_t value;
+        std::memcpy(&value, current->segments.front().bytes.data(), sizeof(value));
+        check(value == 0);
+        std::memcpy(&value, old->segments.front().bytes.data(), sizeof(value));
+        check(value == 37);
+        check(column.publish() == current);
+    }
+    metadataLayout();
     partitionOrder();
     movingWindow();
     {
@@ -342,10 +478,9 @@ int main() {
     check(updated->pages.back() == frame->pages.back() && fixture.visits == 3 && cache.pageBuilds() == 3);
     check(updated->pages.front()->groups.share() == frame->pages.front()->groups.share());
     check(updated->pages.front()->appearances.share() == frame->pages.front()->appearances.share());
-    check(updated->table<uint64_t>({}, 0, &mcvr::StaticChunkPage::lastPositions).directory ==
-          frame->table<uint64_t>({}, 0, &mcvr::StaticChunkPage::lastPositions).directory);
-    check(updated->table<uint64_t>({}, 0, &mcvr::StaticChunkPage::materials).directory !=
-          frame->table<uint64_t>({}, 0, &mcvr::StaticChunkPage::materials).directory);
+    check(updated->captureTables({}, 0, {}).lastPositions.directory ==
+          frame->captureTables({}, 0, {}).lastPositions.directory);
+    check(updated->captureTables({}, 0, {}).materials.directory != frame->captureTables({}, 0, {}).materials.directory);
     compare(*updated, fixture, 11, {0, 1, 2});
     frame.reset();
     retention.beginFrame(2, 0, 3);
@@ -358,10 +493,11 @@ int main() {
         auto source = std::make_shared<Published>();
         std::weak_ptr<Published> weakSource = source;
         std::weak_ptr<vk::BLAS> weak = source->blas;
-        auto metadata = std::make_shared<mcvr::ChunkSceneMetadata>(source, 2, source->indices, source->positions,
-                                                                   source->materials, source->groups, source->flags);
+        auto metadata =
+            std::make_shared<mcvr::ChunkSceneMetadata>(source, 2, source->indices, source->positions, source->materials,
+                                                       source->groups, source->flags, source->partitions());
         auto isolated = std::make_shared<mcvr::StaticChunkPage>();
-        isolated->add(5, source->origin, source->blas, metadata, VkDeviceAddress(uintptr_t(source->blas.get())));
+        isolated->add(5, source->origin, metadata);
         auto scene = std::make_shared<mcvr::StaticChunkScene>();
         scene->add(isolated);
         std::vector<glm::mat4> history;

@@ -319,20 +319,6 @@
     ],
     "purpose": "Existing diagnostic control; its source owner defines the effective value."
   },
-  "RADIANCE_S1_HISTORY_PACK": {
-    "kind": "runtime",
-    "owners": [
-      "components/native_renderer/src/core/render/modules/world/ray_tracing/submodules/world_prepare.cpp"
-    ],
-    "purpose": "Existing runtime control; its source owner defines the effective value."
-  },
-  "RADIANCE_S3_RIGID_SELECTION_REUSE": {
-    "kind": "runtime",
-    "owners": [
-      "components/native_renderer/src/core/render/modules/world/ray_tracing/submodules/world_prepare.cpp"
-    ],
-    "purpose": "Existing runtime control; its source owner defines the effective value."
-  },
   "RADIANCE_SCENE_CAPTURE": {
     "kind": "diagnostic",
     "owners": [
@@ -348,11 +334,11 @@
     "purpose": "Existing diagnostic control; its source owner defines the effective value."
   },
   "RADIANCE_SCENE_STORE": {
-    "kind": "runtime",
+    "kind": "diagnostic",
     "owners": [
       "components/native_renderer/src/core/render/modules/world/ray_tracing/submodules/world_prepare.cpp"
     ],
-    "purpose": "Existing runtime control; its source owner defines the effective value."
+    "purpose": "Set to verify to compare published scene rows and motion with an independent reference."
   },
   "RADIANCE_SER_MODE": {
     "kind": "runtime",

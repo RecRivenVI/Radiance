@@ -2,7 +2,6 @@
 #include "core/failure_state.hpp"
 #include "core/diagnostics/as_lifetime_trace.hpp"
 #include "core/vulkan/as.hpp"
-#include "core/diagnostics/scene_replay.hpp"
 
 #include "core/vulkan/buffer_arena.hpp"
 #include "core/vulkan/command.hpp"
@@ -85,13 +84,6 @@ std::shared_ptr<vk::BLAS> vk::BLAS::recordCompaction(const std::shared_ptr<VMA> 
     copy.src = blas_;
     copy.dst = handle;
     copy.mode = VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR;
-#ifdef MCVR_BUILD_SCENE_REPLAY
-    if (mcvr::replay::captureEnabled()) {
-        compacted->captureGeometries = captureGeometries;
-        compacted->capturePrimitiveCounts = capturePrimitiveCounts;
-        mcvr::replay::registerBlasFlags(compacted.get(), buildFlags_);
-    }
-#endif
     vkCmdCopyAccelerationStructureKHR(commands->vkCommandBuffer(), &copy);
     return compacted;
 }
@@ -285,13 +277,6 @@ std::shared_ptr<vk::BLAS> vk::BLASBuilder::buildAndSubmit(std::shared_ptr<Device
     auto result = BLAS::create(device, dstBLAS_, blasBuffer_, sizeInfo_.accelerationStructureSize, 0, flags_);
     result->sourceGeometries = geometryBuilder_.geometries;
     result->sourcePrimitiveCounts = geometryBuilder_.primitiveCounts;
-#ifdef MCVR_BUILD_SCENE_REPLAY
-    if (mcvr::replay::captureEnabled()) {
-        result->captureGeometries = geometryBuilder_.geometries;
-        result->capturePrimitiveCounts = geometryBuilder_.primitiveCounts;
-        mcvr::replay::registerBlasFlags(result.get(), flags_);
-    }
-#endif
     return result;
 }
 
@@ -311,13 +296,6 @@ std::shared_ptr<vk::BLAS> vk::BLASBuilder::build(std::shared_ptr<Device> device)
     auto result = BLAS::create(device, dstBLAS_, blasBuffer_, sizeInfo_.accelerationStructureSize, 0, flags_);
     result->sourceGeometries = geometryBuilder_.geometries;
     result->sourcePrimitiveCounts = geometryBuilder_.primitiveCounts;
-#ifdef MCVR_BUILD_SCENE_REPLAY
-    if (mcvr::replay::captureEnabled()) {
-        result->captureGeometries = geometryBuilder_.geometries;
-        result->capturePrimitiveCounts = geometryBuilder_.primitiveCounts;
-        mcvr::replay::registerBlasFlags(result.get(), flags_);
-    }
-#endif
     return result;
 }
 
@@ -340,13 +318,6 @@ std::shared_ptr<vk::BLAS> vk::BLASBuilder::buildExternal(std::shared_ptr<Device>
     auto result = BLAS::create(device, dstBLAS_, buffer, sizeInfo_.accelerationStructureSize, offset, flags_);
     result->sourceGeometries = geometryBuilder_.geometries;
     result->sourcePrimitiveCounts = geometryBuilder_.primitiveCounts;
-#ifdef MCVR_BUILD_SCENE_REPLAY
-    if (mcvr::replay::captureEnabled()) {
-        result->captureGeometries = geometryBuilder_.geometries;
-        result->capturePrimitiveCounts = geometryBuilder_.primitiveCounts;
-        mcvr::replay::registerBlasFlags(result.get(), flags_);
-    }
-#endif
     return result;
 }
 

@@ -146,12 +146,10 @@ std::shared_ptr<LodFrameTables> LodScene::tables(Chunks &chunks, const std::shar
                 }
             }
             if (replacement) return;
-            for (const auto &[identity, bytes] : page.owners[i]->memoryFootprint)
-                if (identity && handoffBuffers.insert(identity).second) handoffBytes += bytes;
+            handoffBytes += page.owners[i]->accountStorage(handoffBuffers);
             if (handoffBytes > 128ull * 1024 * 1024 || handoffPage->instances.size() >= 2048)
                 throw std::length_error("LOD near/far handoff budget exceeded; no valid owner was overwritten");
-            handoffPage->add(instance.slot, origin, instance.blas, page.owners[i],
-                             page.packedInstances[i].accelerationStructureReference);
+            handoffPage->add(instance.slot, origin, page.owners[i]);
             coordinates.insert(cell);
         });
     };

@@ -318,7 +318,6 @@ struct RigidModelResource {
     // Immutable after creation; derived once from the single converted geometry.
     std::shared_ptr<vk::BLAS> blas;
     std::vector<mcvr::ModelBlasPartition> blasPartitions;
-    mcvr::hitgroups::Id groupId = 0;
     uint32_t materialFlags = 0;
     mcvr::faces::ModelRules faces{std::span<const uint32_t>{}};
     VkDeviceAddress indexAddress = 0, positionAddress = 0, materialAddress = 0;

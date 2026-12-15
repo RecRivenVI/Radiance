@@ -10,7 +10,6 @@
 #include "core/render/material_palette.hpp"
 #include "core/render/chunks.hpp"
 #include "core/render/geometry_partitions.hpp"
-#include "core/diagnostics/scene_replay.hpp"
 #include "core/render/medium_contact_mesh.hpp"
 #include "core/render/chunk_build_submission.hpp"
 #include "core/failure_state.hpp"
@@ -2155,7 +2154,7 @@ std::shared_ptr<ChunkRenderData> Chunk1::tryGetValid() {
     return ret;
 }
 
-const std::shared_ptr<mcvr::ChunkSceneMetadata> &Chunk1::sceneMetadata() {
+std::shared_ptr<mcvr::ChunkSceneMetadata> Chunk1::sceneMetadata() {
     if (!blas) throw std::logic_error("Cannot cache an unpublished chunk");
     mcvr::ChunkSceneKey key{blasVersion,
                             geometryCount,
@@ -2176,13 +2175,9 @@ const std::shared_ptr<mcvr::ChunkSceneMetadata> &Chunk1::sceneMetadata() {
         metadata->mediumMesh = snapshot->mediumMesh;
         metadata->memoryFootprint.reserve(chunkStorage(*snapshot).size() + snapshot->blasPartitions.size());
         for (const auto &buffer : chunkStorage(*snapshot))
-            if (buffer) {
-                metadata->retainedBytes += buffer.size;
-                metadata->memoryFootprint.emplace_back(buffer.identity(), buffer.size);
-            }
+            if (buffer) { metadata->memoryFootprint.emplace_back(buffer.identity(), buffer.size); }
         for (const auto &part : snapshot->blasPartitions) {
             if (!part.blas) continue;
-            metadata->retainedBytes += part.blas->storageBytes();
             metadata->memoryFootprint.emplace_back(part.blas.get(), part.blas->storageBytes());
         }
         return metadata;
@@ -2334,16 +2329,16 @@ void Chunks::setCollectChunkEmission(bool collect) {
     }
 }
 
-void Chunks::recordChunkLights(uint32_t frameIndex, const std::shared_ptr<vk::CommandBuffer> &commands) {
+std::span<const ChunkPackedData> Chunks::recordChunkLights(uint32_t frameIndex,
+                                                           const std::shared_ptr<vk::CommandBuffer> &commands) {
     if (!Renderer::options.collectChunkEmission || chunkPackedData_.empty() ||
         frameIndex >= chunkPackedDataBuffers_.size())
-        return;
+        return {};
 
     auto &buffer = chunkPackedDataBuffers_[frameIndex];
-    if (!buffer) return;
-    if (mcvr::replay::captureEnabled()) mcvr::replay::captureChunkLights(chunkPackedData_);
+    if (!buffer) return {};
     auto &uploaded = uploadedChunkPackedRevisions_[frameIndex];
-    if (uploaded == chunkPackedRevision_) return;
+    if (uploaded == chunkPackedRevision_) return chunkPackedData_;
 
     // The table contains device addresses. Record the same publication as the
     // scene snapshot, after completed builds have replaced their old light buffers.
@@ -2359,6 +2354,7 @@ void Chunks::recordChunkLights(uint32_t frameIndex, const std::shared_ptr<vk::Co
           .buffer = buffer}},
         {});
     uploaded = chunkPackedRevision_;
+    return chunkPackedData_;
 }
 
 void Chunks::markChunkDirty(int64_t handle, int64_t generation) {
@@ -3017,15 +3013,14 @@ const std::shared_ptr<const mcvr::StaticChunkScene> &Chunks::staticScene() {
         for (auto slot : active) {
             const auto &chunk = chunks_.at(slot);
             geometryCount += chunk->geometryCount;
-            instanceCount += std::max<size_t>(1, chunk->blasPartitions.size());
+            instanceCount += chunk->blasPartitions.size();
         }
         next->reserve(instanceCount, geometryCount);
         for (auto slot : active) {
             const auto &chunk = chunks_.at(slot);
             if (slot >= primaryChunkCount_ || !chunk->blas || chunk->hasCustomTransform)
                 throw std::logic_error("Invalid primary chunk scene publication");
-            next->add(slot, {chunk->x, chunk->y, chunk->z}, chunk->blas, chunk->sceneMetadata(),
-                      chunk->blas->blasDeviceAddress());
+            next->add(slot, {chunk->x, chunk->y, chunk->z}, chunk->sceneMetadata());
         }
         return next;
     });

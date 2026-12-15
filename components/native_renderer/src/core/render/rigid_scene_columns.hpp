@@ -1,9 +1,7 @@
 #pragma once
 
-#include "core/render/hit_groups.hpp"
 #include "core/render/rigid_instances.hpp"
-#include "core/render/scene_table.hpp"
-#include "core/vulkan/vertex.hpp"
+#include "core/render/scene_metadata.hpp"
 #include <algorithm>
 #include <array>
 #include <cstring>
@@ -20,31 +18,34 @@ class RigidSceneColumn {
     using Page = std::array<T, PageSize>;
     std::vector<std::shared_ptr<Page>> pages_;
     std::shared_ptr<const SceneTable::Directory> directory_;
-    size_t publishedRows_ = 0;
-    bool dirty_ = false;
+    size_t rows_ = 0;
 
   public:
     void resize(size_t rows) {
+        if (rows == rows_) return;
         static auto empty = std::make_shared<Page>();
         pages_.resize((rows + PageSize - 1) / PageSize, empty);
+        // An unload followed by zero-valued rows can skip every set().
+        directory_.reset();
+        rows_ = rows;
     }
 
     void set(size_t row, const T &value) {
         auto &page = pages_[row / PageSize];
         auto index = row % PageSize;
         if (std::memcmp(&(*page)[index], &value, sizeof(T)) == 0) return;
+        directory_.reset();
         if (page.use_count() != 1) page = std::make_shared<Page>(*page);
         (*page)[index] = value;
-        dirty_ = true;
     }
 
     const T &at(size_t row) const {
         return (*pages_.at(row / PageSize))[row % PageSize];
     }
 
-    std::shared_ptr<const SceneTable::Directory> publish(size_t rows) {
-        if (!rows) return {};
-        if (directory_ && !dirty_ && rows == publishedRows_) return directory_;
+    std::shared_ptr<const SceneTable::Directory> publish() {
+        if (!rows_ || directory_) return directory_;
+        size_t rows = rows_;
         auto next = std::make_shared<SceneTable::Directory>();
         next->segments.reserve(pages_.size());
         for (const auto &page : pages_) {
@@ -52,15 +53,12 @@ class RigidSceneColumn {
             next->add({std::as_bytes(std::span(*page).first(count)), page});
             rows -= count;
         }
-        publishedRows_ = next->bytes / sizeof(T);
-        dirty_ = false;
         directory_ = std::move(next);
         return directory_;
     }
 };
 
 struct RigidSceneColumns {
-    using Publication = std::array<std::shared_ptr<const SceneTable::Directory>, 6>;
     struct Source {
         const RigidModelResource *model = nullptr;
         uint32_t record = 0;
@@ -77,9 +75,8 @@ struct RigidSceneColumns {
     static constexpr uint32_t zeroHistorySlot = UINT32_MAX;
 
     std::vector<Source> sources;
-    std::vector<hitgroups::Id> groups;
-    std::array<RigidSceneColumn<uint64_t, 64>, 5> addresses;
-    RigidSceneColumn<vk::VertexFormat::InstanceAppearance, 16> appearance;
+    GeometryColumns<RigidSceneColumn<uint64_t, 64>, RigidSceneColumn<vk::VertexFormat::InstanceAppearance, 16>>
+        geometry;
 
     void beginPoses(size_t slots) {
         ++poseFrame_;
@@ -101,24 +98,21 @@ struct RigidSceneColumns {
         pose = {entry, poseFrame_};
     }
 
-    void resize(size_t slots, size_t records, size_t groupCount) {
+    void resize(size_t slots, size_t records) {
         sources.resize(slots);
-        groups.resize(groupCount, hitgroups::shadow);
-        for (auto &column : addresses) column.resize(records);
-        appearance.resize(records);
+        forEachGeometryColumn([&](auto &column) { column.resize(records); }, geometry);
     }
 
-    void clear(size_t first, size_t group, size_t count) {
-        std::fill_n(groups.begin() + group, count + 1, hitgroups::shadow);
+    void clear(size_t first, size_t count) {
         for (size_t i = first; i < first + count; ++i) {
-            for (auto &column : addresses) column.set(i, 0);
-            appearance.set(i, {});
+            forEachGeometryColumn([&](auto &column) { column.set(i, {}); }, geometry);
         }
     }
 
-    Publication publish(size_t n) {
-        return {addresses[0].publish(n), addresses[1].publish(n), addresses[2].publish(n),
-                addresses[3].publish(n), addresses[4].publish(n), appearance.publish(n)};
+    GeometryDirectories publish() {
+        GeometryDirectories tables;
+        forEachGeometryColumn([](auto &table, auto &column) { table = column.publish(); }, tables, geometry);
+        return tables;
     }
 
   private:

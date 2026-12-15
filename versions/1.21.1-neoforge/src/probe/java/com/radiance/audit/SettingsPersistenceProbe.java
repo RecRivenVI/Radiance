@@ -11,10 +11,15 @@ import java.util.List;
 import java.util.Map;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.components.Button;
+import net.minecraft.network.chat.Component;
 
 /** Exercises real option callbacks and Apply in an owned packaged client, without desktop input. */
 final class SettingsPersistenceProbe {
+    private static final String ATTRIBUTE = "render_pipeline.module.ray_tracing.attribute.";
+    private static final String SPLIT = "transparent_split_mode.stochastic";
     private static TranslucencySettingsScreen screen;
+    private static int visibleFrames;
+    private static boolean submitted;
     private static long settled;
     private static String mode;
     private static boolean guides, vsync, writing;
@@ -35,30 +40,51 @@ final class SettingsPersistenceProbe {
             screen = new TranslucencySettingsScreen(null);
             client.setScreen(screen);
             if (writing) {
-                for (int i = 0; i < 3 && !selected("selected").endsWith("." + mode); i++) press(0);
-                if (selected("selectedGuides").endsWith(".true") != guides) press(1);
+                require(!applyButton(screen).active, "Fresh editor is dirty");
+                choose(screen, "coverage_mode.blend");
+                choose(screen, "transparent_split_mode.deterministic");
+                choose(screen, "optical_guides.false");
+                button(screen, Component.translatable("gui.back").getString()).onPress();
+                require(client.screen == null, "Back did not close the editor");
+                screen = new TranslucencySettingsScreen(null);
+                client.setScreen(screen);
+                checkActiveChoices();
+                choose(screen, "transparent_split_mode.balanced");
+                choose(screen, "coverage_mode.layered");
+                choose(screen, "coverage_mode." + mode);
+                choose(screen, "optical_guides." + guides);
+                choose(screen, SPLIT);
                 require(
-                        selected("selected").endsWith("." + mode),
-                        "Requested coverage is unavailable");
-                var buttons = buttons();
-                Button apply = buttons.get(buttons.size() - 2);
-                require(apply.active, "Write case did not change an editable setting");
-                apply.onPress();
+                        applyButton(screen).active,
+                        "Write case did not change an editable setting");
             } else {
-                require(
-                        selected("selected").endsWith("." + mode),
-                        "Coverage did not survive cold restart");
-                require(
-                        selected("selectedGuides").endsWith(".true") == guides,
-                        "Guides did not survive cold restart");
-                client.setScreen(null);
+                require(!applyButton(screen).active, "Cold restart left a pending edit");
+            }
+            expectSelected(screen, "coverage_mode." + mode);
+            expectSelected(screen, "optical_guides." + guides);
+            expectSelected(screen, SPLIT);
+        }
+        if (!submitted) {
+            if (++visibleFrames < 8) return false;
+            if ("1".equals(ExperimentAccess.getenv("RADIANCE_REGRESSION_SCREENSHOTS"))) {
+                net.minecraft.client.Screenshot.grab(
+                        client.gameDirectory,
+                        "translucency.png",
+                        client.getMainRenderTarget(),
+                        message ->
+                                com.mojang.logging.LogUtils.getLogger()
+                                        .info("Settings screenshot: {}", message.getString()));
+            }
+            submitted = true;
+            if (writing) apply(screen);
+            else {
+                screen.onClose();
                 settled = now;
             }
             return false;
         }
         if (writing && settled == 0) {
-            require(!field("failed").getBoolean(screen), "Apply rebuild failed");
-            if (client.screen == screen || Pipeline.isNativeRebuildActive()) return false;
+            if (!finished(client, screen)) return false;
             settled = now;
         }
         if (now - settled < 5_000_000_000L) return false;
@@ -84,17 +110,13 @@ final class SettingsPersistenceProbe {
                         .stream()
                         .noneMatch(line -> line.startsWith("vsync=")),
                 "Duplicate VSync persistence remains");
-        var active = Pipeline.getRayTracingShaderPackAttributes();
-        for (var attribute : active) {
-            if (attribute.name.endsWith(".coverage_mode"))
-                require(
-                        attribute.value.endsWith("." + mode),
-                        "Apply detached coverage from active table");
-            if (attribute.name.endsWith(".optical_guides"))
-                require(
-                        attribute.value.endsWith(".true") == guides,
-                        "Apply detached guides from active table");
-        }
+        require(
+                value("coverage_mode").equals(ATTRIBUTE + "coverage_mode." + mode),
+                "Coverage mismatch");
+        require(value("optical_guides").equals("render_pipeline." + guides), "Guides mismatch");
+        require(
+                value("transparent_split_mode").equals(ATTRIBUTE + SPLIT),
+                "Glass setting mismatch");
         result.put(
                 "settingsPersistence",
                 Map.of(
@@ -102,6 +124,8 @@ final class SettingsPersistenceProbe {
                         writing,
                         "coverage",
                         mode,
+                        "glass",
+                        value("transparent_split_mode"),
                         "guides",
                         guides,
                         "vsync",
@@ -112,27 +136,67 @@ final class SettingsPersistenceProbe {
         return true;
     }
 
-    private static java.lang.reflect.Field field(String name) throws Exception {
-        var field = TranslucencySettingsScreen.class.getDeclaredField(name);
-        field.setAccessible(true);
-        return field;
+    private static String value(String name) {
+        return Pipeline.getRayTracingShaderPackAttributes().stream()
+                .filter(a -> a.name.equals(ATTRIBUTE + name))
+                .findFirst()
+                .orElseThrow()
+                .value;
     }
 
-    private static String selected(String name) throws Exception {
-        return (String) field(name).get(screen);
+    private static void checkActiveChoices() {
+        for (String name : List.of("coverage_mode", "transparent_split_mode", "optical_guides")) {
+            String live = value(name);
+            expectSelected(screen, name + live.substring(live.lastIndexOf('.')));
+        }
+        require(!applyButton(screen).active, "Back kept uncommitted edits");
     }
 
-    private static List<Button> buttons() {
-        return screen.children().stream()
-                .filter(Button.class::isInstance)
-                .map(Button.class::cast)
-                .toList();
+    private static Button button(TranslucencySettingsScreen page, String... labels) {
+        var matches =
+                page.children().stream()
+                        .filter(Button.class::isInstance)
+                        .map(Button.class::cast)
+                        .filter(b -> List.of(labels).contains(b.getMessage().getString()))
+                        .toList();
+        require(matches.size() == 1, "Expected a unique button for " + List.of(labels));
+        return matches.getFirst();
     }
 
-    private static void press(int index) {
-        var button = buttons().get(index);
-        require(button.active, "Setting is not editable");
+    private static String selected(String choice) {
+        return Component.translatable(
+                        "options.video.translucency.selected",
+                        Component.translatable(ATTRIBUTE + choice))
+                .getString();
+    }
+
+    static void expectSelected(TranslucencySettingsScreen page, String choice) {
+        require(button(page, selected(choice)).active, "Unexpected selection: " + choice);
+    }
+
+    static void choose(TranslucencySettingsScreen page, String choice) {
+        String text = Component.translatable(ATTRIBUTE + choice).getString();
+        require(!text.equals(ATTRIBUTE + choice), "Missing label for " + choice);
+        var widget = button(page, text, selected(choice));
+        require(widget.active, "Setting is not editable: " + choice);
+        widget.onPress();
+        expectSelected(page, choice);
+    }
+
+    private static Button applyButton(TranslucencySettingsScreen page) {
+        return button(page, Component.translatable("options.video.features.apply").getString());
+    }
+
+    static void apply(TranslucencySettingsScreen page) {
+        var button = applyButton(page);
+        require(button.active, "Apply did not become active");
         button.onPress();
+    }
+
+    static boolean finished(Minecraft client, TranslucencySettingsScreen page) {
+        if (client.screen != page) return !Pipeline.isNativeRebuildActive();
+        require(page.children().isEmpty(), "Apply failed and returned to editor");
+        return false;
     }
 
     private static void require(boolean condition, String message) {

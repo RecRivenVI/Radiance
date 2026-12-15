@@ -1,5 +1,6 @@
 """Play real inputs against a fresh integrated-server fixture. Never open an existing instance."""
 import argparse
+from copy import deepcopy
 import csv
 import hashlib
 import json
@@ -258,14 +259,21 @@ def verify_run(case, clips, mode, windows):
     return report
 
 
-def observed_jvm(case):
-    # A local Java installation can be upgraded in place between runs.
+def observed_runtime(case):
+    # The configured SER level belongs to the device. A pack option may
+    # independently switch the world between one and two imaging passes.
+    jvms, imaging = [], []
     with (case / 'console.log').open(encoding='utf8', errors='replace') as stream:
-        entries = [match[1].strip() for line in stream
-                   if (match := re.search(r'/MODLAUNCHER\]: JVM identified as (.+)', line))]
-    if len(entries) != 1 or not entries[0]:
+        for line in stream:
+            if '/MODLAUNCHER]: JVM identified as ' in line:
+                jvms.append(line.split('/MODLAUNCHER]: JVM identified as ', 1)[1].strip())
+            if 'Default world pipeline:' in line and (match := re.search(r'\bimaging=(\S+)', line)):
+                imaging.append(match[1])
+            if 'CITY_COMPARISON world-ready' in line:
+                imaging = imaging[-1:]
+    if len(jvms) != 1 or not jvms[0]:
         raise ValueError('Expected a single JVM identity in ' + str(case))
-    return entries[0]
+    return jvms[0], sorted(set(imaging))
 
 
 def pause_report(log, windows):
@@ -312,7 +320,8 @@ def comparison_input(case):
     controls = {key: launch[key] for key in (
         'fixtureSha256', 'probe', 'width', 'height', 'distance', 'profileMode', 'playFlags', 'vmOptions',
         'affinity', 'normalPriority', 'memoryMin', 'memoryMax', 'diagnostics', 'executionModes', 'allocationCensus')}
-    controls.update(java=observed_jvm(case), renderPath=read('render-path'),
+    java, imaging = observed_runtime(case)
+    controls.update(java=java, renderPath=read('render-path'),
                     sourceInputs=[(entry['name'], entry['sha256']) for entry in launch['sourceInputs']],
                     clips=clips, settings=read('settings-input'), world={}, effective=read('effective-play-start'),
                     session=hashlib.sha256((case/'session.args').read_bytes()).hexdigest())
@@ -331,10 +340,31 @@ def comparison_input(case):
     started = read('process')['started']
     last = json.loads((case / 'playthrough.jsonl').read_text(encoding='utf8').splitlines()[-1])['epochMs'] / 1000
     return dict(case=case.name, product=launch['product'], core=core['sha256'], started=started, last=last,
-                controls=controls, windows=report, pauses=pauses)
+                controls=controls, windows=report, pauses=pauses, imaging=imaging)
 
 
-def compare(a1, b, a2):
+def split_attribute(controls, name):
+    """Separate one effective Default pack value and its two containing digests."""
+    if not re.fullmatch('[a-z][a-z0-9_]*', name):
+        raise ValueError('Expected one ray-tracing attribute name')
+    other = deepcopy(controls)
+    module = 'render_pipeline.module.ray_tracing.'
+    attrs = other['effective']['modules'][module + 'name']
+    path = 'shaders/world/ray_tracing/default.zip'
+    key = module + 'attribute.' + name
+    if attrs.get(module + 'attribute.shader_pack_path') != path or key not in attrs:
+        raise ValueError('No such active Default pack attribute: ' + name)
+    settings = other['settings']
+    entry = 'radiance/' + path + '.txt'
+    if entry not in settings['files']:
+        raise ValueError('Missing Default pack settings provenance')
+    digests = (settings['files'].pop(entry), settings.pop('sha256'))
+    if any(not re.fullmatch('[0-9a-f]{64}', digest or '') for digest in digests):
+        raise ValueError('Invalid Default pack settings digest')
+    return other, dict(value=attrs.pop(key), file=digests[0], archive=digests[1])
+
+
+def compare(a1, b, a2, *, attribute=None):
     runs = (a1, b, a2)
     if not a1['started'] < a1['last'] < b['started'] < b['last'] < a2['started'] < a2['last']:
         raise ValueError('Runs must be independent and ordered A1, B, A2')
@@ -342,8 +372,22 @@ def compare(a1, b, a2):
         raise ValueError('A1 and A2 require the same release and native core')
     if len({run['pauses']['collector'] for run in runs}) != 1:
         raise ValueError('Mismatched JVM collector')
-    for key in a1['controls']:
-        if any(run['controls'][key] != a1['controls'][key] for run in (b, a2)):
+    controls, candidate = a1['controls'], b['controls']
+    if controls != a2['controls']:
+        raise ValueError('A1 and A2 require identical comparison inputs')
+    detail = {}
+    if attribute is not None:
+        if a1['product'] != b['product'] or a1['core'] != b['core']:
+            raise ValueError('An attribute comparison requires one release and native core')
+        if any(len(run['imaging']) != 1 for run in runs) or a1['imaging'] != a2['imaging']:
+            raise ValueError('Expected one imaging path per run and matching A1/A2 paths')
+        controls, left = split_attribute(controls, attribute)
+        candidate, right = split_attribute(candidate, attribute)
+        if any(left[k] == right[k] for k in left):
+            raise ValueError('The requested attribute must change in both input and effective settings')
+        detail['variation'] = dict(attribute=attribute, A=left, B=right)
+    for key in sorted(controls.keys() | candidate.keys()):
+        if key not in controls or key not in candidate or controls[key] != candidate[key]:
             raise ValueError('Mismatched comparison input: ' + key)
     deltas, views = {}, {}
     for name in a1['windows']:
@@ -357,7 +401,7 @@ def compare(a1, b, a2):
         left, candidate, right = [sample['view'] for sample in samples]
         views[name] = dict(BvsA1=view_delta(left, candidate), BvsA2=view_delta(right, candidate),
                            A2vsA1=view_delta(left, right))
-    return dict(controls=a1['controls'], intervalsMs=deltas, viewDeltas=views,
+    return dict(controls=controls, intervalsMs=deltas, viewDeltas=views, **detail,
                 runs=[{k: v for k, v in run.items() if k != 'controls'} for run in runs])
 
 
@@ -366,9 +410,11 @@ def main():
     if sys.argv[1:2] == ['compare']:
         parser = argparse.ArgumentParser(description='Check three completed playthroughs without launching a game.')
         parser.add_argument('cases', type=Path, nargs=3, metavar='CASE')
+        parser.add_argument('--attribute', help='Vary one Default shader pack attribute on one frozen release')
         args = parser.parse_args(sys.argv[2:])
         try:
-            print(json.dumps(compare(*(comparison_input(case) for case in args.cases)), indent=2, allow_nan=False))
+            out = compare(*(comparison_input(case) for case in args.cases), attribute=args.attribute)
+            print(json.dumps(out, indent=2, allow_nan=False))
         except (OSError, KeyError, ValueError) as error:
             parser.error(str(error))
         return

@@ -43,7 +43,6 @@ render_pipeline.module.ray_tracing.attribute.volumetric_light_max_distance=体�
 render_pipeline.module.ray_tracing.attribute.volumetric_light_near_step_size=体积光近处步长
 render_pipeline.module.ray_tracing.attribute.volumetric_light_far_step_size=体积光远处步长
 render_pipeline.module.ray_tracing.attribute.volumetric_light_luminance_limit=体积光亮度限制
-render_pipeline.module.ray_tracing.attribute.transparent_split_mode=透明分裂模式
 render_pipeline.module.ray_tracing.attribute.direct_light_strength=直接光强度
 render_pipeline.module.ray_tracing.attribute.indirect_light_strength=间接光强度
 render_pipeline.module.ray_tracing.attribute.basic_radiance=基础辐亮度
@@ -68,7 +67,3 @@ render_pipeline.module.ray_tracing.attribute.post_dof_focus_distance=景深对�
 render_pipeline.module.ray_tracing.attribute.post_dof_focus_range=景深焦平面范围
 render_pipeline.module.ray_tracing.attribute.post_dof_radius=景深半径
 render_pipeline.module.ray_tracing.attribute.post_dof_samples=景深采样数
-
-render_pipeline.module.ray_tracing.attribute.coverage_mode=普通半透明
-render_pipeline.module.ray_tracing.attribute.coverage_mode.stochastic=随机覆盖（现有）
-render_pipeline.module.ray_tracing.attribute.coverage_mode.blend=前景／背景混合

@@ -147,28 +147,40 @@ int main() {
         if (builds != 3 || retained.resolvedRows() != 1) return 41;
     }
     {
+        mcvr::SceneSlots full;
+        full.begin();
+        try {
+            full.select(1, 1u << 24u);
+            return 45;
+        } catch (const std::length_error &) {}
         mcvr::SceneSlots baseline, reused;
         using Key = mcvr::SceneSlots::SelectionKey;
         using Range = mcvr::SceneSlots::Range;
         const auto sameRange = [](const Range &a, const Range &b) {
-            return a.slot == b.slot && a.record == b.record && a.group == b.group && a.geometries == b.geometries;
+            return a.slot == b.slot && a.record == b.record && a.geometries == b.geometries;
         };
         using Page = mcvr::SceneSlots::SelectionPage;
         const auto compare = [&](std::initializer_list<Key> list, bool expectReuse, std::span<const Page> pages = {},
                                  std::optional<size_t> keyReads = {}) {
             const auto at = [&](size_t i) { return list.begin()[i]; };
-            baseline.reconcile(list.size(), at, UINT32_MAX, false);
-            if (reused.reconcile(list.size(), at, UINT32_MAX, true, pages) != expectReuse) return false;
+            std::vector<mcvr::SceneSlots::Selection> expected;
+            baseline.begin();
+            for (auto row : list) {
+                auto poseSlot = UINT32_MAX;
+                auto range = baseline.select(row.source, row.geometries, &poseSlot);
+                expected.push_back({range, poseSlot});
+            }
+            baseline.finish();
+            if (reused.reconcile(list.size(), at, UINT32_MAX, pages) != expectReuse) return false;
             if (keyReads && reused.keyReads() != *keyReads) return false;
             if (baseline.slotCount() != reused.slotCount() || baseline.recordCount() != reused.recordCount() ||
-                baseline.groupCount() != reused.groupCount() || baseline.additions() != reused.additions() ||
-                baseline.removals() != reused.removals() || baseline.moves() != reused.moves() ||
-                baseline.retired().size() != reused.retired().size())
+                baseline.additions() != reused.additions() || baseline.removals() != reused.removals() ||
+                baseline.moves() != reused.moves() || baseline.retired().size() != reused.retired().size())
                 return false;
             for (size_t i = 0; i < baseline.retired().size(); ++i)
                 if (!sameRange(baseline.retired()[i], reused.retired()[i])) return false;
             for (size_t i = 0; i < list.size(); ++i) {
-                const auto &a = baseline.selection()[i];
+                const auto &a = expected[i];
                 const auto &b = reused.selection()[i];
                 if (a.poseSlot != b.poseSlot || a.range.has_value() != b.range.has_value() ||
                     (a.range && !sameRange(*a.range, *b.range)))

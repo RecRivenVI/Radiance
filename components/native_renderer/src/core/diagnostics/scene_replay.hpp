@@ -1,7 +1,6 @@
 #pragma once
 
 #include "core/vulkan/as.hpp"
-#include "core/render/rigid_scene_columns.hpp"
 #include "common/shared.hpp"
 #include <filesystem>
 #include <span>
@@ -9,8 +8,10 @@
 struct WorldPrepareContext;
 struct ChunkPackedData;
 namespace mcvr {
-struct StaticChunkScene;
-}
+struct NamedSceneInput;
+struct SceneMetadata;
+struct ScenePartitions;
+} // namespace mcvr
 namespace vk {
 class DeviceLocalImage;
 class HostVisibleBuffer;
@@ -20,26 +21,21 @@ namespace mcvr::replay {
 // inside this directory requests exactly one frame. No capture occurs by default.
 #ifdef MCVR_BUILD_SCENE_REPLAY
 bool captureEnabled() noexcept;
+bool captureRequested();
 bool active() noexcept;
 float exposureFrameSeconds(float liveSeconds) noexcept;
-void captureChunkLights(std::span<const ChunkPackedData> table);
 std::shared_ptr<vk::DeviceLocalBuffer> replayChunkLights();
 std::shared_ptr<vk::HostVisibleBuffer> replayTextureMapping();
 void registerBuffer(uint64_t address, const std::shared_ptr<vk::DeviceLocalBuffer> &buffer);
-void registerBlasFlags(const vk::BLAS *blas, VkBuildAccelerationStructureFlagsKHR flags);
-void capture(WorldPrepareContext &context,
-             const vk::TLASBuilder::TLASInstanceBuilder &instances,
-             const std::vector<uint32_t> &offsets,
-             const std::vector<uint64_t> &indices,
-             const std::vector<uint64_t> &positions,
-             const std::vector<uint64_t> &materials,
-             const std::vector<vk::VertexFormat::InstanceAppearance> &appearances,
-             std::span<const std::byte> contacts,
-             const std::vector<glm::vec4> &water,
-             const std::shared_ptr<const mcvr::StaticChunkScene> &staticScene,
-             size_t staticPrefix,
-             std::span<const glm::uvec2> sampleKeys,
-             const mcvr::RigidSceneColumns::Publication &rigid);
+struct CaptureScene {
+    const NamedSceneInput &instances;
+    const SceneMetadata &frame;
+    const ScenePartitions &parts;
+    size_t staticPrefix;
+    std::span<const std::byte> contacts;
+    std::span<const ChunkPackedData> lights;
+};
+void capture(const std::shared_ptr<vk::CommandBuffer> &cmd, const CaptureScene &scene);
 bool render(WorldPrepareContext &context, bool namedTraversal = false);
 void captureOutput(const std::shared_ptr<vk::CommandBuffer> &commands,
                    const std::shared_ptr<vk::DeviceLocalImage> &image);
@@ -54,13 +50,15 @@ int run(const std::filesystem::path &snapshot, const std::filesystem::path &plan
 inline bool captureEnabled() noexcept {
     return false;
 }
+inline bool captureRequested() {
+    return false;
+}
 inline bool active() noexcept {
     return false;
 }
 inline float exposureFrameSeconds(float liveSeconds) noexcept {
     return liveSeconds;
 }
-inline void captureChunkLights(std::span<const ChunkPackedData>) {}
 inline std::shared_ptr<vk::DeviceLocalBuffer> replayChunkLights() {
     return {};
 }

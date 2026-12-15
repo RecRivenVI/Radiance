@@ -179,8 +179,12 @@ class PlaythroughTest(unittest.TestCase):
                 console.write_text(logs)
                 with self.assertRaisesRegex(ValueError, 'single JVM'):
                     comparison_input(case)
-            console.write_text(signature)
-            controls = comparison_input(case)['controls']
+            pipeline = 'Default world pipeline: 1280x720, 10/21 full-size output images, imaging='
+            console.write_text(signature + pipeline + 'unified\n' + pipeline + 'primary-secondary\n'
+                               + 'CITY_COMPARISON world-ready\n' + pipeline + 'primary-secondary\n')
+            observed = comparison_input(case)
+            self.assertEqual(observed['imaging'], ['primary-secondary'])
+            controls = observed['controls']
             self.assertEqual(controls['fixtureSha256'], 'world')
             self.assertEqual(controls['java'], 'Example VM 25')
             (case / 'DEVICE_LOST.json').write_text('{}')
@@ -223,6 +227,42 @@ class PlaythroughTest(unittest.TestCase):
         for bad in (a, b, c | dict(core='wrong'), c | dict(product='wrong')):
             with self.assertRaises(ValueError):
                 compare(a, b, bad)
+
+    def test_attribute_comparison_requires_one_real_change_on_the_same_build(self):
+        prefix = 'render_pipeline.module.ray_tracing.attribute.'
+        path = 'shaders/world/ray_tracing/default.zip'
+
+        def run(t, value='stochastic', sha='a', depth='8', other='fixed'):
+            attrs = {prefix + 'shader_pack_path': path, prefix + 'coverage_mode': prefix + 'coverage_mode.' + value,
+                     prefix + 'num_refractions': depth}
+            files = {'radiance/' + path + '.txt': sha * 64, 'options.txt': other}
+            settings = dict(sha256=sha * 64, files=files)
+            effective = dict(modules={'render_pipeline.module.ray_tracing.name': attrs})
+            return dict(started=t, last=t + 2, product='jar', core='dll', pauses=dict(collector='G1'), windows={},
+                        controls=dict(settings=settings, effective=effective, distance=32), imaging=['primary-secondary'])
+
+        a, b, c = run(10), run(20, 'layered', 'b'), run(30)
+        before = json.dumps([a, b, c])
+        result = compare(a, b, c, attribute='coverage_mode')
+        self.assertEqual(result['variation']['B']['value'], prefix + 'coverage_mode.layered')
+        self.assertEqual(result['variation']['A']['file'], 'a' * 64)
+        blend = run(20, 'blend', 'b') | dict(imaging=['unified'])
+        compared = compare(a, blend, c, attribute='coverage_mode')
+        self.assertEqual(compared['runs'][1]['imaging'], ['unified'])
+        for modes in ([], ['unified'], ['primary-secondary', 'unified']):
+            with self.assertRaisesRegex(ValueError, 'imaging'):
+                compare(a, blend, c | dict(imaging=modes), attribute='coverage_mode')
+        self.assertEqual(json.dumps([a, b, c]), before)
+        with self.assertRaises(ValueError):
+            compare(a, b, c)
+        for sample in (run(20, sha='b'), run(20, 'layered'), run(20, 'layered', 'b', '4'),
+                       run(20, 'layered', 'b', other='different'), b | dict(core='other'), b | dict(product='other')):
+            with self.subTest(sample=sample), self.assertRaises(ValueError):
+                compare(a, sample, c, attribute='coverage_mode')
+        with self.assertRaises(ValueError):
+            compare(a, b, run(30, 'layered', 'b'), attribute='coverage_mode')
+        with self.assertRaises(ValueError):
+            compare(a, b, c, attribute='other')
 
 
 class ProfileQualityTest(unittest.TestCase):

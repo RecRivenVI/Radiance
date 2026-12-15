@@ -944,9 +944,6 @@ std::shared_ptr<RigidModelResource> Entities::residentRigidModel(const mcvr::rig
     if (!geometry.geometryCount || !geometry.blas) throw std::logic_error("Rigid model must produce a BLAS");
     resource->blas = geometry.blas;
     resource->blasPartitions = geometry.blasPartitions;
-    resource->groupId = mcvr::hitgroups::intern(geometry.geometryGroupNames && !geometry.geometryGroupNames->empty() ?
-                                                    std::string_view(geometry.geometryGroupNames->front()) :
-                                                    std::string_view("default"));
     resource->materialFlags = geometry.geometryMaterialFlags.front();
     resource->faces = mcvr::faces::ModelRules(geometry.geometryMaterialFlags);
     resource->indexAddress = geometry.indexBufferAddresses->front();

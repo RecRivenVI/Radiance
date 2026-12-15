@@ -4,10 +4,12 @@ import com.mojang.logging.LogUtils;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.screens.inventory.ContainerScreen;
 import net.minecraft.core.BlockPos;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.entity.ChestBlockEntity;
@@ -36,11 +38,21 @@ final class SceneStoreProbe {
     private static int frames, events, step;
     private static boolean setup, observing;
     private static CompletableFuture<Void> reload;
+    private static CompletableFuture<UUID> assembled;
+    private static CompletableFuture<Void> released;
 
     private SceneStoreProbe() {}
 
     static boolean poll(Minecraft mc, Map<String, Object> result)
             throws ReflectiveOperationException {
+        if (released != null) {
+            if (!released.isDone()) return false;
+            released.join();
+            if (fixture(container(mc.level)) != null) return false;
+            LOG.info("SCENE_STORE released {}", assembled.join());
+            result.put("releasedFixture", assembled.join().toString());
+            return true;
+        }
         if (!setup) {
             setup = true;
             DrawingCensusProbe.command(mc, "gamerule doDaylightCycle false");
@@ -79,7 +91,12 @@ final class SceneStoreProbe {
         result.put("scenes", completed);
         frames = events = step = 0;
         observing = false;
-        return ++scene == SCENES.size();
+        if (++scene == SCENES.size()) {
+            // Only release our own fixture, and only after the last measured frame.
+            var server = mc.getSingleplayerServer();
+            released = server.submit(() -> removeFixture(server.overworld()));
+        }
+        return false;
     }
 
     private static boolean move(Minecraft mc) {
@@ -184,63 +201,71 @@ final class SceneStoreProbe {
     }
 
     private static boolean sable(Minecraft mc) throws ReflectiveOperationException {
-        if (step == 2) return true;
-        if (step == 0) {
+        if (events != 0) return true;
+        if (assembled == null) {
             var server = mc.getSingleplayerServer();
-            reload = new CompletableFuture<>();
-            server.execute(
-                    () -> {
-                        try {
-                            var boundsType =
-                                    Class.forName(
-                                            "dev.ryanhcode.sable.companion.math.BoundingBox3i");
-                            var bounds =
-                                    boundsType
-                                            .getConstructor(
-                                                    int.class, int.class, int.class, int.class,
-                                                    int.class, int.class)
-                                            .newInstance(2, 71, 3, 2, 71, 3);
-                            var helper =
-                                    Class.forName("dev.ryanhcode.sable.api.SubLevelAssemblyHelper");
-                            var assemble =
-                                    java.util.Arrays.stream(helper.getMethods())
-                                            .filter(
-                                                    method ->
-                                                            method.getName()
-                                                                            .equals(
-                                                                                    "assembleBlocks")
-                                                                    && method.getParameterCount()
-                                                                            == 4)
-                                            .findFirst()
-                                            .orElseThrow();
-                            assemble.invoke(
-                                    null, server.overworld(), CHEST, List.of(CHEST), bounds);
-                            reload.complete(null);
-                        } catch (ReflectiveOperationException failure) {
-                            reload.completeExceptionally(failure);
-                        }
-                    });
-            step = 1;
+            assembled = server.submit(() -> assemble(server.overworld()));
         }
-        if (!reload.isDone()) return false;
-        reload.join();
-        var type = Class.forName("dev.ryanhcode.sable.api.sublevel.SubLevelContainer");
-        var getter =
-                java.util.Arrays.stream(type.getMethods())
-                        .filter(
-                                method ->
-                                        method.getName().equals("getContainer")
-                                                && method.getParameterCount() == 1
-                                                && method.getParameterTypes()[0].isInstance(
-                                                        mc.level))
-                        .findFirst()
-                        .orElseThrow();
-        var container = getter.invoke(null, mc.level);
-        var levels = (List<?>) type.getMethod("getAllSubLevels").invoke(container);
-        if (levels.isEmpty() || mc.level.getBlockEntity(CHEST) instanceof ChestBlockEntity)
-            return false;
-        events = levels.size();
-        step = 2;
+        if (!assembled.isDone()
+                || fixture(container(mc.level)) == null
+                || mc.level.getBlockEntity(CHEST) instanceof ChestBlockEntity) return false;
+        LOG.info("SCENE_STORE assembled {}", assembled.join());
+        events = 1;
         return true;
+    }
+
+    private static UUID assemble(ServerLevel world) {
+        try {
+            var bounds =
+                    Class.forName("dev.ryanhcode.sable.companion.math.BoundingBox3i")
+                            .getConstructor(
+                                    int.class, int.class, int.class, int.class, int.class,
+                                    int.class)
+                            .newInstance(2, 71, 3, 2, 71, 3);
+            var create =
+                    Class.forName("dev.ryanhcode.sable.api.SubLevelAssemblyHelper")
+                            .getMethod(
+                                    "assembleBlocks",
+                                    ServerLevel.class,
+                                    BlockPos.class,
+                                    Iterable.class,
+                                    Class.forName(
+                                            "dev.ryanhcode.sable.companion.math.BoundingBox3ic"));
+            var owner = create.invoke(null, world, CHEST, List.of(CHEST), bounds);
+            return (UUID) owner.getClass().getMethod("getUniqueId").invoke(owner);
+        } catch (ReflectiveOperationException failure) {
+            throw new IllegalStateException("Cannot assemble test chest", failure);
+        }
+    }
+
+    private static Object container(Level world) throws ReflectiveOperationException {
+        return Class.forName("dev.ryanhcode.sable.api.sublevel.SubLevelContainer")
+                .getMethod("getContainer", Level.class)
+                .invoke(null, world);
+    }
+
+    private static Object fixture(Object container) throws ReflectiveOperationException {
+        return container
+                .getClass()
+                .getMethod("getSubLevel", UUID.class)
+                .invoke(container, assembled.join());
+    }
+
+    private static void removeFixture(ServerLevel world) {
+        try {
+            var levels = container(world);
+            var owner = fixture(levels);
+            if (owner == null) throw new IllegalStateException("Test chest lost before release");
+            var reason =
+                    Class.forName("dev.ryanhcode.sable.sublevel.storage.SubLevelRemovalReason");
+            levels.getClass()
+                    .getMethod(
+                            "removeSubLevel",
+                            Class.forName("dev.ryanhcode.sable.sublevel.SubLevel"),
+                            reason)
+                    .invoke(levels, owner, reason.getField("REMOVED").get(null));
+        } catch (ReflectiveOperationException failure) {
+            throw new IllegalStateException("Cannot release test chest", failure);
+        }
     }
 }

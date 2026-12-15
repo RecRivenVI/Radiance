@@ -41,6 +41,7 @@ py -3.14 -X utf8 components/render_diagnostics/benchmark/world_materials.py enti
 py -3.14 -X utf8 components/render_diagnostics/benchmark/world_materials.py source-admission platform-source-admission <core>
 py -3.14 -X utf8 components/render_diagnostics/benchmark/world_materials.py source-pack platform-source-pack <core> --extra <extra>
 py -3.14 -X utf8 components/render_diagnostics/benchmark/world_materials.py frame-execution platform-frame-execution <core>
+py -3.14 -X utf8 components/render_diagnostics/benchmark/world_materials.py scene-store platform-scene-store <core> --extra <extra>
 py -3.14 -X utf8 components/render_diagnostics/benchmark/world_materials.py particle-sheets platform-particle-sheets <core>
 py -3.14 -X utf8 components/render_diagnostics/benchmark/world_materials.py diagram-preview platform-diagram-preview <core> --extra <extra>
 py -3.14 -X utf8 components/render_diagnostics/benchmark/world_materials.py pipeline-settings platform-pipeline-settings <core>
@@ -119,6 +120,7 @@ python -X utf8 components/render_diagnostics/benchmark/platform_integration.py s
 
 - `actor-layers` 对照实际渲染调用与顶点。检查装备、装饰、发光附加层的同时出现和移除，正午与午夜的光照表，船体进出水面以及模型替换。`moving-models`、`debug-lines` 核对姿态和端点。`particle-sheets` 每帧核对实例与动态四边形之和，并记录分配和时间。
 - `geometry-budget` 混合多个局部几何来源。`block-publication`、`entity-publication` 核对可复用对象及其失效，尤其是移动、换装、附加层和事件回调。`source-admission` 与 `source-pack` 区分纯访问器、实际改写与其他来源。
+- `scene-store` 自动打开原生场景表校验。顺序覆盖静止、转头、放拆、开箱、区段重载、资源包重载、切维度和移动空间。每段要求至少 600 帧非空刚体核对，最后一段还要求至少 600 帧移动空间记录。探针只在观测结束后移除自己创建的平台，按同一个标识符核对客户端卸载，再等服务器完成保存准备。离屏界面另由 `diagram-preview` 检查。
 - `frame-execution` 检查独立的读写目标、嵌套异常、连续像素读回、改尺寸和重新进世界。`diagram-preview` 检查装配图的两个离屏目标与最终窗口，覆盖旋转、改尺寸和重载。
 - 设置冷启动核对随机覆盖、引导开启和垂直同步关闭同时保留。验收时检查菜单实际选中值和 Vulkan 同步设置。
 - `pipeline-settings` 和 `pipeline-tone` 分别核对模块重建次数、持久化和可见的颜色变化。`wave2-case-b` 与 `wave2-case-b-restart` 使用同一个算法包，验证切换、失败后保留原画面、切回、重新选择以及重启后实际输出。

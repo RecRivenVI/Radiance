@@ -6,6 +6,7 @@
 
 class Framework;
 class FrameworkContext;
+class WorldPrepare;
 struct SceneRecordingState;
 
 namespace mcvr {
@@ -61,8 +62,8 @@ class SceneService {
     void releaseWorld();
 
   private:
-    struct Storage;
-    std::unique_ptr<Storage> storage_;
+    uint64_t snapshotEpoch_ = 1;
+    std::unique_ptr<WorldPrepare> pathTracing_;
 };
 
 } // namespace mcvr::world

@@ -5,6 +5,7 @@
 #include <glm/glm.hpp>
 
 #include <memory>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -20,16 +21,20 @@ class BLAS;
 
 namespace mcvr {
 
-// Requested only by the external adapter. Shared owners and immutable raw names
-// allow its distinct program classes to refine BLAS without mutating the source scene.
+// External passes and replay captures share the same camera-relative, logical
+// instance order. The built-in renderer never needs to publish raw names.
 struct NamedSceneInput {
     struct Instance {
         VkAccelerationStructureInstanceKHR value;
         std::shared_ptr<vk::BLAS> model;
         uint32_t geometryBase;
         glm::mat4 previous;
-        std::vector<hitgroups::Id> groups;
+        uint32_t firstName, nameCount;
     };
+    std::span<const hitgroups::Id> groups(const Instance &item) const {
+        return std::span(names).subspan(item.firstName, item.nameCount);
+    }
+    std::vector<hitgroups::Id> names;
     std::vector<Instance> instances;
     std::vector<std::shared_ptr<const void>> owners;
 };

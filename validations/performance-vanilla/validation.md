@@ -84,7 +84,13 @@ python -B components/render_diagnostics/benchmark/playthrough.py compare $A1 $B 
 
 `render-path.json` 记录实际 SER 和 RR 视口。标题界面可能先按桌面工作区建立窗口。以 `CITY_COMPARISON world-ready` 时生效的视口和此后全部视口为准，逐帧核对输出，完整日志中不能有 RR 求值失败。平衡档要求内部尺寸 1485×835 或 2227×1253，性能档要求 1280×720 或 1920×1080。
 
-最后一条命令只读三个完整结果目录，不启动游戏。`$A1` 和 `$A2` 使用同一基准构件，`$B` 使用待测构件。按时间顺序传入。工具复核存档和探针哈希、设置、资源包、路线、实测镜头、诊断开关和帧表，拒绝混入中断或换过配置的结果。输出中 `BMinusMidpoint` 是 B 耗时减去两侧基准的平均值，`A2MinusA1` 标出两侧漂移，单位均为毫秒。资源包重载耗时单列在 `runs` 的各段 `reload` 中。
+比较命令只读三个完整结果目录，不启动游戏。`$A1` 和 `$A2` 使用同一基准构件，`$B` 使用待测构件。按时间顺序传入。工具复核存档和探针哈希、设置、资源包、路线、实测镜头、诊断开关和帧表，拒绝混入中断或换过配置的结果。输出中 `BMinusMidpoint` 是 B 耗时减去两侧基准的平均值，`A2MinusA1` 标出两侧漂移，单位均为毫秒。资源包重载耗时单列在 `runs` 的各段 `reload` 中。
+
+也可以在同一个发行包上比较内置 Default 的一项设置。例如在三次运行中依次选择“随机覆盖”“分层合成”“随机覆盖”，然后执行下面的命令。`variation` 会给出实际生效的值、设置文件和输入归档的哈希。只有指定属性及其所在文件、归档的哈希允许不同，且三者都必须变化。两侧的设置仍须完全相同。每次运行都要在进图时及其后观察到唯一的成像路径，两侧路径一致。查看每轮的 `imaging` 识别分开处理主次光线的 `primary-secondary` 和合并处理的 `unified`。即使设备的 SER 等级相同，改档也可能切换路径。
+
+```powershell
+python -B components/render_diagnostics/benchmark/playthrough.py compare $A1 $B $A2 --attribute coverage_mode
+```
 
 用 `playthrough.jsonl` 核查实际位置、动作与切换。`playthrough-report.json` 记录平均帧率、帧间隔分布、最差完整滑动一秒内的帧数、超过两倍中位数、超过 1/30 秒及超过 50 ms 的帧数。按帧起点统计，首帧之前的空档不计。同步列出主队列时间、整机 CPU 和 GPU 负载、显存使用与最低可用物理和提交内存。整卡负载包括其他程序，主队列按完整的完成时间桶汇总。
 

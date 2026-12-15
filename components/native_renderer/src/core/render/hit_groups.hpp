@@ -4,7 +4,6 @@
 #include <cstdint>
 #include <array>
 #include <atomic>
-#include <memory>
 #include <map>
 #include <tuple>
 #include <algorithm>
@@ -52,22 +51,22 @@ inline std::string_view canonicalize(std::string_view name) {
     return name;
 }
 
-inline std::string_view builtinRole(std::string_view name) {
-    const auto canonical = canonicalize(name);
-    const auto found = std::ranges::find(builtinNames, canonical);
-    return found != builtinNames.end() ? *found : "default";
-}
 inline uint32_t builtinIndex(std::string_view name) {
-    const auto role = builtinRole(name);
-    return uint32_t(std::ranges::find(builtinNames, role) - builtinNames.begin());
+    static_assert(builtinNames[1] == "default");
+    const auto found = std::ranges::find(builtinNames, canonicalize(name));
+    return found == builtinNames.end() ? 1u : uint32_t(found - builtinNames.begin());
+}
+inline std::string_view builtinRole(std::string_view name) {
+    return builtinNames[builtinIndex(name)];
+}
+inline uint32_t builtinPairOffset(std::string_view name) {
+    return 2u * builtinIndex(name);
 }
 
-// Instance records start with this group; the SBT maps it to the pass's shadow hit group.
 inline constexpr Id shadow = 0;
 
-// Process-wide, append-only interning of hit-group names. Producers with persistent geometry
-// resolve their names once; per-frame scene assembly then appends integers instead of strings,
-// and SBT setup resolves each distinct name once per pass instead of once per geometry.
+// Persistent producers intern raw names once. Built-in traversal reads the published
+// pair directly; only external packs and recordings need the original name.
 class Registry {
   public:
     // Names come from RenderType/layer names and a fixed outline palette; exceeding this bound
@@ -116,7 +115,7 @@ class Registry {
         const auto id = static_cast<Id>(names_.size());
         names_.emplace_back(name);
         ids_.emplace(names_.back(), id);
-        builtinPairs_[id].store(uint8_t(2 * builtinIndex(name)), std::memory_order_release);
+        builtinPairs_[id].store(uint8_t(hitgroups::builtinPairOffset(name)), std::memory_order_release);
         return id;
     }
     static constexpr uint8_t unpublishedPair = UINT8_MAX;
@@ -134,7 +133,6 @@ inline uint32_t builtinPairOffset(Id id) {
     return Registry::global().builtinPairOffset(id);
 }
 
-using Layout = std::shared_ptr<const std::vector<Id>>;
 // One class table is shared by every pass of an external pack. Exact names
 // precede built-in aliases; absent names select default. Built-in tables contain
 // only the twelve program classes, independent of scene size and raw registry growth.

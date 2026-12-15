@@ -249,7 +249,7 @@ def run(mode, label, core, extra=None, reuse_cache=None, shader_pack=None, shade
         raise ValueError('--play-optics requires the full optical-quality route')
     if contact_across_section and mode != 'contact-faces':
         raise ValueError('--contact-across-section requires contact-faces')
-    if mode in ('source-pack', 'diagram-preview') and not extra:
+    if mode in ('source-pack', 'diagram-preview', 'scene-store') and not extra:
         raise ValueError('The requested probe needs the matching Extra release')
     optical_water = mode == 'optical-water'
     cost = mode == 'optical-cost'
@@ -286,10 +286,7 @@ def run(mode, label, core, extra=None, reuse_cache=None, shader_pack=None, shade
             raise ValueError('Shared Native runtime requires the owned Windows build output')
         with zipfile.ZipFile(core) as bundle:
             runtime_id, runtime_links = native_runtime_links(bundle, source)
-        # The auxiliary-only fixture uses the small owned world and keeps no
-        # capture images or frame profiles. Unlinked package data still counts.
-        minimum = 225_000_000 if mode == 'scene-store-auxiliary' else 250_000_000
-        reserve = max(minimum, reserve - sum(entry['bytes'] for entry in runtime_links.values()))
+        reserve = max(250_000_000, reserve - sum(entry['bytes'] for entry in runtime_links.values()))
     if optics:
         # Up to 80 cropped GPU readbacks, 21 full screenshots and the evidence archive.
         # The display burst adds 48 RGBA16F strips and their archived copy.
@@ -490,7 +487,7 @@ def run(mode, label, core, extra=None, reuse_cache=None, shader_pack=None, shade
         local = tomllib.loads((ROOT / 'local.toml').read_text(encoding='utf8'))
         registry = tomllib.loads((ROOT / 'inputs.toml').read_text(encoding='utf8'))
         inputs = ('create', 'sable', 'aeronautics_bundled')
-        if not tilted and mode not in ('endsea-end','endsea-far', 'diagram-preview', 'handoff','levitite','levitite-ponder','levitite-stress','scene-store','scene-store-auxiliary','frame-execution','source-pack') and not os.environ.get('RADIANCE_SCENE_CAPTURE'):
+        if not tilted and mode not in ('endsea-end','endsea-far', 'diagram-preview', 'handoff','levitite','levitite-ponder','levitite-stress','scene-store','frame-execution','source-pack') and not os.environ.get('RADIANCE_SCENE_CAPTURE'):
             inputs += ('voxy',)
         for name in inputs:
             path = Path(local['inputs'][name])
@@ -557,6 +554,8 @@ def run(mode, label, core, extra=None, reuse_cache=None, shader_pack=None, shade
                    RADIANCE_NATIVE_FRAME_WORKER='1', RADIANCE_CAPTURE_CENTER_FRACTION='0.16')
         env.pop('RADIANCE_CAPTURE_SINGLE_FRAME', None)
         env.pop('RADIANCE_REPLAY_LIVE_SEED', None)
+    if mode == 'scene-store':
+        env['RADIANCE_SCENE_STORE'] = 'verify'
     if mode in ('reconstruction-nrd', 'reconstruction-rr'):
         env['RADIANCE_SER_MODE'] = '0'
         env.pop('RADIANCE_RECONSTRUCTION', None)
@@ -611,7 +610,7 @@ def run(mode, label, core, extra=None, reuse_cache=None, shader_pack=None, shade
         for observer in observers:
             observer.start()
         try:
-            deadline = time.monotonic() + (480 if cost or balance or mode.startswith('scene-store') else 300)
+            deadline = time.monotonic() + (480 if cost or balance or mode == 'scene-store' else 300)
             profile_requested = False
             profile_ready_at = None
             while process.poll() is None and time.monotonic() < deadline:
@@ -722,34 +721,35 @@ def verify_display_output(case):
     write(case/'display-encoding-result.json',dict(passed=True,captures=results,visualAcceptance='pending-real-display'))
 
 
-def scene_store_counts(log, auxiliary_only=False):
-    rows = {}
-    required = {'static':0, 'move-turn':0, 'place-break':4, 'chest':2, 'section-reload':2,
-                'packs':5, 'dimension':2, 'auxiliary':1, 'sable':1}
-    if auxiliary_only:
-        required = {'auxiliary':1}
+def scene_store_counts(log):
+    required = {'static': 0, 'move-turn': 0, 'place-break': 4, 'chest': 2, 'section-reload': 2,
+                'packs': 5, 'dimension': 2, 'sable': 1}
     keys = ('frames', 'nonempty', 'spaces', 'geometry', 'appearance')
-    sample = re.compile(r'\[MCVR/SceneStore\]: verify view=(\w+) ' +
-                        ' '.join(key+r'=(\d+)' for key in keys) + r' at=(\d+)')
-    native = [(match[1], int(match[7]), tuple(map(int, match.groups()[1:6]))) for match in sample.finditer(log)]
-    starts = dict(re.findall(r'SCENE_STORE begin (\S+) at=(\d+)', log))
-    for name, events, end in re.findall(r'SCENE_STORE end (\S+) events=(\d+) frames=\d+ at=(\d+)', log):
-        view = 'auxiliary' if name == 'auxiliary' else 'main'
-        observed = sorted((at, counts) for kind,at,counts in native if kind == view and int(starts[name]) < at < int(end))
-        first, last = (observed[0][1], observed[-1][1]) if observed else ((0,)*5, (0,)*5)
-        row = dict(zip(keys, (high-low for low,high in zip(first,last))))
-        row['events'] = int(events)
-        row['passed'] = (row['frames'] >= 600 and row['events'] >= required[name]
-                         and (name == 'auxiliary' or row['nonempty'] >= 600)
-                         and (name != 'sable' or row['spaces'] >= 600))
-        if name == 'auxiliary':
-            main = sorted((at, counts[1]) for kind,at,counts in native
-                          if kind == 'main' and int(starts[name]) < at < int(end))
-            row['mainNonempty'] = main[-1][1]-main[0][1] if main else 0
-            row['passed'] = row['passed'] and row['mainNonempty'] >= 600
+    sample = re.compile(r'\[MCVR/SceneStore\]: verify view=main ' +
+                        ' '.join(key + r'=(\d+)' for key in keys) + r' at=(\d+)')
+    native = [(int(match[6]), tuple(map(int, match.groups()[:5]))) for match in sample.finditer(log)]
+    starts = re.findall(r'SCENE_STORE begin (\S+) at=(\d+)', log)
+    ends = re.findall(r'SCENE_STORE end (\S+) events=(\d+) frames=(\d+) at=(\d+)', log)
+    rows = {}
+    if [s[0] for s in starts] != list(required) or [s[0] for s in ends] != list(required):
+        return dict(passed=False, scenes=rows, error='Missing, duplicate or reordered scene boundaries')
+    previous = 0
+    for (_, start), (name, events, frames, end) in zip(starts, ends):
+        observed = [counts for at, counts in native if int(start) < at < int(end)]
+        first, last = (observed[0], observed[-1]) if observed else ((0,) * len(keys),) * 2
+        row = dict(zip(keys, (high - low for low, high in zip(first, last))))
+        row.update(events=int(events), clientFrames=int(frames))
+        row['passed'] = (previous <= int(start) < int(end) and row['clientFrames'] >= 600
+                         and row['frames'] >= 600 and row['nonempty'] >= 600
+                         and row['events'] >= required[name] and (name != 'sable' or row['spaces'] >= 600))
         rows[name] = row
-    return dict(scenes=rows, passed=rows.keys()==required.keys() and all(r['passed'] for r in rows.values())
-                and 'Rigid scene store mismatch' not in log)
+        previous = int(end)
+    owners = re.findall(r'SCENE_STORE (assembled|released) (\S+)', log)
+    released = (len(owners) == 2 and owners[0][0] == 'assembled' and owners[1] == ('released', owners[0][1])
+                and log.index('SCENE_STORE assembled ') < log.index('SCENE_STORE end sable ')
+                < log.index('SCENE_STORE released '))
+    return dict(scenes=rows, releasedFixture=owners[0][1] if released else None,
+                passed=released and all(r['passed'] for r in rows.values()) and 'Rigid scene store mismatch' not in log)
 
 
 def verify_optical_motion(case):
@@ -1117,8 +1117,8 @@ def retain_completed_run(case, exit_code, *, optical_water, optical_audit, play_
         result = contact_faces_result(case, across='-Dradiance.audit.contactAcrossSection=true' in launch['args'])
         write(case/'contact-faces-result.json', result)
         passed = result['passed']
-    if mode in ('scene-store', 'scene-store-auxiliary'):
-        counts = scene_store_counts(log, auxiliary_only=mode == 'scene-store-auxiliary')
+    if mode == 'scene-store':
+        counts = scene_store_counts(log)
         write(case/'scene-store-result.json', counts)
         passed = passed and counts['passed']
     if passed and 'displayScenes' in json.loads(report.read_text()):
@@ -1164,7 +1164,7 @@ def retain_completed_run(case, exit_code, *, optical_water, optical_audit, play_
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
-    parser.add_argument('mode', choices=('startup', 'end','surfaces','normals','parallax','pbr-distance','media','contact-faces','lights','light-toggle','handoff','levitite','levitite-ponder','levitite-stress','endsea','endsea-end','endsea-far','height','environment','display','scene-store','scene-store-auxiliary','frame-execution','diagram-preview','block-publication','entity-publication','source-admission','source-pack','geometry-budget','particle-sheets', 'moving-models','debug-lines','actor-layers','pipeline-settings','pipeline-tone','settings-persistence-write-stochastic-true-false','settings-persistence-read-stochastic-true-false','wave2-case-b','wave2-case-b-restart','optical-motion','optical-quality','optical-coverage','optical-city','optical-balance','optical-cost','optical-water','reconstruction-nrd','reconstruction-rr','far-coordinates'))
+    parser.add_argument('mode', choices=('startup', 'end','surfaces','normals','parallax','pbr-distance','media','contact-faces','lights','light-toggle','handoff','levitite','levitite-ponder','levitite-stress','endsea','endsea-end','endsea-far','height','environment','display','scene-store','frame-execution','diagram-preview','block-publication','entity-publication','source-admission','source-pack','geometry-budget','particle-sheets', 'moving-models','debug-lines','actor-layers','pipeline-settings','pipeline-tone','settings-persistence-write-stochastic-true-false','settings-persistence-read-stochastic-true-false','wave2-case-b','wave2-case-b-restart','optical-motion','optical-quality','optical-coverage','optical-city','optical-balance','optical-cost','optical-water','reconstruction-nrd','reconstruction-rr','far-coordinates'))
     parser.add_argument('label')
     parser.add_argument('core', type=Path)
     parser.add_argument('--extra', type=Path)

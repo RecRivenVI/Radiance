@@ -36,6 +36,10 @@ int main() {
     require(registry.intern(std::string_view("block")) == block, "ids are stable");
     require(registry.size() == 3 && registry.name(outline) == "priority_outline_red", "append-only table");
     require(registry.builtinPairOffset(shadow) == 0, "shadow pair remains zero");
+    for (const auto name : {"default", "custom:block", "end_portal", "text_intensity", "lightning",
+                            "priority_outline_dark_green", "crumbling", "world_layers"})
+        require(builtinPairOffset(name) == registry.builtinPairOffset(registry.intern(name)),
+                "transient names and persistent ids select the same pair");
     require(registry.builtinPairOffset(block) == 2 * builtinIndex("default"), "unknown product name uses default pair");
     require(registry.builtinPairOffset(outline) == 2 * builtinIndex("priority_outline"),
             "interned alias has precomputed pair");

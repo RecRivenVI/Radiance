@@ -37,6 +37,7 @@ class StagingLease;
 #include <mutex>
 #include <queue>
 #include <set>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -328,7 +329,7 @@ struct Chunk1 : public SharedObject<Chunk1> {
     mcvr::ChunkSceneCache sceneMetadataCache;
     std::shared_ptr<mcvr::ChunkScenePublications> scenePublications;
     uint32_t sceneSlot = 0;
-    const std::shared_ptr<mcvr::ChunkSceneMetadata> &sceneMetadata();
+    std::shared_ptr<mcvr::ChunkSceneMetadata> sceneMetadata();
 
     float buildFactor(std::chrono::steady_clock::time_point currentTime, glm::vec3 cameraPos, glm::vec3 chunkPos);
 
@@ -392,7 +393,9 @@ class Chunks : public SharedObject<Chunks> {
     std::string orphanCensus();
     std::shared_ptr<vk::DeviceLocalBuffer> chunkPackedData();
     // Caller holds mutex() while recording the matching geometry publication.
-    void recordChunkLights(uint32_t frameIndex, const std::shared_ptr<vk::CommandBuffer> &commands);
+    // Borrowed from this publication until the caller releases the chunk lock.
+    std::span<const ChunkPackedData> recordChunkLights(uint32_t frameIndex,
+                                                       const std::shared_ptr<vk::CommandBuffer> &commands);
     glm::ivec4 chunkGridInfo();
     void setChunkStorageSectionPos(glm::ivec3 sectionPos);
     glm::ivec4 chunkStorageSectionPos();

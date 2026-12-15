@@ -43,7 +43,6 @@ render_pipeline.module.ray_tracing.attribute.volumetric_light_max_distance=Volum
 render_pipeline.module.ray_tracing.attribute.volumetric_light_near_step_size=Volumetric Light Near Step Size
 render_pipeline.module.ray_tracing.attribute.volumetric_light_far_step_size=Volumetric Light Far Step Size
 render_pipeline.module.ray_tracing.attribute.volumetric_light_luminance_limit=Volumetric Light Luminance Limit
-render_pipeline.module.ray_tracing.attribute.transparent_split_mode=Transparent Split Mode
 render_pipeline.module.ray_tracing.attribute.direct_light_strength=Direct Light Strength
 render_pipeline.module.ray_tracing.attribute.indirect_light_strength=Indirect Light Strength
 render_pipeline.module.ray_tracing.attribute.basic_radiance=Basic Radiance
@@ -68,7 +67,3 @@ render_pipeline.module.ray_tracing.attribute.post_dof_focus_distance=DOF Focus D
 render_pipeline.module.ray_tracing.attribute.post_dof_focus_range=DOF Focus Range
 render_pipeline.module.ray_tracing.attribute.post_dof_radius=DOF Radius
 render_pipeline.module.ray_tracing.attribute.post_dof_samples=DOF Samples
-
-render_pipeline.module.ray_tracing.attribute.coverage_mode=Ordinary translucency
-render_pipeline.module.ray_tracing.attribute.coverage_mode.stochastic=Stochastic coverage (existing)
-render_pipeline.module.ray_tracing.attribute.coverage_mode.blend=Foreground/background blend

@@ -23,8 +23,9 @@ NamedSceneAdapter::prepare(const std::shared_ptr<const PathTracingScene> &source
     std::vector<glm::uvec2> keys;
     for (const auto &instance : source->namedInput->instances) {
         std::vector<uint32_t> groups;
-        groups.reserve(instance.groups.size());
-        for (auto raw : instance.groups) groups.push_back(palette.index(hitgroups::Registry::global().name(raw)));
+        const auto names = source->namedInput->groups(instance);
+        groups.reserve(names.size());
+        for (auto raw : names) groups.push_back(palette.index(hitgroups::Registry::global().name(raw)));
         if (groups.empty()) throw std::logic_error("Named BLAS has no shader class");
         const Key key{instance.model.get(), groups};
         auto &cached = refinements_[key];

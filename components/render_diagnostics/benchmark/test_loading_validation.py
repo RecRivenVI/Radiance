@@ -104,5 +104,37 @@ class LoadingFixtureTest(unittest.TestCase):
             self.assertEqual(members(archive)[0].filename, 'saves/Newport City/region/r.0.0.mca')
 
 
+class SceneStoreTest(unittest.TestCase):
+    def test_main_view_needs_each_phase_and_real_rigid_observations(self):
+        from world_materials import scene_store_counts
+        names = ['static', 'move-turn', 'place-break', 'chest', 'section-reload', 'packs', 'dimension', 'sable']
+
+        def section(i, name):
+            clock = i * 1000
+            return (f'SCENE_STORE begin {name} at={clock}\n'
+                    f'[MCVR/SceneStore]: verify view=main frames=0 nonempty=0 spaces=0 geometry=0 appearance=0 at={clock+1}\n'
+                    f'[MCVR/SceneStore]: verify view=main frames=720 nonempty=720 spaces=720 geometry=4 appearance=4 at={clock+721}\n'
+                    f'SCENE_STORE end {name} events=5 frames=780 at={clock+800}\n')
+
+        parts = [section(i, name) for i, name in enumerate(names)]
+        parts[-1] = parts[-1].replace('SCENE_STORE end sable', 'SCENE_STORE assembled test-owner\nSCENE_STORE end sable')
+        log = ''.join(parts) + 'SCENE_STORE released test-owner\n'
+        self.assertTrue(scene_store_counts(log)['passed'])
+        self.assertEqual('test-owner', scene_store_counts(log)['releasedFixture'])
+        for reason, data in {
+            'missing': ''.join(parts[:-1]), 'duplicate': log + parts[-1],
+            'not released': ''.join(parts), 'wrong fixture': log.replace('released test-owner', 'released other'),
+            'premature release': 'SCENE_STORE released test-owner\n' + ''.join(parts),
+            'mismatch': log + 'Rigid scene store mismatch',
+            'packs': log.replace('packs events=5', 'packs events=4'),
+            'wrong view': log.replace('view=main', 'view=auxiliary'),
+            'empty': log.replace('nonempty=720', 'nonempty=599', 1),
+            'no moving space': log.replace('spaces=720', 'spaces=599'),
+            'inactive': log.replace('frames=720', 'frames=599', 1),
+        }.items():
+            with self.subTest(reason=reason):
+                self.assertFalse(scene_store_counts(data)['passed'])
+
+
 if __name__ == '__main__':
     unittest.main()

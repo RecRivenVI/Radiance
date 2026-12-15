@@ -1,21 +1,16 @@
 #include "core/world_pipeline/scene_service.hpp"
 
-#include "core/world_pipeline/scene_origin.hpp"
 #include "core/world_pipeline/section_admission.hpp"
 #include "core/render/buffers.hpp"
 #include "core/render/chunks.hpp"
-#include "core/render/instancing.hpp"
 #include "core/render/modules/world/ray_tracing/submodules/world_prepare.hpp"
 #include "core/render/renderer.hpp"
 #include "core/render/render_framework.hpp"
 #include "core/render/scene_scope.hpp"
-#include "core/render/static_chunk_scene.hpp"
 #include "core/render/world.hpp"
-#include "core/vulkan/buffer_arena.hpp"
 
-#include <algorithm>
-#include <limits>
-#include <unordered_map>
+#include <stdexcept>
+#include <utility>
 
 namespace mcvr::world {
 namespace {
@@ -27,34 +22,25 @@ namespace {
     }
 } // namespace
 
-struct SceneService::Storage {
-    explicit Storage(const std::shared_ptr<Framework> &framework) : pathTracing(WorldPrepare::create(framework)) {
-        pathTracing->build();
-    }
-
-    uint64_t snapshotEpoch = 1;
-    std::shared_ptr<WorldPrepare> pathTracing;
-};
-
 SceneService::SceneService(const std::shared_ptr<Framework> &framework)
-    : storage_(std::make_unique<Storage>(framework)) {}
+    : pathTracing_(std::make_unique<WorldPrepare>(framework->recordingContextCount())) {}
 
 SceneService::~SceneService() = default;
 
 void SceneService::releaseWorld() {
     invalidateSnapshots();
     publishSectionBacklog(0, 0);
-    storage_->pathTracing->releaseScene();
+    pathTracing_->releaseScene();
 }
 
 void SceneService::invalidateSnapshots() {
-    ++storage_->snapshotEpoch;
+    ++snapshotEpoch_;
 }
 
 std::shared_ptr<const PublishedSceneSnapshot>
 SceneService::acquireForRecording(const std::shared_ptr<const PublishedSceneSnapshot> &snapshot,
                                   const FrameworkContext &context) const {
-    if (snapshot && snapshot->recording != recordingKey(context, storage_->snapshotEpoch)) {
+    if (snapshot && snapshot->recording != recordingKey(context, snapshotEpoch_)) {
         throw std::logic_error("Scene snapshot does not belong to the active view recording");
     }
     return snapshot;
@@ -72,19 +58,19 @@ SceneService::prepareFrame(const std::shared_ptr<FrameworkContext> &context,
     const auto worldUniform = buffers->worldUniformBuffer();
     if (!worldUniform) throw std::logic_error("scene preparation requires the recording slot's world UBO");
 
-    if (const auto scheduler = chunks->chunkBuildScheduler()) {
-        scheduler->tryCheckBatchesFinish(context.get());
-        scheduler->tryScheduleBatches(scheduler->chunkBuildingBatchSize(), context->frameSerial);
+    {
+        mcvr::profile::Scope schedule("pt.prepare.chunk-schedule");
+        if (const auto scheduler = chunks->chunkBuildScheduler()) {
+            scheduler->tryCheckBatchesFinish(context.get());
+            scheduler->tryScheduleBatches(scheduler->chunkBuildingBatchSize(), context->frameSerial);
+        }
     }
     const auto [pendingCount, pendingBytes] = chunks->buildBacklog();
     publishSectionBacklog(pendingCount, pendingBytes);
-    auto &geometry = storage_->pathTracing->recording(context->frameIndex);
-    geometry.render(false, namedTraversal);
-    auto publishedPathTracing = std::make_shared<const PathTracingScene>(geometry);
-    geometry.lastPublishedScene = publishedPathTracing;
+    auto publishedPathTracing = pathTracing_->record(context, *worldUniform, namedTraversal);
     auto snapshot = std::make_shared<const PublishedSceneSnapshot>(PublishedSceneSnapshot{
-        .recording = recordingKey(*context, storage_->snapshotEpoch),
-        .world = geometry.tlas,
+        .recording = recordingKey(*context, snapshotEpoch_),
+        .world = publishedPathTracing->tlas,
         .pathTracing = std::move(publishedPathTracing),
         .worldUniform = worldUniform,
         .previousWorldUniform = buffers->lastWorldUniformBuffer(),

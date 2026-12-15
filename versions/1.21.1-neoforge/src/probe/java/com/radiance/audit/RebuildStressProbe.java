@@ -2,14 +2,12 @@ package com.radiance.audit;
 
 import com.radiance.client.gui.TranslucencySettingsScreen;
 import com.radiance.client.option.Options;
-import com.radiance.client.pipeline.Pipeline;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.CompletableFuture;
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.gui.components.Button;
 import net.minecraft.core.BlockPos;
 
 /** Owned FSR3 rebuild stress; real GUI callbacks overlap a changing multi-section fixture. */
@@ -83,13 +81,9 @@ final class RebuildStressProbe {
             screen = new TranslucencySettingsScreen(null);
             client.setScreen(screen);
             String mode = MODES[cycle % MODES.length];
-            for (int i = 0; i < 3 && !selected("selected").endsWith("." + mode); i++)
-                buttons().getFirst().onPress();
-            require(selected("selected").endsWith("." + mode), "Coverage selection mismatch");
-            require(selected("selectedGuides").endsWith(".true"), "Stress requires optical guides");
-            var buttons = buttons();
-            require(buttons.get(buttons.size() - 2).active, "Apply did not become active");
-            buttons.get(buttons.size() - 2).onPress();
+            SettingsPersistenceProbe.choose(screen, "coverage_mode." + mode);
+            SettingsPersistenceProbe.expectSelected(screen, "optical_guides.true");
+            SettingsPersistenceProbe.apply(screen);
             applied = true;
             observations.add(
                     Map.of(
@@ -105,8 +99,7 @@ final class RebuildStressProbe {
                             state));
             return false;
         }
-        require(!field("failed").getBoolean(screen), "GUI Apply failed");
-        if (client.screen == screen || Pipeline.isNativeRebuildActive()) {
+        if (!SettingsPersistenceProbe.finished(client, screen)) {
             settle = now;
             return false;
         }
@@ -127,23 +120,6 @@ final class RebuildStressProbe {
             if (fields.length == 2) result.setProperty(fields[0], fields[1]);
         }
         return result;
-    }
-
-    private static List<Button> buttons() {
-        return screen.children().stream()
-                .filter(Button.class::isInstance)
-                .map(Button.class::cast)
-                .toList();
-    }
-
-    private static java.lang.reflect.Field field(String name) throws NoSuchFieldException {
-        var field = TranslucencySettingsScreen.class.getDeclaredField(name);
-        field.setAccessible(true);
-        return field;
-    }
-
-    private static String selected(String name) throws ReflectiveOperationException {
-        return (String) field(name).get(screen);
     }
 
     private static void require(boolean condition, String message) {

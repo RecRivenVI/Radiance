@@ -45,7 +45,7 @@ public final class WorldMaterialsProbe {
     private static boolean snapshotPending;
     private static boolean deepProfileStarted;
     private static long nextDeepQueueCheck;
-    private static long quiesceStarted, nextQuiesceCheck;
+    private static long quiesceStarted, nextQuiesceCheck, nextDrainReport;
     private static int idleServerTick = -1;
     private static boolean effectiveSettingsChecked;
     private static java.util.concurrent.CompletableFuture<Void> setup;
@@ -366,7 +366,7 @@ public final class WorldMaterialsProbe {
                 if (OpticalMotionProbe.poll(mc, RESULT)) finish(mc);
                 return;
             }
-            if (MODE.equals("scene-store") || MODE.equals("scene-store-auxiliary")) {
+            if (MODE.equals("scene-store")) {
                 if (SceneStoreProbe.poll(mc, RESULT)) finish(mc);
                 return;
             }
@@ -1304,9 +1304,14 @@ public final class WorldMaterialsProbe {
         var server = mc.getSingleplayerServer();
         if (server == null) return true;
         long now = System.nanoTime();
-        if (quiesceStarted == 0L) quiesceStarted = now;
+        if (quiesceStarted == 0L) {
+            quiesceStarted = now;
+            nextDrainReport = now + 5_000_000_000L;
+        }
         if (now < nextQuiesceCheck) return false;
         nextQuiesceCheck = now + 100_000_000L;
+        boolean report = now >= nextDrainReport;
+        if (report) nextDrainReport = now + 30_000_000_000L;
         // Keep ticking until generation releases its claims. Forcing ticket removal or
         // cancelling tasks here can make shutdown reschedule the same unload indefinitely.
         int tick =
@@ -1314,8 +1319,17 @@ public final class WorldMaterialsProbe {
                                 () -> {
                                     for (var level : server.getAllLevels()) {
                                         var source = level.getChunkSource();
-                                        if (source.getPendingTasksCount() > 0
-                                                || !readyToSave(source.chunkMap)) return -1;
+                                        int pending = source.getPendingTasksCount();
+                                        if (pending > 0 || !readyToSave(source.chunkMap, report)) {
+                                            if (report)
+                                                com.mojang.logging.LogUtils.getLogger()
+                                                        .info(
+                                                                "WORLD_MATERIALS waiting for save {} pendingTasks={} waitingForChunks={}",
+                                                                level.dimension().location(),
+                                                                pending,
+                                                                pending == 0);
+                                            return -1;
+                                        }
                                     }
                                     return server.getTickCount();
                                 })
@@ -1329,7 +1343,7 @@ public final class WorldMaterialsProbe {
         return true;
     }
 
-    private static boolean readyToSave(net.minecraft.server.level.ChunkMap chunks) {
+    private static boolean readyToSave(net.minecraft.server.level.ChunkMap chunks, boolean report) {
         // Both maps can hold chunks with pending generation. Only inspect them on the server
         // thread.
         try {
@@ -1338,7 +1352,14 @@ public final class WorldMaterialsProbe {
                 field.setAccessible(true);
                 var holders = (Map<?, ?>) field.get(chunks);
                 for (Object value : holders.values()) {
-                    if (!((net.minecraft.server.level.ChunkHolder) value).isReadyForSaving()) {
+                    var holder = (net.minecraft.server.level.ChunkHolder) value;
+                    if (!holder.isReadyForSaving()) {
+                        if (report)
+                            com.mojang.logging.LogUtils.getLogger()
+                                    .info(
+                                            "WORLD_MATERIALS waiting for {} {}",
+                                            name,
+                                            holder.getPos());
                         return false;
                     }
                 }

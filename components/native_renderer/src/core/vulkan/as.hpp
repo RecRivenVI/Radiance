@@ -29,10 +29,9 @@ class BLAS : public SharedObject<BLAS> {
     // built-in canonical BLAS without downloading or rebuilding its vertex data.
     std::vector<VkAccelerationStructureGeometryKHR> sourceGeometries;
     std::vector<uint32_t> sourcePrimitiveCounts;
-#ifdef MCVR_BUILD_SCENE_REPLAY
-    std::vector<VkAccelerationStructureGeometryKHR> captureGeometries;
-    std::vector<uint32_t> capturePrimitiveCounts;
-#endif
+    VkBuildAccelerationStructureFlagsKHR buildFlags() const {
+        return buildFlags_;
+    }
 
     std::shared_ptr<DeviceLocalBuffer> blasBuffer();
     VkAccelerationStructureKHR &blas();

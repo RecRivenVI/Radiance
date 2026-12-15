@@ -114,6 +114,10 @@ class StaticPageField {
     auto end() const {
         return read().end();
     }
+    void append(std::span<const T> values) {
+        auto &out = write();
+        out.insert(out.end(), values.begin(), values.end());
+    }
     void reserve(size_t count) {
         write().reserve(count);
     }
@@ -138,7 +142,7 @@ struct StaticChunkPage {
     StaticChunkPage(const StaticChunkPage &) = delete;
     StaticChunkPage &operator=(const StaticChunkPage &) = delete;
     struct Instance {
-        uint32_t slot, geometryOffset, groupOffset;
+        uint32_t slot, geometryOffset;
         glm::ivec3 origin;
         VkGeometryInstanceFlagsKHR flags;
         std::shared_ptr<vk::BLAS> blas;
@@ -155,12 +159,7 @@ struct StaticChunkPage {
 
     void reuseFields(const StaticChunkPage &previous) {
         groups.reuse(previous.groups);
-        indices.reuse(previous.indices);
-        positions.reuse(previous.positions);
-        materials.reuse(previous.materials);
-        lastIndices.reuse(previous.lastIndices);
-        lastPositions.reuse(previous.lastPositions);
-        appearances.reuse(previous.appearances);
+        forEachGeometryColumn([](auto &column, const auto &prior) { column.reuse(prior); }, *this, previous);
     }
 
     void reserve(size_t instanceCount, size_t geometryCount) {
@@ -170,13 +169,8 @@ struct StaticChunkPage {
         modelOwners_->reserve(instanceCount);
         owners.reserve(instanceCount);
         offsets.reserve(instanceCount);
-        groups.reserve(instanceCount + geometryCount);
-        indices.reserve(geometryCount);
-        positions.reserve(geometryCount);
-        materials.reserve(geometryCount);
-        lastIndices.reserve(geometryCount);
-        lastPositions.reserve(geometryCount);
-        appearances.reserve(geometryCount);
+        groups.reserve(geometryCount);
+        forEachGeometryColumn([&](auto &column) { column.reserve(geometryCount); }, *this);
     }
 
     size_t storageBytes() const {
@@ -191,65 +185,37 @@ struct StaticChunkPage {
                appearances.capacity() * sizeof(appearances[0]);
     }
 
-    void add(uint32_t slot,
-             glm::ivec3 origin,
-             std::shared_ptr<vk::BLAS> blas,
-             const std::shared_ptr<const ChunkSceneMetadata> &metadata,
-             VkDeviceAddress address) {
-        if (!metadata || (!blas && metadata->partitions.empty()))
-            throw std::invalid_argument("Unpublished static chunk");
-        if (indices.size() > UINT32_MAX - metadata->indices.size() ||
-            groups.size() > UINT32_MAX - metadata->groups.size())
+    void add(uint32_t slot, glm::ivec3 origin, const std::shared_ptr<const ChunkSceneMetadata> &metadata) {
+        if (!metadata) throw std::invalid_argument("Unpublished static chunk");
+        if (indices.size() > UINT32_MAX - metadata->indices.size())
             throw std::overflow_error("Static chunk scene offsets exhausted");
         const VkTransformMatrixKHR identity{{{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}}};
         const uint32_t chunkGeometryBase = uint32_t(indices.size());
-        const uint32_t chunkGroupBase = uint32_t(groups.size());
         const auto &medium = metadata->mediumMesh;
         if (medium && (!medium->complete || !medium->triangles.empty()))
             mediumInstances.push_back(uint32_t(instances.size()));
 
-        if (!metadata->partitions.empty() && metadata->partitions.front().blas) {
-            for (const auto &part : metadata->partitions) {
-                const VkGeometryInstanceFlagsKHR flags =
-                    part.faces.instanceFlags(identity) |
-                    (part.forceOpaque ? VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR : 0u);
-                VkAccelerationStructureInstanceKHR packed{};
-                packed.transform = identity;
-                static_assert(sizeof(origin.x) == sizeof(packed.transform.matrix[0][3]));
-                for (int axis = 0; axis < 3; ++axis)
-                    std::memcpy(&packed.transform.matrix[axis][3], &origin[axis], sizeof(origin.x));
-                packed.mask = 0x01;
-                packed.instanceShaderBindingTableRecordOffset =
-                    hitgroups::builtinPairOffset(metadata->groups.at(part.groupOffset + 1));
-                packed.flags = flags;
-                packed.accelerationStructureReference = part.blasAddress;
-                packedInstances.push_back(packed);
-                instanceModels.push_back(part.blas.get());
-                modelOwners_->push_back(part.blas);
-                instances.push_back({slot, chunkGeometryBase + part.firstGeometry, chunkGroupBase + part.groupOffset,
-                                     origin, flags, part.blas});
-                owners.push_back(metadata);
-                offsets.push_back(chunkGeometryBase + part.firstGeometry);
-            }
-        } else {
+        for (const auto &part : metadata->partitions) {
+            const auto flags = part.instanceFlags(identity);
             VkAccelerationStructureInstanceKHR packed{};
             packed.transform = identity;
             static_assert(sizeof(origin.x) == sizeof(packed.transform.matrix[0][3]));
             for (int axis = 0; axis < 3; ++axis)
                 std::memcpy(&packed.transform.matrix[axis][3], &origin[axis], sizeof(origin.x));
-            packed.mask = 0x01;
-            packed.instanceShaderBindingTableRecordOffset = hitgroups::builtinPairOffset(metadata->groups.at(1));
-            packed.flags = metadata->faces.instanceFlags(identity);
-            packed.accelerationStructureReference = address;
+            packed.mask = abi::QUERY_WORLD;
+            packed.instanceShaderBindingTableRecordOffset =
+                hitgroups::builtinPairOffset(metadata->groups.at(part.firstGeometry));
+            packed.flags = flags;
+            packed.accelerationStructureReference = part.blasAddress;
             packedInstances.push_back(packed);
-            instanceModels.push_back(blas.get());
-            modelOwners_->push_back(blas);
-            instances.push_back({slot, chunkGeometryBase, chunkGroupBase, origin,
-                                 metadata->faces.instanceFlags(identity), std::move(blas)});
+            instanceModels.push_back(part.blas.get());
+            modelOwners_->push_back(part.blas);
+            instances.push_back({slot, chunkGeometryBase + part.firstGeometry, origin, flags, part.blas});
             owners.push_back(metadata);
-            offsets.push_back(chunkGeometryBase);
+            offsets.push_back(chunkGeometryBase + part.firstGeometry);
         }
-        metadata->append(false, groups, indices, positions, materials, lastIndices, lastPositions, appearances);
+        metadata->append(false, *this);
+        groups.append(metadata->groups);
     }
 
     std::shared_ptr<const void> instanceOwner() const {
@@ -268,24 +234,6 @@ struct StaticChunkPage {
         if (includeGroups) frameGroups.insert(frameGroups.end(), groups.begin(), groups.end());
     }
 
-    void append(uint32_t geometryBase,
-                std::vector<uint32_t> &frameOffsets,
-                std::vector<hitgroups::Id> &frameGroups,
-                std::vector<uint64_t> &frameIndices,
-                std::vector<uint64_t> &framePositions,
-                std::vector<uint64_t> &frameMaterials,
-                std::vector<uint64_t> &frameLastIndices,
-                std::vector<uint64_t> &frameLastPositions,
-                std::vector<vk::VertexFormat::InstanceAppearance> &frameAppearances) const {
-        appendHeader(geometryBase, frameOffsets, frameGroups);
-        frameIndices.insert(frameIndices.end(), indices.begin(), indices.end());
-        framePositions.insert(framePositions.end(), positions.begin(), positions.end());
-        frameMaterials.insert(frameMaterials.end(), materials.begin(), materials.end());
-        frameLastIndices.insert(frameLastIndices.end(), lastIndices.begin(), lastIndices.end());
-        frameLastPositions.insert(frameLastPositions.end(), lastPositions.begin(), lastPositions.end());
-        frameAppearances.insert(frameAppearances.end(), appearances.begin(), appearances.end());
-    }
-
     void appendPackedInstances(std::vector<glm::mat4> &history,
                                std::vector<VkAccelerationStructureInstanceKHR> &output,
                                std::vector<vk::BLAS *> &models,
@@ -300,14 +248,12 @@ struct StaticChunkPage {
 // resources, so old frames can share unchanged pages without pinning replaced ones.
 struct StaticChunkScene {
   private:
-    std::array<std::shared_ptr<SceneTable::Directory>, 6> tables_ = [] {
-        std::array<std::shared_ptr<SceneTable::Directory>, 6> result;
-        for (auto &table : result) table = std::make_shared<SceneTable::Directory>();
-        return result;
-    }();
+    GeometryColumns<std::shared_ptr<SceneTable::Directory>> tables_;
 
   public:
-    StaticChunkScene() = default;
+    StaticChunkScene() {
+        forEachGeometryColumn([](auto &table) { table = std::make_shared<SceneTable::Directory>(); }, tables_);
+    }
     StaticChunkScene(const StaticChunkScene &) = delete;
     StaticChunkScene &operator=(const StaticChunkScene &) = delete;
     std::vector<std::shared_ptr<const StaticChunkPage>> pages;
@@ -317,7 +263,7 @@ struct StaticChunkScene {
         uint32_t logical, resident;
     };
     std::vector<Placement> placements;
-    size_t instanceCount = 0, geometryCount = 0, groupCount = 0, bytes = 0;
+    size_t instanceCount = 0, geometryCount = 0, bytes = 0;
     uint32_t residentCount = 0;
 
     // The TLAS retains its original draw order even though static rows are not
@@ -350,7 +296,7 @@ struct StaticChunkScene {
     void reserve(size_t pageCount) {
         pages.reserve(pageCount);
         placements.reserve(pageCount);
-        for (auto &table : tables_) table->segments.reserve(pageCount);
+        forEachGeometryColumn([&](auto &table) { table->segments.reserve(pageCount); }, tables_);
     }
 
     uint32_t residentGeometry(uint32_t logical) const {
@@ -364,69 +310,64 @@ struct StaticChunkScene {
 
     void add(std::shared_ptr<const StaticChunkPage> page, uint32_t gap = 0) {
         if (!page || page->instances.empty()) throw std::invalid_argument("Empty static chunk page");
-        if (uint64_t(residentCount) + gap + page->indices.size() > UINT32_MAX ||
-            groupCount > UINT32_MAX - page->groups.size())
+        if (uint64_t(residentCount) + gap + page->indices.size() > UINT32_MAX)
             throw std::overflow_error("Static scene offsets exhausted");
         const uint32_t first = residentCount + gap;
         placements.push_back({uint32_t(geometryCount), first});
         residentCount = first + uint32_t(page->indices.size());
         instanceCount += page->instances.size();
         geometryCount += page->indices.size();
-        groupCount += page->groups.size();
         bytes += page->storageBytes();
-        auto append = [&](size_t table, const auto &records) {
-            tables_[table]->add(
-                {std::as_bytes(std::span(records)), records.share(), size_t(first) * sizeof(records[0])});
-        };
-        append(0, page->indices);
-        append(1, page->positions);
-        append(2, page->materials);
-        append(3, page->lastIndices);
-        append(4, page->lastPositions);
-        append(5, page->appearances);
+        forEachGeometryColumn(
+            [&](auto &table, const auto &records) {
+                table->add({std::as_bytes(std::span(records)), records.share(), size_t(first) * sizeof(records[0])});
+            },
+            tables_, std::as_const(*page));
         pages.push_back(std::move(page));
     }
     size_t storageBytes() const {
         size_t result = bytes + pages.capacity() * sizeof(pages[0]) + placements.capacity() * sizeof(Placement);
-        for (const auto &table : tables_) result += table->storageBytes();
+        forEachGeometryColumn([&](const auto &table) { result += table->storageBytes(); }, tables_);
         return result;
     }
-    template <class T>
-    std::shared_ptr<const SceneTable::Directory> residentDirectory(StaticPageField<T> StaticChunkPage::*member) const {
-        size_t field = 5;
-        if constexpr (std::is_same_v<T, uint64_t>) {
-            const std::array fields{&StaticChunkPage::indices, &StaticChunkPage::positions, &StaticChunkPage::materials,
-                                    &StaticChunkPage::lastIndices, &StaticChunkPage::lastPositions};
-            auto found = std::find(fields.begin(), fields.end(), member);
-            if (found == fields.end()) throw std::invalid_argument("Unknown static scene field");
-            field = size_t(found - fields.begin());
-        } else
-            static_assert(std::is_same_v<T, vk::VertexFormat::InstanceAppearance>);
-        return tables_[field];
-    }
-    template <class T>
-    SceneTable
-    table(std::span<const T> changing, size_t prefixCount, StaticPageField<T> StaticChunkPage::*member) const {
-        auto result = sceneTable<T>(changing, prefixCount);
-        result.directory = residentDirectory(member);
-        if (residentCount != geometryCount) {
-            auto dense = std::make_shared<SceneTable::Directory>();
-            dense->segments.reserve(pages.size());
-            for (const auto &segment : result.directory->segments) dense->add({segment.bytes, segment.owner});
-            result.directory = std::move(dense);
-        }
+    GeometryDirectories residentDirectories() const {
+        GeometryDirectories result;
+        forEachGeometryColumn([](auto &target, const auto &directory) { target = directory; }, result, tables_);
         return result;
     }
+
+    // Snapshot files use dense logical geometry IDs, even when a resident page has leading gaps.
+    GeometryColumns<SceneTable>
+    captureTables(const GeometryView &changing, size_t prefix, const GeometryDirectories &rigid) const {
+        GeometryColumns<SceneTable> result;
+        forEachGeometryColumn(
+            [&](auto &table, const auto &rows, const auto &resident, const auto &models) {
+                table = sceneTable(rows, prefix);
+                table.leading = models;
+                if (residentCount == geometryCount) {
+                    table.directory = resident;
+                } else {
+                    auto dense = std::make_shared<SceneTable::Directory>();
+                    dense->segments.reserve(pages.size());
+                    for (const auto &segment : resident->segments) dense->add({segment.bytes, segment.owner});
+                    table.directory = std::move(dense);
+                }
+            },
+            result, changing, tables_, rigid);
+        return result;
+    }
+
     void reuseDirectories(const StaticChunkScene &previous) {
-        for (size_t field = 0; field < tables_.size(); ++field) {
-            const auto &a = tables_[field]->segments, &b = previous.tables_[field]->segments;
-            if (a.size() != b.size()) continue;
-            if (std::equal(a.begin(), a.end(), b.begin(), [](const auto &x, const auto &y) {
-                    return x.offset == y.offset && x.owner == y.owner && x.bytes.data() == y.bytes.data() &&
-                           x.bytes.size() == y.bytes.size();
-                }))
-                tables_[field] = previous.tables_[field];
-        }
+        forEachGeometryColumn(
+            [](auto &table, const auto &prior) {
+                const auto &a = table->segments, &b = prior->segments;
+                if (a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](const auto &x, const auto &y) {
+                        return x.offset == y.offset && x.owner == y.owner && x.bytes.data() == y.bytes.data() &&
+                               x.bytes.size() == y.bytes.size();
+                    }))
+                    table = prior;
+            },
+            tables_, previous.tables_);
     }
     template <class Visit>
     void eachInstance(Visit &&visit) const {
@@ -440,22 +381,6 @@ struct StaticChunkScene {
         if (geometryBase > UINT32_MAX - geometryCount) throw std::overflow_error("Scene geometry offsets exhausted");
         for (const auto &page : pages) {
             page->appendHeader(geometryBase, offsets, groups, includeGroups);
-            geometryBase += uint32_t(page->indices.size());
-        }
-    }
-    void append(uint32_t geometryBase,
-                std::vector<uint32_t> &offsets,
-                std::vector<hitgroups::Id> &groups,
-                std::vector<uint64_t> &indices,
-                std::vector<uint64_t> &positions,
-                std::vector<uint64_t> &materials,
-                std::vector<uint64_t> &lastIndices,
-                std::vector<uint64_t> &lastPositions,
-                std::vector<vk::VertexFormat::InstanceAppearance> &appearances) const {
-        if (geometryBase > UINT32_MAX - geometryCount) throw std::overflow_error("Scene geometry offsets exhausted");
-        for (const auto &page : pages) {
-            page->append(geometryBase, offsets, groups, indices, positions, materials, lastIndices, lastPositions,
-                         appearances);
             geometryBase += uint32_t(page->indices.size());
         }
     }

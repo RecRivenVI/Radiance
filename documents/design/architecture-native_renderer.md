@@ -42,7 +42,9 @@ Swapchain 首次布局转换即使丢弃旧内容，也必须衔接 acquire 信�
 
 ### 2. 场景表分区、静态配对 Hit SBT 与原点吸附（Phase 1）
 
-Phase 1 Batch B 已落实以下联动结构并通过自动门禁。完整隔离实机与前后性能矩阵仍须在 Batch C 完成后验证：
+每个视图由 SceneService 管理场景准备和在途帧槽。区块、分区与光源在同一发布边界取快照，后续准备只读已发布数据。SceneMetadataLayout 依据实例和几何分区生成六列地址及历史的布局，上传代码独立负责设备表复用、拷贝和屏障。空表也会使上次发布的列目录失效，避免缩到零再增长时沿用旧地址。
+
+默认管线从分区直接取得命中组。外部包和单次场景捕获需要按名称映射，复用同一份紧凑几何顺序。冻结文件中的阴影行只在序列化时生成。
 
 1. **静态置前、动态置后分区场景表**：设备常驻场景表固定划为静态区间 `[0, StaticCap)` 与动态区间 `[StaticCap, ...)`。动态实体数量任意增减不再引起静态区块索引与 `blasOffsets` 偏移漂移，彻底消除整表缀尾 GPU 拷贝与 `std::map` 重排，只对脏页执行 Ring Staging 分段上传。
 2. **静态配对 Hit SBT（$O(\text{HitGroups})$ 常量级，每帧零上传）**：
@@ -58,6 +60,7 @@ Phase 1 Batch B 已落实以下联动结构并通过自动门禁。完整隔离�
 ### 3. RT 管线整合、重建器门控与 UI MRT（Phase 1–3）
 
 1. **驱动约束感知的 RT 管线整合（Phase 3）**：
+   - 当前 Default 的主次分离要求分阶段引导生效。次级光线也会从表面种子读取入射介质与分裂起点。每个内部像素为种子和引导队列分别预留 112 与 12 字节，独立次级队列另需 64 字节。关闭光学引导或选择直接混合都会切换到合并追踪。比较开销时检查进图后的 `imaging` 日志，设备 SER 级别相同也可能走不同的追踪流程。
    - 实证确认 `optical_guides_stage.cpp` 存在 NVIDIA `621.x` 驱动稳定性约束：`OpReorderThreadWithHitObjectNV` (SER) 与完整 `!VPT_SECONDARY_ONLY` 的 `default.rchit` 同管线组合会引发驱动崩溃，而 `VPT_GUIDE_HIT_ONLY` 的 `optical_guides.rgen` 在 SER 下亦会异常。
    - 因此，整合 `coverage_surface` / `coverage_background` 等管线时**严禁重新把逻辑塞回主/次级 raygen 造成寄存器与 SPIR-V 膨胀**；改采用**共享同一 HitGroup 集合的单一 `VkPipeline` + 多条 RayGen SBT 记录**（例如 `secondary_path` 与 `coverage_background` 共用同一个 `VPT_SECONDARY_ONLY` + SER `VkPipeline`，`primary_hit` 与 `coverage_surface` 共用非 SER 完整 Hit `VkPipeline`），同时压低管线数量、显存与 SBT 维护成本，并持续受 20 变体 3% 热路径 SPIR-V 体积门禁守卫。
 2. **NRD / DLSS / Snapshot（Phase 1 已实现，终局运行验证中）**：

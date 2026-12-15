@@ -16,7 +16,7 @@
 #include "core/render/textures.hpp"
 #include "core/render/world.hpp"
 #include "core/render/scene_scope.hpp"
-#include "core/render/static_chunk_scene.hpp"
+#include "core/render/scene_metadata_layout.hpp"
 #include "core/render/chunk_geometry_layout.hpp"
 #include "core/render/quad_topology.hpp"
 #include "core/render/material_palette.hpp"
@@ -55,9 +55,7 @@ using Json = nlohmann::json;
 namespace {
     std::mutex registryMutex;
     std::map<uint64_t, std::weak_ptr<vk::DeviceLocalBuffer>> registry;
-    std::map<const vk::BLAS *, VkBuildAccelerationStructureFlagsKHR> blasFlags;
     std::atomic<bool> registrationFinished{false};
-    std::vector<ChunkPackedData> capturedChunkLights;
     bool captureConfigured() noexcept {
         static const bool enabled = [] {
             const auto p = std::getenv("RADIANCE_SCENE_CAPTURE");
@@ -265,8 +263,8 @@ namespace {
         std::unique_ptr<ReplayOpacity> opacity;
         std::vector<std::shared_ptr<vk::BLAS>> blases;
         std::shared_ptr<vk::TLAS> frozenTlas;
+        std::shared_ptr<const NamedSceneInput> frozenNames;
         bool hasPriorityInstances = false;
-        mcvr::hitgroups::Layout hitLayout;
         struct Instance {
             VkTransformMatrixKHR transform;
             uint32_t custom, mask, sbt, flags;
@@ -331,10 +329,6 @@ bool active() noexcept {
 float exposureFrameSeconds(float liveSeconds) noexcept {
     return replay && replay->exposureFrameSeconds > 0 ? replay->exposureFrameSeconds : liveSeconds;
 }
-void registerBlasFlags(const vk::BLAS *blas, VkBuildAccelerationStructureFlagsKHR flags) {
-    std::lock_guard lock(registryMutex);
-    blasFlags[blas] = flags;
-}
 void registerBuffer(uint64_t address, const std::shared_ptr<vk::DeviceLocalBuffer> &buffer) {
     if (registrationFinished.load(std::memory_order_relaxed)) return;
     std::lock_guard lock(registryMutex);
@@ -346,10 +340,9 @@ void registerBuffer(uint64_t address, const std::shared_ptr<vk::DeviceLocalBuffe
     if (prune.due(registry.size())) std::erase_if(registry, [](const auto &p) { return p.second.expired(); });
 }
 
-void captureChunkLights(std::span<const ChunkPackedData> table) {
-    if (captureEnabled() && !SceneRecordingScope::active() &&
-        std::filesystem::exists(captureRoot() / "capture.request"))
-        capturedChunkLights.assign(table.begin(), table.end());
+bool captureRequested() {
+    return captureEnabled() && !SceneRecordingScope::active() &&
+           std::filesystem::exists(captureRoot() / "capture.request");
 }
 
 std::shared_ptr<vk::DeviceLocalBuffer> replayChunkLights() {
@@ -360,29 +353,11 @@ std::shared_ptr<vk::HostVisibleBuffer> replayTextureMapping() {
     return replay ? replay->mappingBuffer : nullptr;
 }
 
-void capture(WorldPrepareContext &context,
-             const vk::TLASBuilder::TLASInstanceBuilder &instances,
-             const std::vector<uint32_t> &offsets,
-             const std::vector<uint64_t> &dynamicIndices,
-             const std::vector<uint64_t> &dynamicPositions,
-             const std::vector<uint64_t> &dynamicMaterials,
-             const std::vector<vk::VertexFormat::InstanceAppearance> &dynamicAppearances,
-             std::span<const std::byte> contacts,
-             const std::vector<glm::vec4> &water,
-             const std::shared_ptr<const mcvr::StaticChunkScene> &staticScene,
-             size_t staticPrefix,
-             std::span<const glm::uvec2> sampleKeys,
-             const mcvr::RigidSceneColumns::Publication &rigid) {
-    if (!captureEnabled()) return;
-    if (SceneRecordingScope::active()) return;
-    static bool consumed = false;
-    if (consumed || !std::filesystem::exists(captureRoot() / "capture.request")) return;
-    // A request arriving after resetFrame must wait for the matching uploaded light table.
-    if (Renderer::options.collectChunkEmission && capturedChunkLights.empty()) return;
-    consumed = true;
-    registrationFinished.store(true, std::memory_order_relaxed);
+void capture(const std::shared_ptr<vk::CommandBuffer> &cmd, const CaptureScene &scene) {
+    const auto &[instances, frame, parts, staticPrefix, contacts, lights] = scene;
+    if (Renderer::options.collectChunkEmission && lights.empty()) return;
+    if (registrationFinished.exchange(true, std::memory_order_relaxed)) return;
     auto fw = Renderer::instance().framework();
-    auto cmd = context.frameworkContext.lock()->worldCommandBuffer;
     auto cap = std::make_shared<Capture>();
     cap->root = captureRoot();
     cap->device = fw->device();
@@ -395,19 +370,18 @@ void capture(WorldPrepareContext &context,
         check(!Renderer::options.dlssFrameGeneration, "Replay v1 comparison requires FG disabled in capture");
         const auto post = Renderer::instance().world()->entities()->entityPostBatch();
         check(!post || post->entities.empty(), "Replay v1 cannot omit post-raster world geometry");
-        auto flatten = [&](const auto &values, auto member, size_t column) {
-            using T = typename std::decay_t<decltype(values)>::value_type;
-            auto table =
-                staticScene ? staticScene->table<T>(values, staticPrefix, member) : mcvr::sceneTable<T>(values);
-            table.leading = rigid[column];
+        static const StaticChunkScene empty;
+        const auto tables =
+            (parts.chunks ? *parts.chunks : empty).captureTables(frame.geometry, staticPrefix, parts.rigid);
+        const auto flatten = []<class T>(const SceneTable &table, std::span<const T>) {
             std::vector<T> result(table.size() / sizeof(T));
             table.write(std::as_writable_bytes(std::span(result)));
             return result;
         };
-        const auto indices = flatten(dynamicIndices, &mcvr::StaticChunkPage::indices, 0);
-        const auto positions = flatten(dynamicPositions, &mcvr::StaticChunkPage::positions, 1);
-        const auto materials = flatten(dynamicMaterials, &mcvr::StaticChunkPage::materials, 2);
-        const auto appearances = flatten(dynamicAppearances, &mcvr::StaticChunkPage::appearances, 5);
+        const auto indices = flatten(tables.indices, frame.geometry.indices);
+        const auto positions = flatten(tables.positions, frame.geometry.positions);
+        const auto materials = flatten(tables.materials, frame.geometry.materials);
+        const auto appearances = flatten(tables.appearances, frame.geometry.appearances);
         auto &m = cap->manifest;
         m = {{"version", 2},
              {"scope", "static PT TLAS; fixed camera; independent temporal warmup; no GUI"},
@@ -416,20 +390,19 @@ void capture(WorldPrepareContext &context,
              {"options", raw(Renderer::options)},
              {"width", fw->swapchain()->vkExtent().width},
              {"height", fw->swapchain()->vkExtent().height},
-             {"offsets", offsets},
+             {"offsets", std::vector<uint32_t>(frame.offsets.begin(), frame.offsets.end())},
              {"indices", indices},
              {"positions", positions},
              {"materials", materials},
              {"hit_groups", Json::array()}};
-        for (auto id : context.hitGroups) m["hit_groups"].push_back(mcvr::hitgroups::Registry::global().name(id));
-        if (!sampleKeys.empty()) {
+        if (!frame.sampleKeys.empty()) {
             auto &keys = m["sample_keys"] = Json::array();
-            for (const auto &key : sampleKeys) keys.push_back({key.x, key.y});
+            for (const auto &key : frame.sampleKeys) keys.push_back({key.x, key.y});
         }
         m["medium_contacts"] =
             std::vector<uint8_t>(reinterpret_cast<const uint8_t *>(contacts.data()),
                                  reinterpret_cast<const uint8_t *>(contacts.data()) + contacts.size());
-        for (auto item : water) m["water_exclusions"].push_back(raw(item));
+        for (auto item : frame.water) m["water_exclusions"].push_back(raw(item));
         cap->sceneOwners = instances.owners;
         const auto b = Renderer::instance().buffers();
         auto world = uniform<vk::Data::WorldUBO>(b->worldUniformBuffer());
@@ -463,37 +436,26 @@ void capture(WorldPrepareContext &context,
         for (uint64_t address : materials) needed.insert(address & ~materialTagMask);
         if (Renderer::options.collectChunkEmission) {
             auto &table = m["chunk_lights"] = Json::array();
-            for (const auto &chunk : capturedChunkLights) {
+            for (const auto &chunk : lights) {
                 table.push_back(
                     {chunk.x, chunk.y, chunk.z, chunk.geometryCount, chunk.lightCount, chunk.lightBufferAddress});
                 if (chunk.lightBufferAddress) needed.insert(chunk.lightBufferAddress);
             }
-            std::vector<ChunkPackedData>().swap(capturedChunkLights);
         }
-        for (size_t instance = 0; instance < instances.instances.size(); ++instance) {
-            const auto &item = instances.instances[instance];
-            if (item.accelerationStructureReference == 0) continue;
-            auto transform = item.transform;
-            const auto staticRange = context.capturedStaticInstances;
-            const bool packedStatic = instance >= staticRange.x && instance < size_t(staticRange.x) + staticRange.y;
-            for (int axis = 0; axis < 3; ++axis) {
-                if (packedStatic) {
-                    int32_t origin;
-                    std::memcpy(&origin, &transform.matrix[axis][3], sizeof(origin));
-                    transform.matrix[axis][3] = float(double(origin) - context.recordingCamera[axis]);
-                } else {
-                    transform.matrix[axis][3] -= float(context.recordingCamera[axis] - context.referenceOrigin[axis]);
-                }
-            }
-            const uint32_t custom = context.capturedCustomIndices.at(instance), mask = item.mask,
-                           sbt = context.capturedGroupOffsets.at(instance), flags = item.flags;
-            const auto *blas = instances.instanceModels.at(instance);
+        // Only the on-disk format interleaves a shadow record with raw geometry names.
+        auto &groups = m["hit_groups"];
+        for (const auto &instance : instances.instances) {
+            const auto &item = instance.value;
+            const auto *blas = instance.model.get();
+            const auto sbt = groups.size();
+            groups.push_back("shadow");
+            for (auto id : instances.groups(instance)) groups.push_back(hitgroups::Registry::global().name(id));
             auto [it, fresh] = blasIds.emplace(blas, blasIds.size());
             if (fresh) {
-                check(!blas->captureGeometries.empty(), "BLAS predates capture enablement");
+                check(!blas->sourceGeometries.empty(), "Captured BLAS has no geometry");
                 Json geometries = Json::array();
-                for (size_t i = 0; i < blas->captureGeometries.size(); ++i) {
-                    const auto &g = blas->captureGeometries[i];
+                for (size_t i = 0; i < blas->sourceGeometries.size(); ++i) {
+                    const auto &g = blas->sourceGeometries[i];
                     const auto &t = g.geometry.triangles;
                     check(g.geometryType == VK_GEOMETRY_TYPE_TRIANGLES_KHR && !g.pNext && !t.pNext &&
                               t.transformData.deviceAddress == 0,
@@ -507,19 +469,16 @@ void capture(WorldPrepareContext &context,
                                           {"max_vertex", t.maxVertex},
                                           {"format", t.vertexFormat},
                                           {"index_type", t.indexType},
-                                          {"primitives", blas->capturePrimitiveCounts.at(i)}});
+                                          {"primitives", blas->sourcePrimitiveCounts.at(i)}});
                 }
                 m["blases"].push_back(geometries);
-                {
-                    std::lock_guard lock(registryMutex);
-                    m["blas_flags"].push_back(blasFlags.at(blas));
-                }
+                m["blas_flags"].push_back(blas->buildFlags());
             }
-            m["instances"].push_back({{"transform", raw(transform)},
-                                      {"custom", custom},
-                                      {"mask", mask},
+            m["instances"].push_back({{"transform", raw(item.transform)},
+                                      {"custom", uint32_t(item.instanceCustomIndex)},
+                                      {"mask", uint32_t(item.mask)},
                                       {"sbt", sbt},
-                                      {"flags", flags},
+                                      {"flags", uint32_t(item.flags)},
                                       {"blas", it->second}});
         }
         for (size_t offset = 0; offset + sizeof(medium::Filter) <= contacts.size(); offset += sizeof(medium::Filter)) {
@@ -542,7 +501,6 @@ void capture(WorldPrepareContext &context,
                 sources.emplace(base, std::move(owner));
             }
             registry.clear();
-            blasFlags.clear();
         }
         auto textures = Renderer::instance().textures();
         std::lock_guard textureLock(textures->mtx_);
@@ -1339,7 +1297,9 @@ namespace {
             finishBlas(std::move(builder), geo, buildFlags, compactChunks && chunk);
         }
 
-        // Static file parsing/relocation is setup work, not renderer frame work.
+        // Slot IDs may have holes, including unused slots after the final instance.
+        replay->offsets = m.at("offsets").get<std::vector<uint32_t>>();
+        replay->capturedTransforms.resize(replay->offsets.size(), glm::mat4(1));
         for (size_t idx = 0; idx < rawInstances.size(); ++idx) {
             if (idx < mergePlan.instanceConsumed.size() && mergePlan.instanceConsumed[idx]) continue;
             if (splitInstanceConsumed[idx]) continue;
@@ -1364,9 +1324,7 @@ namespace {
             for (int row = 0; row < 3; ++row)
                 for (int col = 0; col < 4; ++col) matrix[col][row] = transform.matrix[row][col];
             // Shader history is indexed by instanceCustomIndex, not TLAS array order.
-            if (replay->capturedTransforms.size() <= replay->instances.back().custom)
-                replay->capturedTransforms.resize(size_t(replay->instances.back().custom) + 1, glm::mat4(1));
-            replay->capturedTransforms[replay->instances.back().custom] = matrix;
+            replay->capturedTransforms.at(replay->instances.back().custom) = matrix;
         }
         auto remap = [&](const char *key, uint64_t tag = 0) {
             auto values = m.at(key).get<std::vector<uint64_t>>();
@@ -1374,7 +1332,6 @@ namespace {
                 if (v) v = relocate(replay->ranges, v & ~tag) | (v & tag);
             return values;
         };
-        replay->offsets = m.at("offsets").get<std::vector<uint32_t>>();
         if (auto keys = m.find("sample_keys"); keys != m.end()) {
             check(keys->size() == replay->offsets.size(), "Snapshot sample keys disagree with instance slots");
             for (const auto &key : *keys)
@@ -1682,9 +1639,7 @@ namespace {
                 const uint32_t mergedSbt = uint32_t(replay->hitGroups.size());
                 replay->offsets.push_back(mergedGeomBase);
                 if (!replay->sampleKeys.empty()) replay->sampleKeys.emplace_back(0xFFFFFFFFu, 0xFFFFFFFFu);
-                if (replay->capturedTransforms.size() <= mergedCustom)
-                    replay->capturedTransforms.resize(size_t(mergedCustom) + 1, glm::mat4(1));
-                replay->capturedTransforms[mergedCustom] = plan.matrix;
+                replay->capturedTransforms.push_back(plan.matrix);
                 replay->hitGroups.emplace_back("shadow");
 
                 for (auto &item : plan.items) {
@@ -2038,9 +1993,7 @@ namespace {
                 const uint32_t newSbt = uint32_t(replay->hitGroups.size());
                 replay->offsets.push_back(newGeomBase);
                 if (!replay->sampleKeys.empty()) replay->sampleKeys.push_back(replay->sampleKeys.at(b.origCustom));
-                if (replay->capturedTransforms.size() <= newCustom)
-                    replay->capturedTransforms.resize(size_t(newCustom) + 1u, glm::mat4(1));
-                replay->capturedTransforms[newCustom] = b.mat4;
+                replay->capturedTransforms.push_back(b.mat4);
                 replay->hitGroups.emplace_back("shadow");
 
                 for (auto &item : b.items) {
@@ -2133,7 +2086,6 @@ bool render(WorldPrepareContext &context, bool namedTraversal) {
     auto device = fw->device();
     auto vma = fw->vma();
     auto cmd = context.frameworkContext.lock()->worldCommandBuffer;
-    auto &m = replay->manifest;
     check(replay->initialized, "Replay geometry was not prepared before rendering");
     cmd->barriersMemory(
         {{VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
@@ -2141,23 +2093,21 @@ bool render(WorldPrepareContext &context, bool namedTraversal) {
     if (!replay->frozenTlas) {
         context.tlasBuilder = vk::TLASBuilder::create();
         auto &instances = context.tlasBuilder->beginInstanceBuilder();
-        // Captured transforms are camera relative, so this measures the GPU cost of far non-chunk instances.
-        const char *radiusText = std::getenv("RADIANCE_REPLAY_NON_CHUNK_RADIUS");
-        const float nonChunkRadius = radiusText ? std::stof(radiusText) : std::numeric_limits<float>::infinity();
-        size_t droppedInstances = 0;
+        // Filter once before either the built-in or named scene consumes this snapshot.
+        if (const char *radius = std::getenv("RADIANCE_REPLAY_NON_CHUNK_RADIUS")) {
+            const float maximum = std::stof(radius);
+            const auto total = replay->instances.size();
+            const auto dropped = std::erase_if(replay->instances, [&](const auto &i) {
+                const auto &m = i.transform.matrix;
+                return !i.isChunk && glm::length(glm::vec3(m[0][3], m[1][3], m[2][3])) > maximum;
+            });
+            std::printf("Replay dropped %zu of %zu instances\n", dropped, total);
+        }
         for (const auto &i : replay->instances) {
-            const bool chunk = i.isChunk;
-            const glm::vec3 offset(i.transform.matrix[0][3], i.transform.matrix[1][3], i.transform.matrix[2][3]);
-            if (!chunk && glm::length(offset) > nonChunkRadius) {
-                ++droppedInstances;
-                continue;
-            }
             replay->hasPriorityInstances |= (i.mask & mcvr::abi::QUERY_PRIORITY) != 0;
-            const auto pair = 2 * mcvr::hitgroups::builtinIndex(replay->hitGroups.at(i.sbt + 1));
+            const auto pair = mcvr::hitgroups::builtinPairOffset(replay->hitGroups.at(i.sbt + 1));
             instances.defineInstance(i.transform, i.custom, i.mask, pair, i.flags, replay->blases.at(i.blas));
         }
-        if (radiusText)
-            std::printf("Replay dropped %zu of %zu instances\n", droppedInstances, replay->instances.size());
         replay->frozenTlas = instances.endInstanceBuilder(device, vma)
                                  ->defineBuildProperty(VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR)
                                  ->querySizeInfo(device)
@@ -2169,34 +2119,39 @@ bool render(WorldPrepareContext &context, bool namedTraversal) {
     cmd->barriersMemory(
         {{VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
           VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR, VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR}});
-    if (!replay->hitLayout) {
-        auto ids = std::make_shared<std::vector<mcvr::hitgroups::Id>>();
-        for (const auto &name : replay->hitGroups) ids->push_back(mcvr::hitgroups::intern(name));
-        replay->hitLayout = ids;
-    }
-    context.hitGroups = *replay->hitLayout;
-    context.namedInput.reset();
-    if (namedTraversal) {
+    if (namedTraversal && !replay->frozenNames) {
         auto input = std::make_shared<NamedSceneInput>();
+        input->instances.reserve(replay->instances.size());
+        input->names.reserve(replay->indices.size());
         for (const auto &i : replay->instances) {
-            const auto model = replay->blases.at(i.blas);
-            std::vector<hitgroups::Id> groups;
-            for (size_t g = 0; g < model->sourceGeometries.size(); ++g)
-                groups.push_back(hitgroups::intern(replay->hitGroups.at(i.sbt + 1 + g)));
+            const auto &model = replay->blases.at(i.blas);
+            const auto first = input->names.size(), count = model->sourceGeometries.size();
+            check(count && count <= UINT32_MAX - first, "Invalid named replay geometry count");
+            for (size_t g = 0; g < count; ++g)
+                input->names.push_back(hitgroups::intern(replay->hitGroups.at(i.sbt + 1 + g)));
             VkAccelerationStructureInstanceKHR value{};
             value.transform = i.transform;
             value.instanceCustomIndex = i.custom;
             value.mask = i.mask;
             value.flags = i.flags;
-            input->instances.push_back(
-                {value, model, replay->offsets.at(i.custom), replay->previous.at(i.custom), std::move(groups)});
+            input->instances.push_back({value, model, replay->offsets.at(i.custom), replay->previous.at(i.custom),
+                                        uint32_t(first), uint32_t(count)});
         }
         for (const auto &buffer : replay->buffers) input->owners.push_back(buffer);
-        context.namedInput = std::move(input);
+        replay->frozenNames = std::move(input);
     }
-    context.uploadBuffer(replay->offsets, replay->indices, replay->positions, replay->materials, replay->indices,
-                         replay->positions, replay->previous, replay->appearances, replay->water, nullptr, 0,
-                         replay->sampleKeys, {});
+    context.namedInput = namedTraversal ? replay->frozenNames : nullptr;
+    context.uploadMetadata({.offsets = replay->offsets,
+                            .geometry = {.indices = replay->indices,
+                                         .positions = replay->positions,
+                                         .materials = replay->materials,
+                                         .lastIndices = replay->indices,
+                                         .lastPositions = replay->positions,
+                                         .appearances = replay->appearances},
+                            .transforms = replay->previous,
+                            .water = replay->water,
+                            .sampleKeys = replay->sampleKeys},
+                           {});
     context.mediumContactBuffer = replay->contacts;
     return true;
 }

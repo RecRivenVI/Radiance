@@ -7,6 +7,7 @@ class Mesh;
 #include "core/render/chunk_geometry_layout.hpp"
 #include "core/render/material_faces.hpp"
 #include "core/render/hit_groups.hpp"
+#include "core/render/scene_metadata.hpp"
 #include <array>
 #include <memory>
 #include <span>
@@ -42,32 +43,39 @@ struct ChunkSceneMetadata {
     struct Partition {
         uint32_t firstGeometry = 0;
         uint32_t geometryCount = 0;
-        uint32_t groupOffset = 0;
         bool forceOpaque = false;
         faces::ModelRules faces;
         std::shared_ptr<vk::BLAS> blas;
         uint64_t blasAddress = 0;
         Partition(uint32_t first,
                   uint32_t count,
-                  uint32_t groupsOffset,
                   bool opaque,
                   std::span<const uint32_t> flags,
                   std::shared_ptr<vk::BLAS> partitionBlas,
-                  uint64_t partitionBlasAddress = 0)
+                  uint64_t partitionBlasAddress)
             : firstGeometry(first),
               geometryCount(count),
-              groupOffset(groupsOffset),
               forceOpaque(opaque),
               faces(flags),
               blas(std::move(partitionBlas)),
               blasAddress(partitionBlasAddress) {}
+
+        VkGeometryInstanceFlagsKHR instanceFlags(const VkTransformMatrixKHR &transform) const {
+            return faces.instanceFlags(transform) | (forceOpaque ? VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR : 0u);
+        }
     };
 
     std::shared_ptr<void> owner;
     std::shared_ptr<const medium::Mesh> mediumMesh;
-    uint64_t retainedBytes = 0;
     std::vector<std::pair<const void *, uint64_t>> memoryFootprint;
-    faces::ModelRules faces;
+
+    // Arena slices share a VkBuffer but not their lifetime or byte range.
+    uint64_t accountStorage(auto &seen) const {
+        uint64_t total = 0;
+        for (const auto &[identity, bytes] : memoryFootprint)
+            if (identity && seen.insert(identity).second) total += bytes;
+        return total;
+    }
     std::vector<Partition> partitions;
     std::vector<hitgroups::Id> groups;
     std::span<const uint64_t> indices, positions, materials;
@@ -80,35 +88,31 @@ struct ChunkSceneMetadata {
                        std::span<const uint64_t> materialAddresses,
                        std::span<const std::string> names,
                        std::span<const uint32_t> materialFlags,
-                       std::span<const ChunkBlasPartition> blasPartitions = {})
-        : owner(std::move(retainedOwner)), faces(materialFlags) {
+                       std::span<const ChunkBlasPartition> blasPartitions)
+        : owner(std::move(retainedOwner)) {
         if (!owner || indexAddresses.size() < count || positionAddresses.size() < count ||
             materialAddresses.size() < count || materialFlags.size() < count)
             throw std::invalid_argument("Incomplete published chunk scene metadata");
         indices = indexAddresses.first(count);
         positions = positionAddresses.first(count);
         materials = materialAddresses.first(count);
-        std::vector<ChunkBlasPartition> fallback;
-        if (blasPartitions.empty() && count > 0) {
-            fallback.push_back({nullptr, 0u, count, uint8_t(chunkGeometry::ChunkTraversalBucket::nonOpaque)});
-            blasPartitions = fallback;
-        }
+        // The build publishes one partition even for a single unsplit mesh.
+        if (blasPartitions.empty()) throw std::invalid_argument("Missing chunk BLAS partitions");
         partitions.reserve(blasPartitions.size());
-        groups.reserve(size_t(count) + blasPartitions.size());
+        groups.reserve(count);
         appearances.resize(count);
         const auto fallbackGroup = hitgroups::intern("default");
         uint32_t covered = 0;
         for (const auto &part : blasPartitions) {
+            if (!part.blas || !part.blasAddress) throw std::invalid_argument("Unpublished chunk BLAS partition");
             if (part.firstGeometry != covered || part.geometryCount == 0u || part.geometryCount > count - covered)
                 throw std::invalid_argument("Invalid chunk BLAS partition range");
             covered += part.geometryCount;
-            const uint32_t groupOffset = uint32_t(groups.size());
-            groups.push_back(hitgroups::shadow);
             const auto sliceFlags = materialFlags.subspan(part.firstGeometry, part.geometryCount);
             const auto bucket = static_cast<chunkGeometry::ChunkTraversalBucket>(part.bucket);
             const bool forceOpaque = chunkGeometry::isOpaqueBucket(bucket);
-            partitions.emplace_back(part.firstGeometry, part.geometryCount, groupOffset, forceOpaque, sliceFlags,
-                                    part.blas, part.blasAddress);
+            partitions.emplace_back(part.firstGeometry, part.geometryCount, forceOpaque, sliceFlags, part.blas,
+                                    part.blasAddress);
             const auto &partRules = partitions.back().faces;
             for (uint32_t j = 0; j < part.geometryCount; ++j) {
                 const uint32_t i = part.firstGeometry + j;
@@ -124,23 +128,22 @@ struct ChunkSceneMetadata {
         if (covered != count) throw std::invalid_argument("Incomplete chunk BLAS partition coverage");
     }
 
-    void append(bool customTransform,
-                std::vector<hitgroups::Id> &hitGroups,
-                std::vector<uint64_t> &indexAddresses,
-                std::vector<uint64_t> &positionAddresses,
-                std::vector<uint64_t> &materialAddresses,
-                std::vector<uint64_t> &lastIndices,
-                std::vector<uint64_t> &lastPositions,
-                std::vector<vk::VertexFormat::InstanceAppearance> &instanceAppearances) const {
-        hitGroups.insert(hitGroups.end(), groups.begin(), groups.end());
-        indexAddresses.insert(indexAddresses.end(), indices.begin(), indices.end());
-        positionAddresses.insert(positionAddresses.end(), positions.begin(), positions.end());
-        materialAddresses.insert(materialAddresses.end(), materials.begin(), materials.end());
-        instanceAppearances.insert(instanceAppearances.end(), appearances.begin(), appearances.end());
+    template <class Columns>
+    void append(bool customTransform, Columns &out, std::vector<hitgroups::Id> *names = nullptr) const {
+        if (names) names->insert(names->end(), groups.begin(), groups.end());
+        const auto append = [](auto &target, const auto &values) {
+            std::vector<typename std::decay_t<decltype(values)>::value_type> &column = target;
+            column.insert(column.end(), values.begin(), values.end());
+        };
+        append(out.indices, indices);
+        append(out.positions, positions);
+        append(out.materials, materials);
+        append(out.appearances, appearances);
         if (customTransform) {
-            lastIndices.insert(lastIndices.end(), indices.begin(), indices.end());
-            lastPositions.insert(lastPositions.end(), positions.begin(), positions.end());
+            append(out.lastIndices, indices);
+            append(out.lastPositions, positions);
         } else {
+            std::vector<uint64_t> &lastIndices = out.lastIndices, &lastPositions = out.lastPositions;
             lastIndices.insert(lastIndices.end(), indices.size(), 0);
             lastPositions.insert(lastPositions.end(), positions.size(), 0);
         }
@@ -172,12 +175,6 @@ class ChunkSceneCache {
     }
 };
 
-template <class Map, class Key>
-void recordChunkTransform(
-    Map &history, const Key &key, const glm::dmat4 &transform, bool needsHistory, bool reference) {
-    // Keep history for custom-capable external slots even before their first transform.
-    if (needsHistory || reference) history[key] = transform;
-}
 template <class Map, class Key>
 glm::dmat4 previousChunkTransform(const Map &history, const Key &key, const glm::dmat4 &current, bool custom) {
     if (custom) {
