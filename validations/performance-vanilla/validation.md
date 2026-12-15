@@ -1,8 +1,8 @@
-# 纯原版城市性能诊断
+# 城市性能诊断与游玩回放
 
 ## 目标
 
-对冻结的新原版城市区分 CPU、GPU 与等待，拆分成本并比较视距规模；也用于原版 renderer 替代的同条件候选对照，不混入第三方游戏模组。其他线程可以并行，其负载逐窗记录。历史诊断的产品身份不因后续候选而改变。
+对冻结城市区分 CPU、GPU 与等待，测量连续输入、区块到达、实体战斗、材质变化与界面切换。原版对照不混入第三方游戏模组。需要子空间的路线单独登记 Extra 和外部输入，不与纯原版计时混用。逐窗记录同期主机负载。
 
 ## 运行
 
@@ -46,6 +46,51 @@ python -X utf8 components/render_diagnostics/benchmark/takeover_instancing.py pa
 ```
 
 基线是阶段 2 收尾验收包；沿用原世界内容、动画、质量和模拟设置，只控制规定的视距／分辨率。每个进程先 FRAME_ONLY 20 秒，再 TIMED 10 秒；并行游戏和整卡遥测逐窗记录。运行器仅跳过清单中已完成的进程，不自动重复失败；自然设备丢失停止整组。冻结输入不在 A／B 之间重新保存。
+
+### 可重复的游玩路线
+
+[路线定义](task/playthroughs.json)只包含动作、时长与相机参数。每次从同一份世界归档解包，在隔离的单人服务器里按键移动、切换视角、生成实体或搭建结构。所有动作和采集代码只在探针及验证工具中。计时包含真实游戏逻辑，生物 AI、区块到达次序和服务器刻不保证逐帧相同。
+
+| 路线 | 夹具 | 实际动作 |
+| --- | --- | --- |
+| `city` | Newport City | 静止、转头、玻璃幕墙、放大、快速飞越 |
+| `remix` | RTX Remix Castle | 城堡、转向塔楼、跨区块飞行 |
+| `arena` | Newport City | 冲刺跳跃、20 只旋风人及特写、混战、逐段搭建玻璃廊道 |
+| `packs` | Newport City | 从 SPBR 切换到 RTX Remix 再恢复，重载与稳态分别计时 |
+| `parallax` | Newport City | 在砖墙、玻璃和远景同机位依次测视差开、关、恢复 |
+| `sunrise` | 倾斜子空间存档 | 转头回看、街景、放大及玻璃内机位 |
+
+从仓库根目录执行。下例使用本机 2026-12-15 冻结的输入。换机后将变量指向本仓的已验证发行包、以 `world/` 为根的冻结存档 ZIP 及含 `options.txt`、`radiance/` 和 `resourcepacks/` 的独立设置 ZIP。测试期间不改这些输入。资源包路线用同目录的 `b1ssx.zip`，须提供两套材质。城堡用 `remix-dense-world.zip`。子空间用 `result/sunrise/newport-sunrise.zip`，另传 `--extra` 和对应发行包，使用登记的依赖。
+
+```powershell
+.\gradlew.bat :version:1.21.1-neoforge:probeClasses :version:1.21.1-neoforge:preparePackagedClientRun :render_diagnostics:benchmarkAgentJar
+.\gradlew.bat -I components/render_diagnostics/benchmark/takeover_classpath.init.gradle dumpTakeoverLaunchClasspath
+$Product = 'build/release/0.1.5-alpha/radiance-1.21.1-neoforge-0.1.5-alpha.jar'
+$Fixture = 'validations/performance-scene_replay/result/execution150/inputs/city-dense-world.zip'
+$Settings = 'build/playground/input/b1ss.zip'
+python -B components/render_diagnostics/benchmark/playthrough.py city --product $Product --fixture $Fixture --settings $Settings --mode FRAME_ONLY --height 1440
+python -B components/render_diagnostics/benchmark/playthrough.py city --product $Product --fixture $Fixture --settings $Settings --mode TIMED --height 1440
+python -B components/render_diagnostics/benchmark/playthrough.py city --product $Product --fixture $Fixture --settings $Settings --mode FRAME_ONLY --height 2160 --rr-mode performance
+python -B components/render_diagnostics/benchmark/playthrough.py compare $A1 $B $A2
+```
+
+视距 32，输出高度可选 1440 或 2160。首段预热至少 15 秒，每段不少于 120 帧，采样结束后再截图。工具校验每张 PNG 的结构和输出尺寸，拒绝混入菜单的游玩段。窗口失焦的帧数单列在 `unfocusedFrames`，仍计入统计。`FRAME_ONLY` 测体验，`TIMED` 用于拆分开销。性能比较按同路线、同输入、同采集模式做 A1 / B / A2。不要拼接切换前后的 FPS。
+
+每行启动命令独立执行，先检查[内存守卫与停测记录](../../documents/development/debugging-gpu_diagnostics.md)。本机的 `b1ss.zip` 使用 SPBR、半透明随机覆盖、介质随机采样、视差开启、反射 12 次、折射 8 次、关闭插帧与垂直同步。`--rr-mode` 只改隔离实例内的重建档位，省略时沿用输入。
+
+默认使用项目 JDK 21。要复核玩家使用的运行时，可用 `--java system` 选择当前环境 `PATH` 中的 `java.exe`。对照前检查 `console.log` 的 JVM 名称和版本。工具拒绝把不同运行时、垃圾回收器或 Java 环境参数混为同条件对照。
+
+`playthrough-pauses.json` 按帧起点和下一帧起点之间的区间，对齐各段最慢十帧与 `pg-pauses.log` 中的 JVM 安全点，同时保留非垃圾回收的暂停原因。只计重叠时长，时钟分辨率为 1 ms。安全点总时长包含线程到达安全点的时间，不能将它全部归因于回收器，也不能与帧内的 CPU 等待直接相加。
+
+`render-path.json` 记录实际 SER 和 RR 视口。标题界面可能先按桌面工作区建立窗口。以 `CITY_COMPARISON world-ready` 时生效的视口和此后全部视口为准，逐帧核对输出，完整日志中不能有 RR 求值失败。平衡档要求内部尺寸 1485×835 或 2227×1253，性能档要求 1280×720 或 1920×1080。
+
+最后一条命令只读三个完整结果目录，不启动游戏。`$A1` 和 `$A2` 使用同一基准构件，`$B` 使用待测构件。按时间顺序传入。工具复核存档和探针哈希、设置、资源包、路线、实测镜头、诊断开关和帧表，拒绝混入中断或换过配置的结果。输出中 `BMinusMidpoint` 是 B 耗时减去两侧基准的平均值，`A2MinusA1` 标出两侧漂移，单位均为毫秒。资源包重载耗时单列在 `runs` 的各段 `reload` 中。
+
+用 `playthrough.jsonl` 核查实际位置、动作与切换。`playthrough-report.json` 记录平均帧率、帧间隔分布、最差完整滑动一秒内的帧数、超过两倍中位数、超过 1/30 秒及超过 50 ms 的帧数。按帧起点统计，首帧之前的空档不计。同步列出主队列时间、整机 CPU 和 GPU 负载、显存使用与最低可用物理和提交内存。整卡负载包括其他程序，主队列按完整的完成时间桶汇总。
+
+`view.fovY` 记录渲染器收到的垂直视角范围。飞行和冲刺会改变它。`viewDeltas` 按每秒中点起的第一帧比较相机位置、朝向和视角，并给出采样时差。先核对这些偏差，再解读帧率差。
+
+每段的 `slowIntervals` 列出最长的 10 个起点间隔和对应机位。第 N 行的工作对应第 N+1 行的 `start_interval_ns`。在 `TIMED` 中，`waits` 按实际等待者和工作帧号关联两侧的唤醒延迟、执行耗时、场景准备总时长及最慢准备分项。`module` 同时记录工作帧中 CPU 自耗时最长的管线模块及其同帧 GPU 耗时。CPU 侧计时含等待，区间可能重叠，不可相加。空值表示没有对应记录，`FRAME_ONLY` 不作细分归因。
 
 ### 接管层增量工作续项
 
@@ -108,6 +153,8 @@ python -X utf8 components/render_diagnostics/benchmark/chunk_pipeline.py run <na
 每次从同一世界 ZIP 还原；不复用上次已生成的世界。保留随机世界活动、后台干扰和操作系统缓存的局限。工具失败停止且保留 STOP，不自动重试。客户端正常保存关闭后归档原始文本并回收其复制环境。
 
 ## 通过标准
+
+游玩回放要求预热、场景顺序、计时模式、镜头、动作证据、截图和正常停机齐全。开场和收尾的渲染设置、资源包顺序均须与输入一致。冲刺要有跳跃，快飞要实际移动，混战要有受伤或死亡，搭建必须完成 36 排并改变至少 720 个方块。通过只表示回放有效，性能是否改善另看原始帧间隔、尖峰和同侧重复误差。
 
 每窗有完整 STATUS 和连续帧号，真实帧间隔、线程 CPU 与 CPU 墙钟分别记录；GPU 以同窗返回的完整帧取分布，不补零，不相加嵌套区间。生产者 profiling Mixin 不得让 PARTS／BAKED／STATIC_STATE 退回；JFR_ONLY 不开启 native 阶段计时。原始表、JFR、进程与整卡遥测归并后，只保留报告引用的数据和摘要。
 

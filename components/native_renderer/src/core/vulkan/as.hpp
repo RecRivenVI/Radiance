@@ -216,6 +216,12 @@ class TLASBuilder : public SharedObject<TLASBuilder> {
                                             uint32_t offset,
                                             VkGeometryInstanceFlagsKHR flag,
                                             const std::shared_ptr<BLAS> &blas);
+        // True only when the previous contents survived and are available for partial updates.
+        bool reserveInput(std::shared_ptr<Device> device,
+                          std::shared_ptr<VMA> vma,
+                          size_t count,
+                          VkBufferUsageFlags usage,
+                          bool reuseStorage);
         std::shared_ptr<TLASBuilder> endInstanceBuilder(std::shared_ptr<Device> device,
                                                         std::shared_ptr<VMA> vma,
                                                         VkBufferUsageFlags usage = 0,

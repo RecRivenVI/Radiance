@@ -110,10 +110,33 @@ def archive(paths, base, destination):
     return index
 
 
+def _check_bin_path(path):
+    # Shell operations may report success without a Recycle Bin item if a
+    # descendant, not just the selected folder, exceeds MAX_PATH including NUL.
+    if len(os.fsdecode(path).encode('utf-16-le', errors='surrogatepass')) >= 2 * 260:
+        raise RuntimeError(f'Retain instance: path too long for Windows Recycle Bin: {path}')
+
+
+def _check_bin_tree(path):
+    _check_bin_path(path)
+    with os.scandir(path) as entries:
+        for entry in entries:
+            _check_bin_path(entry.path)
+            info = entry.stat(follow_symlinks=False)
+            attributes = getattr(info, 'st_file_attributes', 0)
+            if attributes & stat.FILE_ATTRIBUTE_DIRECTORY and attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                raise RuntimeError(f'Retain instance: directory reparse point: {entry.path}')
+            # The shared runtime uses file symlinks. Never walk through a link.
+            if stat.S_ISDIR(info.st_mode):
+                _check_bin_tree(entry.path)
+
+
 def recycle(path, validation, marker='.radiance-takeover-stages'):
-    path = path.resolve()
-    if not path.is_relative_to((validation/'instance').resolve()) or not (path/marker).is_file():
+    path = path.absolute()
+    if (path.parent != validation.absolute() / 'instance' / TARGET or path.resolve() != path
+            or Path(marker).name != marker or not (path / marker).is_file() or (path / marker).is_symlink()):
         raise RuntimeError('Recycle target lacks owned instance boundary')
+    _check_bin_tree(path)
     quoted = str(path).replace("'", "''")
     subprocess.run(['powershell', '-NoProfile', '-Command',
                     "Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory('"

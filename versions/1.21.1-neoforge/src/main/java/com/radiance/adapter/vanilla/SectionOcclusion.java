@@ -23,31 +23,40 @@ public final class SectionOcclusion {
     // Only deduplicate the immutable key. The visibility decision, including any hooks
     // for this position, belongs to Block.shouldRenderFace on every invocation.
     private static final class FaceKeys {
-        static final int PAIRS = 64;
-        private final BlockState[] first = new BlockState[PAIRS * SIDES.length];
-        private final BlockState[] second = new BlockState[first.length];
-        private final Block.BlockStatePairKey[] keys = new Block.BlockStatePairKey[first.length];
+        static final int PAIRS = 1024;
+        private final BlockState[] first = new BlockState[PAIRS];
+        private final BlockState[] second = new BlockState[PAIRS];
+        private final Block.BlockStatePairKey[] keys =
+                new Block.BlockStatePairKey[PAIRS * SIDES.length];
     }
 
-    private static int slot(BlockState first, BlockState second, Direction side) {
-        int hash = System.identityHashCode(first) ^ (System.identityHashCode(second) >>> 8);
-        return (hash & (FaceKeys.PAIRS - 1)) * SIDES.length + side.ordinal();
+    private static int slot(BlockState first, BlockState second) {
+        int hash =
+                System.identityHashCode(first)
+                        ^ Integer.rotateLeft(System.identityHashCode(second), 16);
+        return (hash * 0x9e3779b9) >>> (32 - Integer.numberOfTrailingZeros(FaceKeys.PAIRS));
     }
 
     public static Block.BlockStatePairKey faceKey(
             BlockState first, BlockState second, Direction side) {
         var cache = KEYS.get();
-        int slot = slot(first, second, side);
-        return cache.first[slot] == first && cache.second[slot] == second ? cache.keys[slot] : null;
+        int slot = slot(first, second);
+        return cache.first[slot] == first && cache.second[slot] == second
+                ? cache.keys[slot * SIDES.length + side.ordinal()]
+                : null;
     }
 
     public static void rememberFaceKey(
             BlockState first, BlockState second, Direction side, Block.BlockStatePairKey key) {
         var cache = KEYS.get();
-        int slot = slot(first, second, side);
-        cache.first[slot] = first;
-        cache.second[slot] = second;
-        cache.keys[slot] = key;
+        int slot = slot(first, second);
+        int base = slot * SIDES.length;
+        if (cache.first[slot] != first || cache.second[slot] != second) {
+            java.util.Arrays.fill(cache.keys, base, base + SIDES.length, null);
+            cache.first[slot] = first;
+            cache.second[slot] = second;
+        }
+        cache.keys[base + side.ordinal()] = key;
     }
 
     private final BlockPos.MutableBlockPos neighbor = new BlockPos.MutableBlockPos();

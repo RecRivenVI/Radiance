@@ -7,6 +7,7 @@
 #include <iostream>
 #include <map>
 #include <cstring>
+#include <random>
 
 namespace vk {
 class BLAS {};
@@ -111,6 +112,35 @@ void compare(const mcvr::StaticChunkScene &scene, const Fixture &fixture, uint32
     std::vector<std::shared_ptr<const void>> retained;
     scene.appendPackedInstances(history, packed, models, retained);
     check(packed.size() == dynamicCount + ordered.size() && models.size() == packed.size());
+    for (const uint32_t suffix : {0u, 3u}) {
+        using Row = VkAccelerationStructureInstanceKHR;
+        auto dynamic = prefix;
+        dynamic.resize(dynamicCount + suffix);
+        for (size_t i = 0; i < dynamic.size(); ++i) dynamic[i].accelerationStructureReference = 1000 + i;
+        std::vector<Row> staged(dynamic.size() + ordered.size());
+        scene.stageInstances(std::as_writable_bytes(std::span(staged)), dynamic, dynamicCount);
+        const auto verify = [&] {
+            for (size_t i = 0; i < staged.size(); ++i) {
+                const auto &expected = i < dynamicCount  ? dynamic[i] :
+                                       i < packed.size() ? packed[i] :
+                                                           dynamic[i - ordered.size()];
+                check(!std::memcmp(&staged[i], &expected, sizeof(Row)));
+            }
+        };
+        verify();
+        for (auto &row : dynamic) row.accelerationStructureReference += 2000;
+        size_t uploaded = 0;
+        for (const auto &copy : scene.dynamicRanges(dynamicCount, dynamic.size())) {
+            if (!copy.size) continue;
+            check(copy.srcOffset + copy.size <= dynamic.size() * sizeof(Row));
+            check(copy.dstOffset + copy.size <= staged.size() * sizeof(Row));
+            std::memcpy(reinterpret_cast<std::byte *>(staged.data()) + copy.dstOffset,
+                        reinterpret_cast<const std::byte *>(dynamic.data()) + copy.srcOffset, copy.size);
+            uploaded += copy.size;
+        }
+        check(uploaded == dynamic.size() * sizeof(Row));
+        verify();
+    }
     check(retained.size() == scene.pages.size());
     if (dynamicCount) check(!std::memcmp(packed.data(), prefix.data(), prefix.size() * sizeof(prefix[0])));
     for (size_t i = 0; i < ordered.size(); ++i) {
@@ -146,8 +176,86 @@ void compare(const mcvr::StaticChunkScene &scene, const Fixture &fixture, uint32
     check(second.size() == packed.size() &&
           !std::memcmp(second.data(), packed.data(), packed.size() * sizeof(packed[0])));
 }
+void movingWindow() {
+    Fixture fixture;
+    auto changes = std::make_shared<mcvr::ChunkScenePublications>();
+    mcvr::StaticChunkSceneCache cache;
+    auto get = [&] { return cache.get(changes, [&](const auto &active) { return fixture.build(active); }); };
+    for (uint32_t slot = 0; slot < 240; ++slot) {
+        const uint32_t id = slot * mcvr::ChunkScenePublications::pageSize;
+        auto source = std::make_shared<Published>();
+        source->indices = {1000u + id, 1001u + id};
+        fixture.slots[id] = std::move(source);
+        changes->changed(id, true);
+    }
+    auto original = get();
+    changes->changed(0, false);
+    const auto after = get();
+    check(after->pages.front() == original->pages[1]);
+    check(after->placements.front().logical == 0);
+    for (uint32_t i = 0; i < after->geometryCount; ++i)
+        check(after->residentGeometry(i) == original->residentGeometry(i + 2));
+    changes->changed(0, true);
+    auto restored = get();
+    check(restored->pages[1] == after->pages[0]);
+    check(restored->placements.front().resident == 0 && original->geometryCount == 480);
+
+    // A moving window backfills old holes and sometimes spills into the next
+    // tile. GPU slots must remain unique and the capture order must stay dense.
+    std::mt19937 generator(123);
+    for (int tick = 0; tick < 100; ++tick) {
+        for (int move = 0; move < 8; ++move) {
+            const uint32_t id = (generator() % 240) * mcvr::ChunkScenePublications::pageSize;
+            changes->changed(id, (generator() & 1u) != 0);
+        }
+        auto scene = get();
+        check(scene->geometryCount == changes->activeCount() * 2);
+        check(scene->residentCount >= scene->geometryCount && scene->residentCount <= 4096);
+        auto dense = scene->table<uint64_t>({}, 0, &mcvr::StaticChunkPage::indices);
+        mcvr::SceneTable resident;
+        resident.directory = scene->residentDirectory(&mcvr::StaticChunkPage::indices);
+        std::vector<uint64_t> device(scene->residentCount, UINT64_MAX), capture(scene->geometryCount);
+        resident.write(std::as_writable_bytes(std::span(device)));
+        dense.write(std::as_writable_bytes(std::span(capture)));
+        check(std::count(device.begin(), device.end(), UINT64_MAX) == scene->residentCount - scene->geometryCount);
+        uint32_t row = 0;
+        for (size_t p = 0; p < scene->pages.size(); ++p) {
+            auto slot = scene->pages[p]->instances.front().slot;
+            check(scene->placements[p].logical == row);
+            for (auto address : fixture.slots.at(slot)->indices) {
+                check(device.at(scene->residentGeometry(row)) == address && capture.at(row) == address);
+                ++row;
+            }
+        }
+        check(row == scene->geometryCount);
+    }
+}
+
+void partitionOrder() {
+    auto p = std::make_shared<Published>();
+    std::vector<mcvr::ChunkBlasPartition> parts{{p->blas, 0, 1}, {std::make_shared<vk::BLAS>(), 1, 1}};
+    auto publish = [&] {
+        return std::make_shared<mcvr::ChunkSceneMetadata>(p, 2, p->indices, p->positions, p->materials, p->groups,
+                                                          p->flags, parts);
+    };
+    auto page = std::make_shared<mcvr::StaticChunkPage>();
+    page->add(4, p->origin, p->blas, publish(), 0);
+    check(page->offsets.size() == 2 && page->offsets[0] == 0 && page->offsets[1] == 1);
+    std::swap(parts[0], parts[1]);
+    try {
+        publish();
+        check(false);
+    } catch (const std::invalid_argument &) {}
+    parts.erase(parts.begin());
+    try {
+        publish();
+        check(false);
+    } catch (const std::invalid_argument &) {}
+}
 } // namespace
 int main() {
+    partitionOrder();
+    movingWindow();
     {
         using mcvr::world::sceneOrigin;
         const glm::dvec3 camera{29'999'999.25, -17.125, -30'000'000.125};

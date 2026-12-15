@@ -100,6 +100,10 @@ def normal_fixture_pack(client, case, relief=False):
                 image.save(data, format='PNG')
                 archive.writestr('assets/minecraft/textures/block/' + material + '_concrete' + suffix + '.png', data.getvalue())
         if relief:
+            # A flat normal companion alone must never turn a medium into a solid relief surface.
+            data = io.BytesIO()
+            Image.new('RGBA', (16, 16), (128, 128, 255, 255)).save(data, format='PNG')
+            archive.writestr('assets/minecraft/textures/block/lime_stained_glass_n.png', data.getvalue())
             for suffix, rgba in (('', (160, 160, 160, 255)), ('_s', (96, 10, 64, 255))):
                 data = io.BytesIO()
                 Image.new('RGBA', (16, 16), rgba).save(data, format='PNG')
@@ -123,6 +127,7 @@ def normal_fixture_pack(client, case, relief=False):
     write(case / 'normal-fixture.json', dict(sha256=digest(destination), source='Generated solid albedo and byte-normal stripes; no third-party assets',
                                           normalRedBytes=[37, 128, 218, 128], normalGreenByte=128,
                                           heightBytes=[63, 255] if relief else [255],
+                                          flatTransmissionMap=relief,
                                           emissionByte=255, materials=['diffuse', 'metal']))
 
 
@@ -224,10 +229,26 @@ def prepare_optical_city(case, archive, tilted=False):
     write(case / 'city-input.json', dict(path=str(source), sha256=expected, tilted=tilted))
 
 
+def play_optics_attributes(text):
+    key = 'render_pipeline.module.ray_tracing.attribute.'
+    for name, value in (('coverage_mode', key + 'coverage_mode.stochastic'),
+                        ('transparent_split_mode', key + 'transparent_split_mode.stochastic'),
+                        ('num_reflections', '12'), ('num_refractions', '8'),
+                        ('enable_parallax', 'render_pipeline.true')):
+        text, count = re.subn(r'(?m)^' + re.escape(key + name) + r'=[^\n]*$', key + name + '=' + value, text)
+        if count != 1:
+            raise ValueError('Missing or duplicate optical attribute ' + name)
+    return text
+
+
 def run(mode, label, core, extra=None, reuse_cache=None, shader_pack=None, shader_preflight=None, workspace_limit_gib=WORKSPACE_HARD_LIMIT_GIB, algorithm="default", external_limit_gib=EXTERNAL_LIMIT_GIB, settings_input=None, settings_archive=None,
         diagnostics=None, temporary_storage_waiver=False, profile_seconds=0, profile_delay_seconds=0,
-        shared_native_runtime=False, city_world=None, optical_audit=None):
+        shared_native_runtime=False, city_world=None, optical_audit=None, contact_across_section=False, play_optics=False):
     check_global_stop(ROOT, RESULT)
+    if play_optics and mode != 'optical-quality':
+        raise ValueError('--play-optics requires the full optical-quality route')
+    if contact_across_section and mode != 'contact-faces':
+        raise ValueError('--contact-across-section requires contact-faces')
     if mode in ('source-pack', 'diagram-preview') and not extra:
         raise ValueError('The requested probe needs the matching Extra release')
     optical_water = mode == 'optical-water'
@@ -279,6 +300,7 @@ def run(mode, label, core, extra=None, reuse_cache=None, shader_pack=None, shade
         physical_reserve(VALIDATION, 2 * 1024**3)
     if CLIENT.exists() or (RESULT / 'DEVICE_LOST.json').exists():
         raise RuntimeError('Retained client or device-loss boundary; inspect before continuing')
+    memory_diagnostics.client_headroom(large_scene=optics or settings_input is not None)
     case = RESULT / (label + '-' + mode + '-' + time.strftime('%Y%m%d-%H%M%S'))
     case.mkdir(parents=True, exist_ok=False)
     if optical_water:
@@ -375,6 +397,8 @@ def run(mode, label, core, extra=None, reuse_cache=None, shader_pack=None, shade
         destination=CLIENT/('radiance/shaders/world/ray_tracing/'+resolved_algorithm+'.zip.txt')
         if not destination.is_file():
             destination.write_text(''.join(a['name']+'='+str(a['default_value'])+'\n' for a in attributes),encoding='utf8')
+        if play_optics:
+            destination.write_text(play_optics_attributes(destination.read_text(encoding='utf8')), encoding='utf8')
         if mode == 'optical-coverage':
             attributes = destination.read_text(encoding='utf8')
             if attributes.count('.coverage_mode.layered') != 1:
@@ -511,6 +535,8 @@ def run(mode, label, core, extra=None, reuse_cache=None, shader_pack=None, shade
     if not optics:
         for option, value in overrides.items():
             args.extend((option, value))
+    if contact_across_section:
+        args.insert(1, '-Dradiance.audit.contactAcrossSection=true')
     if mode == 'wave2-case-b':
         args.insert(1, '-Dradiance.audit.verifyFailedExternalRebuild=true')
     if mode == 'source-admission':
@@ -560,6 +586,8 @@ def run(mode, label, core, extra=None, reuse_cache=None, shader_pack=None, shade
         env['RADIANCE_CAPTURE_SINGLE_FRAME'] = '1'
     if mode in ('optical-quality', 'optical-coverage', 'pbr-distance', 'optical-motion'):
         args.insert(1, '-Dradiance.audit.capture=true')
+    if play_optics:
+        args.insert(1, '-Dradiance.audit.coverageTurn=true')
     if mode == 'display':
         args = [value for value in args if not value.startswith('-XX:StartFlightRecording=')]
         env['RADIANCE_CAPTURE_SINGLE_FRAME'] = '1'
@@ -569,6 +597,7 @@ def run(mode, label, core, extra=None, reuse_cache=None, shader_pack=None, shade
     write(case / 'launch.json', dict(args=args, storage=occupancy,externalLimitGiB=external_limit_gib,workspaceLimitSuspended=workspace_limit_gib is None or temporary_storage_waiver,diagnostics=diagnostics,pipelineSha256=digest(settings),shaderAttributesSha256=digest(shader_settings),runnerSha256=digest(Path(__file__)),
                                    executionModes=memory_diagnostics.execution_modes(env),
                                    products=[dict(path=str(p), sha256=digest(p)) for p in products]))
+    write(case / 'client-headroom.json', memory_diagnostics.client_headroom(large_scene=optics or settings_input is not None))
     with (case / 'console.log').open('x', encoding='utf8') as output, guarded_process(
             case, args, cwd=CLIENT, env=env, stdout=output, stderr=subprocess.STDOUT) as process:
         write(case / 'process.json', dict(pid=process.pid))
@@ -608,7 +637,8 @@ def run(mode, label, core, extra=None, reuse_cache=None, shader_pack=None, shade
             stopped.set()
             for observer in observers:
                 observer.join(timeout=16)
-    retain_completed_run(case, process.returncode, optical_water=optical_water, optical_audit=optical_audit)
+    retain_completed_run(case, process.returncode, optical_water=optical_water, optical_audit=optical_audit,
+                         play_optics=play_optics)
 
 
 def verify_display_output(case):
@@ -924,15 +954,45 @@ def preview_pixels(directory):
     return dict(passed=passed, targets=stats)
 
 
-def contact_faces_result(case):
+def _slab_pixels(strip, tinted):
+    # A lime-filtered orange wall can also have G > R + 3. Require green
+    # chromatic contrast (G - R) / (G + R) > 0.10 behind the tinted glass.
+    return sum(green > red + 3 and (not tinted or 9 * green > 11 * red)
+               for red, green, _ in strip.get_flattened_data())
+
+
+def parallax_transmission_result(case):
+    """Switch the only emitter behind an unchanged normal-mapped glass wall."""
+    from PIL import Image, ImageStat
+
+    results = {}
+    for active in ('right', 'left'):
+        with Image.open(case / 'screenshots' / ('relief-lamp-' + active + '.png')) as frame:
+            pixels = frame.convert('RGB')
+        w, h = pixels.size
+        values = {}
+        for side, direction in (('left', -1), ('right', 1)):
+            x, y = w / 2 + direction * .13 * h, h / 2
+            roi = pixels.crop((x - .03 * h, y - .05 * h, x + .03 * h, y + .05 * h))
+            values[side] = ImageStat.Stat(roi).median
+        lit = values[active][1]
+        dark = values['right' if active == 'left' else 'left'][1]
+        results[active] = dict(rgb=values, passed=lit >= 100 and lit - dark >= 50)
+    return dict(cases=results, passed=all(v['passed'] for v in results.values()))
+
+
+def contact_faces_result(case, *, across):
     from PIL import Image
 
     source = json.loads((case / 'world-materials.json').read_text(encoding='utf8'))
+    if type(across) is not bool:
+        raise ValueError('Specify the requested contact layout')
+    air, glass, lime = ('Block{minecraft:' + name + '}' for name in ('air', 'glass', 'lime_stained_glass'))
     cases = {}
-    relations = set()
-    for name in ('slab-exposed', 'slab-plain-touch', 'slab-tinted-gap', 'slab-tinted-touch'):
+    pairs = {'slab-exposed': (air, air), 'slab-plain-touch': (glass, air), 'slab-tinted-gap': (air, lime),
+             'slab-tinted-touch': (lime, air), 'slab-tinted-left': (lime, air), 'slab-tinted-right': (lime, air)}
+    for name, pair in pairs.items():
         observed = source.get(name + '-source', {})
-        relations.add(observed.get('acrossSection'))
         sides = {}
         with Image.open(case / 'screenshots' / (name + '.png')) as screenshot:
             if screenshot.size != (1920, 1080):
@@ -941,17 +1001,31 @@ def contact_faces_result(case):
             # The warped slab is green and the rear wall is orange. Sample
             # inside its silhouette to exclude reconstruction at its edges.
             for side, (left, right) in (('left', (550, 950)), ('right', (1030, 1280))):
-                strip = pixels.crop((left, 662, right, 692))
-                visible = sum(green > red + 3 for red, green, _ in strip.get_flattened_data())
+                # Moving the eye by 0.1 block shifts the projected top from
+                # y=662 to y=660..664. Keep a 30-row interior sample on both
+                # moving views and preserve the original four control strips.
+                top = 668 if name in ('slab-tinted-left', 'slab-tinted-right') else 662
+                strip = pixels.crop((left, top, right, top + 30))
+                tinted = name.startswith('slab-tinted-')
+                visible = _slab_pixels(strip, tinted)
                 samples = strip.width * strip.height
-                sides[side] = dict(visible=visible, samples=samples, passed=visible >= 0.95 * samples)
-        cases[name] = dict(sides=sides, source=observed, passed=observed.get('northFaceVisible') is True
-                           and observed.get('northFaceQuads') == 1 and all(side['passed'] for side in sides.values()))
-    return dict(passed=len(relations) == 1 and None not in relations and all(row['passed'] for row in cases.values()),
-                acrossSection=next(iter(relations)) if len(relations) == 1 else None, cases=cases)
+                # The orange reference above the slab is behind the same tint.
+                # Clear cutout glass has a painted border in this area.
+                side_result = dict(visible=visible, samples=samples, passed=visible >= 0.95 * samples)
+                if tinted:
+                    wall = pixels.crop((max(left, 660), 610, right, 640))
+                    wall_hits = _slab_pixels(wall, True)
+                    side_result.update(wallHits=wall_hits, wallSamples=wall.width * wall.height)
+                    side_result['passed'] &= wall_hits <= .05 * wall.width * wall.height
+                sides[side] = side_result
+        placed = (observed.get('contact'), observed.get('gapControl')) == pair and observed.get('acrossSection') is across
+        cases[name] = dict(sides=sides, source=observed, placed=placed, passed=placed
+                           and observed.get('northFaceVisible') is True and observed.get('northFaceQuads') == 1
+                           and all(side['passed'] for side in sides.values()))
+    return dict(passed=all(row['passed'] for row in cases.values()), acrossSection=across, cases=cases)
 
 
-def retain_completed_run(case, exit_code, *, optical_water, optical_audit):
+def retain_completed_run(case, exit_code, *, optical_water, optical_audit, play_optics=False):
     # Read evidence back before recycling its environment. Fault evidence is never discarded.
     evidence_hashes = {}
     def retain(archive, path):
@@ -1034,8 +1108,13 @@ def retain_completed_run(case, exit_code, *, optical_water, optical_audit):
         result = far_coordinate_result(case)
         write(case/'far-coordinate-result.json', result)
         passed = result['passed']
+    if passed and mode == 'parallax':
+        result = parallax_transmission_result(case)
+        write(case/'parallax-transmission-result.json', result)
+        passed = result['passed']
     if passed and mode == 'contact-faces':
-        result = contact_faces_result(case)
+        launch = json.loads((case / 'launch.json').read_text(encoding='utf8'))
+        result = contact_faces_result(case, across='-Dradiance.audit.contactAcrossSection=true' in launch['args'])
         write(case/'contact-faces-result.json', result)
         passed = result['passed']
     if mode in ('scene-store', 'scene-store-auxiliary'):
@@ -1053,7 +1132,7 @@ def retain_completed_run(case, exit_code, *, optical_water, optical_audit):
         passed = result['passed']
     if passed and mode in ('optical-quality', 'optical-coverage', 'optical-city', 'optical-balance', 'optical-cost'):
         from optical_quality import verify
-        result = verify(case, audit=optical_audit is not None)
+        result = verify(case, audit=optical_audit is not None, play_optics=play_optics)
         if optical_audit is not None:
             modes = set(re.findall(r'SER requested=(\w+) enabled=(\d+)', log))
             result['diagnosticOnly'] = True
@@ -1102,9 +1181,14 @@ if __name__ == '__main__':
                         help='Check optical-balance secondary ray identity. Diagnostic only, not a timing run.')
     parser.add_argument('--shader-pack', type=Path)
     parser.add_argument('--shader-preflight', type=Path)
+    parser.add_argument('--contact-across-section', action='store_true',
+                        help='Place the stained glass and slab in adjacent sections')
+    parser.add_argument('--play-optics', action='store_true',
+                        help='Use stochastic coverage and dielectric sampling with relief in optical-quality')
     parser.add_argument('--workspace-limit-gib', type=int, choices=range(1,WORKSPACE_HARD_LIMIT_GIB+1), default=WORKSPACE_HARD_LIMIT_GIB,
                         help='Combined workspace limit including the estimated runtime reserve')
     arguments = parser.parse_args()
     run(arguments.mode, arguments.label, arguments.core, arguments.extra, arguments.reuse_cache, arguments.shader_pack, arguments.shader_preflight, None if arguments.workspace_limit_suspended else arguments.workspace_limit_gib, arguments.algorithm, arguments.external_limit_gib, arguments.settings_input, arguments.settings_archive,
         shared_native_runtime=arguments.shared_native_runtime, city_world=arguments.city_world,
-        optical_audit=arguments.optical_audit)
+        optical_audit=arguments.optical_audit, contact_across_section=arguments.contact_across_section,
+        play_optics=arguments.play_optics)

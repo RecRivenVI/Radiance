@@ -26,6 +26,8 @@ final class ProfileReport implements Runnable {
             Long.getLong("radiance.audit.profileMaxRawBytes", 128L * 1024 * 1024);
     private final boolean compressedTimings =
             Boolean.getBoolean("radiance.audit.profileCompressedTimings");
+    private final boolean compressedCounters =
+            compressedTimings && Boolean.getBoolean("radiance.audit.profileCompressedCounters");
     private final long maxStoredBytes =
             Long.getLong("radiance.audit.profileMaxStoredBytes", maxRawBytes);
 
@@ -138,12 +140,14 @@ final class ProfileReport implements Runnable {
                             + maxRawBytes
                             + "\ntimings-compression="
                             + (compressedTimings ? "gzip" : "none")
+                            + "\ncounters-compression="
+                            + (compressedCounters ? "gzip" : "none")
                             + "\nstored-output-limit-bytes="
                             + maxStoredBytes
                             + "\n");
             try (var frames = csvWriter("frames.csv", stored, false);
                     var timings = csvWriter("timings.csv", stored, compressedTimings);
-                    var counters = csvWriter("counters.csv", stored, false)) {
+                    var counters = csvWriter("counters.csv", stored, compressedCounters)) {
                 frames.write(
                         "frame,wall_ns,render_thread_cpu_ns,start_interval_ns,world,focused,screen,width,height,render_distance,sdk_rendered_fps,sdk_generated_fps,failed,"
                                 + SceneProfileState.HEADER
@@ -292,6 +296,8 @@ final class ProfileReport implements Runnable {
                             + maxRawBytes
                             + "\ntimings-compression="
                             + (compressedTimings ? "gzip" : "none")
+                            + "\ncounters-compression="
+                            + (compressedCounters ? "gzip" : "none")
                             + "\nstored-output-limit-bytes="
                             + maxStoredBytes
                             + "\nstored-csv-bytes="

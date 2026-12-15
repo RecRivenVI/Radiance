@@ -141,7 +141,21 @@ public final class WorldMaterialsProbe {
             "fill 12 69 -20 23 69 -18 white_concrete",
             "tp @a 18 67 -12 facing 18 64 -18"
         },
-        {"weather-rain", "weather rain"}
+        {"weather-rain", "weather rain"},
+        {
+            "relief-lamp-right",
+            "weather clear",
+            "time set noon",
+            "fill -24 62 -7 -14 73 5 black_concrete hollow",
+            "fill -23 63 0 -15 72 0 lime_stained_glass",
+            "fill -21 66 5 -20 68 5 sea_lantern",
+            "tp @a -18.5 65.88 -3 0 0"
+        },
+        {
+            "relief-lamp-left",
+            "fill -21 66 5 -20 68 5 black_concrete",
+            "fill -18 66 5 -17 68 5 sea_lantern"
+        }
     };
     private static final String[][] LIGHTS = {
         {
@@ -192,7 +206,10 @@ public final class WorldMaterialsProbe {
             "slab-tinted-touch",
             contactCommand("fill -4 65 ~1 4 68 ~1 air"),
             contactCommand("fill -4 65 ~2 4 68 ~2 lime_stained_glass")
-        }
+        },
+        // The two planes must stay coincident when the eye moves off the half-block grid.
+        {"slab-tinted-left", contactCommand("tp @a 0.3125 64.63 ~-4.6 facing 0.3125 66.25 ~3")},
+        {"slab-tinted-right", contactCommand("tp @a 0.6875 64.63 ~-4.4 facing 0.6875 66.25 ~3")}
     };
 
     private WorldMaterialsProbe() {}
@@ -583,6 +600,9 @@ public final class WorldMaterialsProbe {
                                                     "gamemode spectator @a",
                                                     "weather clear",
                                                     "time set noon",
+                                                    "gamerule doTileDrops false",
+                                                    "gamerule doEntityDrops false",
+                                                    "kill @e[type=!minecraft:player]",
                                                     contactCommand("fill -10 64 ~-8 10 73 ~10 air"),
                                                     contactCommand(
                                                             "fill -6 63 ~-7 6 63 ~9 white_concrete"),
@@ -645,6 +665,17 @@ public final class WorldMaterialsProbe {
                             throw new AssertionError("Controlled labPBR height map not active");
                     }
                     RESULT.put(material + "NormalResource", resource.sourcePackId());
+                }
+                if (MODE.equals("parallax")) {
+                    var glass =
+                            mc.getResourceManager()
+                                    .getResourceOrThrow(
+                                            net.minecraft.resources.ResourceLocation
+                                                    .withDefaultNamespace(
+                                                            "textures/block/lime_stained_glass_n.png"));
+                    if (!glass.sourcePackId().equals(RESULT.get("yellowNormalResource")))
+                        throw new AssertionError("Glass and relief maps came from different packs");
+                    RESULT.put("glassNormalResource", glass.sourcePackId());
                 }
             }
             var server = java.util.Objects.requireNonNull(mc.getSingleplayerServer());
@@ -839,6 +870,15 @@ public final class WorldMaterialsProbe {
                         .is(net.minecraft.world.item.Items.YELLOW_CONCRETE)) {
             throw new AssertionError("Parallax fixture did not equip the intended material");
         }
+        if (MODE.equals("parallax") && scenes[scene][0].startsWith("relief-lamp-")) {
+            boolean right = scenes[scene][0].endsWith("-right");
+            var glass = net.minecraft.world.level.block.Blocks.LIME_STAINED_GLASS;
+            var lamp = net.minecraft.world.level.block.Blocks.SEA_LANTERN;
+            if (!mc.level.getBlockState(new BlockPos(-19, 67, 0)).is(glass)
+                    || !mc.level.getBlockState(new BlockPos(right ? -20 : -17, 67, 5)).is(lamp)
+                    || mc.level.getBlockState(new BlockPos(right ? -17 : -20, 67, 5)).is(lamp))
+                throw new AssertionError("Unexpected glass or rear lamp placement");
+        }
         if (MODE.equals("media")) {
             var camera = mc.gameRenderer.getMainCamera();
             var position = camera.getPosition();
@@ -881,7 +921,7 @@ public final class WorldMaterialsProbe {
             var expected =
                     switch (scene) {
                         case 1 -> Blocks.GLASS;
-                        case 3 -> Blocks.LIME_STAINED_GLASS;
+                        case 3, 4, 5 -> Blocks.LIME_STAINED_GLASS;
                         default -> Blocks.AIR;
                     };
             if (!slab.is(Blocks.WARPED_SLAB)

@@ -11,6 +11,12 @@
 #include <stdexcept>
 #include <string_view>
 #include <utility>
+#ifdef _WIN32
+#    ifndef NOMINMAX
+#        define NOMINMAX
+#    endif
+#    include <windows.h>
+#endif
 
 namespace mcvr {
 namespace {
@@ -126,7 +132,16 @@ void FrameExecution::dispatch(void *slot, std::function<int()> work) {
     std::unique_lock access(producers_);
     std::lock_guard state(mutex_);
     if (active_ || result_ || error_) throw std::logic_error("Previous native frame has not been consumed");
-    if (!worker_.joinable()) worker_ = std::thread([this] { execute(); });
+    if (!worker_.joinable()) {
+        worker_ = std::thread([this] { execute(); });
+#ifdef _WIN32
+        // The render thread waits on this one worker at the next overlay handoff.
+        // Keep both halves of frame submission in the same scheduling band under chunk load.
+        const int priority = GetThreadPriority(GetCurrentThread());
+        if (priority == THREAD_PRIORITY_ABOVE_NORMAL || priority == THREAD_PRIORITY_HIGHEST)
+            SetThreadPriority(worker_.native_handle(), priority);
+#endif
+    }
     work_ = std::move(work);
     queuedSlot_ = slot;
     if (profile::enabled()) {

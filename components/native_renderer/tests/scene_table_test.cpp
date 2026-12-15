@@ -532,6 +532,54 @@ int main() {
             invalid.segments.push_back({std::as_bytes(std::span(dynamic)), {}});
             recording.submit(cache, invalid);
         });
+        {
+            mcvr::SceneTableCache<Buffer> cache;
+            using Page = std::array<uint64_t, 3>;
+            const auto a = std::make_shared<const Page>(Page{1, 2, 3});
+            const auto b = std::make_shared<const Page>(Page{4, 5, 6});
+            const auto c = std::make_shared<const Page>(Page{7, 8, 9});
+            auto update = [&](size_t first, bool complete, bool moveMiddle) {
+                auto prefix = std::make_shared<mcvr::SceneTable::Directory>();
+                prefix->add({std::as_bytes(std::span(*a)), a, first});
+                prefix->add({std::as_bytes(std::span(*b)), b, (moveMiddle ? 4 : 3) * sizeof(Page)});
+                prefix->add({std::as_bytes(std::span(*c)), c, 5 * sizeof(Page)});
+                auto parent = std::make_shared<mcvr::SceneTable::Directory>();
+                parent->addDirectory(prefix);
+                mcvr::SceneTable table;
+                table.leading = parent;
+                auto result = cache.acquirePatched(
+                    table,
+                    [](const auto &data, const auto &patch, const auto &source) {
+                        if (patch.inPlace) return source;
+                        auto target = std::make_shared<Buffer>();
+                        target->bytes.resize(data.size());
+                        return target;
+                    },
+                    [&](const auto &target, const auto &patch, const auto &source) {
+                        if (complete) {
+                            require(target == source && patch.inPlace && patch.copies.empty(),
+                                    "small moved tile does not duplicate a completed slot");
+                            require(patch.uploadBytes == sizeof(Page) && patch.residentBytes == 2 * sizeof(Page),
+                                    "count only the moved page, never its neighbours or sparse holes");
+                        } else {
+                            require(target != source && !patch.inPlace, "keep an in-flight table immutable");
+                        }
+                        for (const auto &copy : patch.copies)
+                            std::memcpy(target->bytes.data() + copy.target, source->bytes.data() + copy.source,
+                                        copy.bytes);
+                        for (const auto &upload : patch.uploads)
+                            std::memcpy(target->bytes.data() + upload.target, upload.bytes.data(), upload.bytes.size());
+                    },
+                    [](const auto &) {}, true, true, complete);
+                require(table.equals(result.buffer->bytes), "sparse moved pages contain the expected addresses");
+                return result.buffer;
+            };
+            const auto first = update(0, false, false);
+            require(update(sizeof(Page), true, false) == first, "backfill a hole");
+            require(update(sizeof(Page), true, true) == first, "two new adjacent occupied spans");
+            const auto saved = first->bytes;
+            require(update(0, false, false) != first && first->bytes == saved, "fresh storage while in flight");
+        }
         std::cout << checks << " scene-table checks passed\n";
         return 0;
     } catch (const std::exception &e) {

@@ -9,6 +9,28 @@
 #define RADIANCE_COVERAGE_CAPTURE 1
 #endif
 
+// A stochastic visibility choice must not also turn into a high-contrast
+// material edge for the reconstructor. Only the diffuse guide borrows the
+// nearest sheet's colour. Visibility, radiance, depth and motion are untouched.
+const uint coverageGuideVisible = 1u << 31u;
+uint packCoverageGuide(vec3 tint, float alpha) {
+    return packUnorm4x8(vec4(sqrt(max(tint, vec3(0))), alpha * (127.0 / 255.0)));
+}
+
+uint resolveCoverageGuide(uint candidate, float sheetT, float closestT) {
+    // Any-hit order is unspecified. An opaque hit may occlude a recorded sheet.
+    return candidate != 0u && sheetT <= closestT ? candidate | coverageGuideVisible : 0u;
+}
+
+vec3 coverageDiffuseGuide(vec3 sampled, uint guide) {
+    if ((guide & coverageGuideVisible) == 0u) return sampled;
+    vec4 sheet = unpackUnorm4x8(guide & ~coverageGuideVisible);
+    float clear = 1.0 - sheet.a * (255.0 / 127.0);
+    // Leave some rear material detail at half opacity, fading continuously to
+    // the sampled background as the sheet becomes invisible.
+    return mix(sheet.rgb * sheet.rgb, sampled, clear * clear * clear);
+}
+
 // Radiance is linear HDR; these are coverage weights, not dielectric transmission.
 void accumulateCoverage(inout vec3 radiance, inout float remaining, vec3 foreground, float alpha) {
     alpha = clamp(alpha, 0.0, 1.0);

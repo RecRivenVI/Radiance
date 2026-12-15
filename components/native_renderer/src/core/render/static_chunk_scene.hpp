@@ -2,6 +2,7 @@
 
 #include "core/render/chunk_scene_metadata.hpp"
 #include "core/render/medium_contacts.hpp"
+#include "core/render/partitioned_scene_layout.hpp"
 #include "core/render/scene_space.hpp"
 #include "core/render/scene_table.hpp"
 #include <map>
@@ -9,6 +10,7 @@
 #include <array>
 #include <algorithm>
 #include <cstring>
+#include <span>
 #include <type_traits>
 
 namespace vk {
@@ -218,8 +220,7 @@ struct StaticChunkPage {
                     std::memcpy(&packed.transform.matrix[axis][3], &origin[axis], sizeof(origin.x));
                 packed.mask = 0x01;
                 packed.instanceShaderBindingTableRecordOffset =
-                    2 * hitgroups::builtinIndex(
-                            hitgroups::Registry::global().name(metadata->groups.at(part.groupOffset + 1)));
+                    hitgroups::builtinPairOffset(metadata->groups.at(part.groupOffset + 1));
                 packed.flags = flags;
                 packed.accelerationStructureReference = part.blasAddress;
                 packedInstances.push_back(packed);
@@ -237,8 +238,7 @@ struct StaticChunkPage {
             for (int axis = 0; axis < 3; ++axis)
                 std::memcpy(&packed.transform.matrix[axis][3], &origin[axis], sizeof(origin.x));
             packed.mask = 0x01;
-            packed.instanceShaderBindingTableRecordOffset =
-                2 * hitgroups::builtinIndex(hitgroups::Registry::global().name(metadata->groups.at(1)));
+            packed.instanceShaderBindingTableRecordOffset = hitgroups::builtinPairOffset(metadata->groups.at(1));
             packed.flags = metadata->faces.instanceFlags(identity);
             packed.accelerationStructureReference = address;
             packedInstances.push_back(packed);
@@ -311,18 +311,72 @@ struct StaticChunkScene {
     StaticChunkScene(const StaticChunkScene &) = delete;
     StaticChunkScene &operator=(const StaticChunkScene &) = delete;
     std::vector<std::shared_ptr<const StaticChunkPage>> pages;
+    // Capture and stochastic sequence keys use the dense order. Only the six
+    // resident geometry columns and the medium directory share the padded address.
+    struct Placement {
+        uint32_t logical, resident;
+    };
+    std::vector<Placement> placements;
     size_t instanceCount = 0, geometryCount = 0, groupCount = 0, bytes = 0;
+    uint32_t residentCount = 0;
 
-    void add(std::shared_ptr<const StaticChunkPage> page) {
+    // The TLAS retains its original draw order even though static rows are not
+    // materialized in the host's per-frame instance/model vectors.
+    std::array<VkBufferCopy, 2> dynamicRanges(size_t first, size_t dynamicCount) const {
+        if (first > dynamicCount) throw std::out_of_range("Invalid static TLAS insertion point");
+        constexpr auto stride = sizeof(VkAccelerationStructureInstanceKHR);
+        return {{{0, 0, first * stride},
+                 {first * stride, (first + instanceCount) * stride, (dynamicCount - first) * stride}}};
+    }
+
+    void stageInstances(std::span<std::byte> output,
+                        std::span<const VkAccelerationStructureInstanceKHR> dynamic,
+                        size_t first) const {
+        if (output.size() != dynamic.size_bytes() + instanceCount * sizeof(dynamic[0]))
+            throw std::length_error("Incorrect TLAS staging extent");
+        const auto ranges = dynamicRanges(first, dynamic.size());
+        auto append = [&](auto values) {
+            const auto bytes = std::as_bytes(values);
+            if (bytes.size() > output.size()) throw std::length_error("Static TLAS page overflow");
+            if (!bytes.empty()) std::memcpy(output.data(), bytes.data(), bytes.size());
+            output = output.subspan(bytes.size());
+        };
+        append(dynamic.first(first));
+        for (const auto &page : pages) append(std::span(page->packedInstances));
+        if (output.size() != ranges[1].size) throw std::length_error("Incomplete static TLAS pages");
+        append(dynamic.subspan(first));
+    }
+
+    void reserve(size_t pageCount) {
+        pages.reserve(pageCount);
+        placements.reserve(pageCount);
+        for (auto &table : tables_) table->segments.reserve(pageCount);
+    }
+
+    uint32_t residentGeometry(uint32_t logical) const {
+        if (logical >= geometryCount) throw std::out_of_range("Unpublished static geometry");
+        if (geometryCount == residentCount) return logical;
+        auto page = std::upper_bound(placements.begin(), placements.end(), logical,
+                                     [](uint32_t row, const Placement &p) { return row < p.logical; });
+        --page;
+        return page->resident + logical - page->logical;
+    }
+
+    void add(std::shared_ptr<const StaticChunkPage> page, uint32_t gap = 0) {
         if (!page || page->instances.empty()) throw std::invalid_argument("Empty static chunk page");
-        if (geometryCount > UINT32_MAX - page->indices.size() || groupCount > UINT32_MAX - page->groups.size())
+        if (uint64_t(residentCount) + gap + page->indices.size() > UINT32_MAX ||
+            groupCount > UINT32_MAX - page->groups.size())
             throw std::overflow_error("Static scene offsets exhausted");
+        const uint32_t first = residentCount + gap;
+        placements.push_back({uint32_t(geometryCount), first});
+        residentCount = first + uint32_t(page->indices.size());
         instanceCount += page->instances.size();
         geometryCount += page->indices.size();
         groupCount += page->groups.size();
         bytes += page->storageBytes();
         auto append = [&](size_t table, const auto &records) {
-            tables_[table]->add({std::as_bytes(std::span(records)), records.share()});
+            tables_[table]->add(
+                {std::as_bytes(std::span(records)), records.share(), size_t(first) * sizeof(records[0])});
         };
         append(0, page->indices);
         append(1, page->positions);
@@ -333,14 +387,12 @@ struct StaticChunkScene {
         pages.push_back(std::move(page));
     }
     size_t storageBytes() const {
-        size_t result = bytes + pages.capacity() * sizeof(pages[0]);
+        size_t result = bytes + pages.capacity() * sizeof(pages[0]) + placements.capacity() * sizeof(Placement);
         for (const auto &table : tables_) result += table->storageBytes();
         return result;
     }
     template <class T>
-    SceneTable
-    table(std::span<const T> changing, size_t prefixCount, StaticPageField<T> StaticChunkPage::*member) const {
-        auto result = sceneTable<T>(changing, prefixCount);
+    std::shared_ptr<const SceneTable::Directory> residentDirectory(StaticPageField<T> StaticChunkPage::*member) const {
         size_t field = 5;
         if constexpr (std::is_same_v<T, uint64_t>) {
             const std::array fields{&StaticChunkPage::indices, &StaticChunkPage::positions, &StaticChunkPage::materials,
@@ -350,18 +402,30 @@ struct StaticChunkScene {
             field = size_t(found - fields.begin());
         } else
             static_assert(std::is_same_v<T, vk::VertexFormat::InstanceAppearance>);
-        result.directory = tables_[field];
+        return tables_[field];
+    }
+    template <class T>
+    SceneTable
+    table(std::span<const T> changing, size_t prefixCount, StaticPageField<T> StaticChunkPage::*member) const {
+        auto result = sceneTable<T>(changing, prefixCount);
+        result.directory = residentDirectory(member);
+        if (residentCount != geometryCount) {
+            auto dense = std::make_shared<SceneTable::Directory>();
+            dense->segments.reserve(pages.size());
+            for (const auto &segment : result.directory->segments) dense->add({segment.bytes, segment.owner});
+            result.directory = std::move(dense);
+        }
         return result;
     }
     void reuseDirectories(const StaticChunkScene &previous) {
         for (size_t field = 0; field < tables_.size(); ++field) {
             const auto &a = tables_[field]->segments, &b = previous.tables_[field]->segments;
             if (a.size() != b.size()) continue;
-            bool same = true;
-            for (size_t i = 0; i < a.size(); ++i)
-                same &= a[i].owner == b[i].owner && a[i].bytes.data() == b[i].bytes.data() &&
-                        a[i].bytes.size() == b[i].bytes.size();
-            if (same) tables_[field] = previous.tables_[field];
+            if (std::equal(a.begin(), a.end(), b.begin(), [](const auto &x, const auto &y) {
+                    return x.offset == y.offset && x.owner == y.owner && x.bytes.data() == y.bytes.data() &&
+                           x.bytes.size() == y.bytes.size();
+                }))
+                tables_[field] = previous.tables_[field];
         }
     }
     template <class Visit>
@@ -412,10 +476,13 @@ class StaticChunkSceneCache {
     uint64_t revision_ = 0, builds_ = 0;
     std::shared_ptr<const StaticChunkScene> value_;
     struct PageVersion {
+        uint32_t id;
         uint64_t revision;
-        std::shared_ptr<const StaticChunkPage> value;
+        uint32_t preferred;
+        std::shared_ptr<const StaticChunkPage> page;
     };
-    std::map<uint32_t, PageVersion> pages_;
+    std::vector<PageVersion> pages_;
+    uint32_t capacity_ = 0;
     uint64_t pageBuilds_ = 0;
 
   public:
@@ -424,28 +491,52 @@ class StaticChunkSceneCache {
                                                        Factory &&factory) {
         if (!value_ || publications_ != publications || revision_ != publications->revision()) {
             auto next = std::make_shared<StaticChunkScene>();
-            std::map<uint32_t, PageVersion> versions;
-            uint64_t rebuilt = 0;
+            std::vector<PageVersion> versions;
+            uint64_t rebuilt = 0, total = 0;
             const bool sameWorld = publications_ == publications;
-            next->pages.reserve(publications->pages().size());
+            // Both lists are in page-id order. Merge them without allocating
+            // a new tree node for every unchanged tile on every revision.
+            versions.reserve(publications->pages().size());
+            auto cursor = sameWorld ? pages_.begin() : pages_.end();
             for (const auto &[id, state] : publications->pages()) {
                 if (state.active.empty()) continue;
-                auto old = pages_.find(id);
+                while (cursor != pages_.end() && cursor->id < id) ++cursor;
+                const auto *old = cursor != pages_.end() && cursor->id == id ? &*cursor : nullptr;
                 std::shared_ptr<const StaticChunkPage> page;
-                if (sameWorld && old != pages_.end() && old->second.revision == state.revision) {
-                    page = old->second.value;
+                if (old && old->revision == state.revision) {
+                    page = old->page;
                 } else {
                     auto prepared = factory(state.active);
                     if (!prepared) throw std::invalid_argument("Missing static chunk page");
-                    if (sameWorld && old != pages_.end()) prepared->reuseFields(*old->second.value);
+                    if (old) prepared->reuseFields(*old->page);
                     page = std::move(prepared);
                     ++rebuilt;
                 }
-                next->add(page);
-                versions.emplace(id, PageVersion{state.revision, std::move(page)});
+                total += page->indices.size();
+                versions.push_back({id, state.revision, old ? old->preferred : UINT32_MAX, std::move(page)});
+            }
+            if (total > UINT32_MAX) throw std::overflow_error("Static scene geometry count");
+            const auto capacity =
+                std::max(sameWorld ? capacity_ : 0u, PartitionedSceneLayout::capacity(uint32_t(total)));
+            next->reserve(versions.size());
+            // Spend only slack in the already reserved prefix. A slot removal
+            // opens a local gap; a new tile can fill it without shifting the
+            // entire suffix. Clamp each gap so all remaining tiles will fit.
+            uint32_t slack = std::min(capacity, (1u << 23u) - 1u) - uint32_t(total);
+            const uint32_t spread = std::min(slack, uint32_t(total) / 8u);
+            for (auto &entry : versions) {
+                const auto logical = uint32_t(next->geometryCount);
+                uint32_t target = entry.preferred;
+                if (target == UINT32_MAX)
+                    target = logical + uint32_t((uint64_t(logical) * spread / std::max(total, uint64_t(1))) & ~31ull);
+                const auto gap = target > next->residentCount ? std::min(target - next->residentCount, slack) : 0;
+                entry.preferred = next->residentCount + gap;
+                next->add(entry.page, gap);
+                slack -= gap;
             }
             if (sameWorld && value_) next->reuseDirectories(*value_);
             value_ = std::move(next);
+            capacity_ = capacity;
             pages_.swap(versions);
             publications_ = publications;
             revision_ = publications->revision();
@@ -464,6 +555,7 @@ class StaticChunkSceneCache {
         value_.reset();
         publications_.reset();
         pages_.clear();
+        capacity_ = 0;
     }
 };
 } // namespace mcvr

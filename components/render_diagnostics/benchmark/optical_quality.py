@@ -9,6 +9,7 @@ import numpy as np
 
 STATIC = ('static-156', 'static-172', 'static-188', 'static-204')
 FILMS = ('alpha', 'alpha-zoom', 'alpha-stack')
+FILM_MOTION = ('alpha-turn', 'alpha-return')
 SWEEPS = ('turn', 'strafe', 'far')
 FORMATS = {'input-color': (97, 4), 'output-color': (97, 4), 'motion': (83, 2),
            'first-hit-depth': (76, 1), 'specular-distance': (76, 1), 'color-before-transparency': (97, 4)}
@@ -210,8 +211,35 @@ def film_statistics(frames):
     return dict(frontFraction=float(front.mean()), rearFraction=float(rear.mean()),
                 alternatingFraction=float(alternates.mean()),
                 changedFraction=float(np.mean([f['changed'] for f in frames])),
+                contrast=float(mean.std()),
                 outputLumaStd=float(output.std(axis=0).mean()),
                 highFrequency=float(np.abs(mean[1:-1, 1:-1] - neighbors).mean()))
+
+
+def film_motion(upright, sweep, restored):
+    """The 30-degree bay rotates through two degrees and returns to the exact initial pose."""
+    before = np.mean([f['luma'] for f in upright], axis=0)
+    after = np.mean([f['luma'] for f in restored], axis=0)
+    differences = []
+    for frame in sweep:
+        image = frame['luma']
+        neighbors = (image[1:-1, :-2] + image[1:-1, 2:] + image[:-2, 1:-1] + image[2:, 1:-1]) / 4
+        differences.append(float(np.abs(image[1:-1, 1:-1] - neighbors).mean()))
+    return dict(turnMinMotion=min(f['dx'] for f in sweep), turnHighFrequency=float(np.mean(differences)),
+                returnMaxMotion=max(abs(f['dx']) for f in restored),
+                returnMeanError=float(np.abs(after - before).mean()),
+                returnContrastRatio=float(after.std() / max(.001, float(before.std()))))
+
+
+def play_coverage_ok(films, motion):
+    # Check the output as well as the stochastic input. An averaged flat image
+    # passes the grain checks alone but loses the bookcase behind both sheets.
+    return (stochastic_coverage_ok(films)
+            and all(v['outputLumaStd'] < .55 and v['highFrequency'] < 1.6
+                    and v['contrast'] > (1.9 if k == 'alpha-stack' else 3.5) for k, v in films.items())
+            and motion['turnMinMotion'] > 2.5 and motion['returnMaxMotion'] < .1
+            and motion['turnHighFrequency'] < 2.5 and motion['returnMeanError'] < 2.
+            and .75 < motion['returnContrastRatio'] < 1.25)
 
 
 def optical_capture(archive, label):
@@ -362,7 +390,7 @@ def secondary_identity(rows):
     return dict(totals, frames=len(frames), passed=passed)
 
 
-def measure(case, *, audit=False):
+def measure(case, *, audit=False, play_optics=False):
     report = json.loads((case / 'world-materials.json').read_text(encoding='utf8'))
     stochastic = report['mode'] == 'optical-coverage'
     city = report['mode'] == 'optical-city'
@@ -380,6 +408,8 @@ def measure(case, *, audit=False):
         required = {f'city-{i}.png' for i in (160, 330, *range(350, 399, 6), 404, 510)}
     else:
         required = {name + '-150.png' for name in FILMS}
+        if play_optics:
+            required.update(('alpha-zoom-181.png', 'alpha-zoom-212.png'))
         if not stochastic:
             required.update(f'tint-{i}.png' for i in (224, 230, 246, 254, 262, 270, 275, 286, 350))
             required.update(f'strafe-{i}.png' for i in (115, 138, 150, 163, 220))
@@ -431,7 +461,10 @@ def measure(case, *, audit=False):
                 if key in groups:
                     raise ValueError(f'Duplicate capture {key}')
                 groups[key] = name.rsplit('/', 1)[0]
-        if groups.keys() != set(FILMS if stochastic else STATIC + SWEEPS + FILMS):
+        expected = set(FILMS if stochastic else STATIC + SWEEPS + FILMS)
+        if play_optics:
+            expected.update(FILM_MOTION)
+        if groups.keys() != expected:
             raise ValueError(f'Unexpected optical capture set {groups.keys()}')
         for label, directory in groups.items():
             last = None
@@ -452,17 +485,20 @@ def measure(case, *, audit=False):
                     static.append(luminance(f['output-color'])[27:-27, 66:-67])
                 elif label == 'strafe':
                     residual.append(strafe_error(f))
-                elif label in FILMS:
+                elif label in FILMS + FILM_MOTION:
                     area = np.s_[30:-30, 50:-50]
                     changed = np.any(f['input-color'][area][..., :3] != f['color-before-transparency'][area][..., :3], axis=-1)
                     coverage.setdefault(label, []).append(dict(depth=depth[area], changed=changed.mean(),
+                        dx=float(np.median(f['motion'][area][..., 0])),
                         luma=luminance(f['output-color'])[52:-52, 86:-86]))
                 elif label == 'far' and np.mean(np.abs(depth - 103.5) < .15) < .25:
                     raise ValueError('Far glass missing')
                 elif label == 'turn' and np.median(np.abs(f['motion'][..., 0])) < .5:
                     raise ValueError('Missing camera rotation')
     result = dict(frames=len(seen), screenshots=len(shots), stochastic=stochastic,
-                  coverage={name: film_statistics(values) for name, values in coverage.items()})
+                  coverage={name: film_statistics(coverage[name]) for name in FILMS})
+    if play_optics:
+        result['filmMotion'] = film_motion(coverage['alpha-zoom'], coverage['alpha-turn'], coverage['alpha-return'])
     if not stochastic:
         errors = np.concatenate(residual)
         result.update(staticLumaStd=float(np.std(static, axis=0).mean()),
@@ -479,8 +515,16 @@ def stochastic_coverage_ok(films):
             and .22 < films['alpha-stack']['rearFraction'] < .28)
 
 
-def verify(case, *, audit=False):
-    result = measure(case, audit=audit)
+def verify(case, *, audit=False, play_optics=False):
+    result = measure(case, audit=audit, play_optics=play_optics)
+    if play_optics:
+        # Stochastic glass only writes a finite reflected hit on the Fresnel branch.
+        # The normal-incidence bay uses F0 = 11/255. A dual trace must fail here.
+        result['stochastic'] = True
+        result['passed'] = (abs(result['finiteReflectionHitFraction'] - 11 / 255) < .005
+                            and result['strafeErrorP95'] < .02
+                            and play_coverage_ok(result['coverage'], result['filmMotion']))
+        return result
     if 'cityReady' in result:
         passed = result['cityReady']
         if 'secondaryIdentity' in result:

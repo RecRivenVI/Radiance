@@ -6,6 +6,7 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 
 #include "util/alpha_mode.glsl"
+#include "util/surface_overlay.glsl"
 #include "util/random.glsl"
 #include "util/ray_cone.glsl"
 #include "util/ray.glsl"
@@ -98,7 +99,7 @@ void main() {
                           baryCoords.x * m0.colorLayer + baryCoords.y * m1.colorLayer +
                               baryCoords.z * m2.colorLayer :
                           vec4(1.0);
-    float texelAlpha = 1.0;
+    vec4 texel = vec4(1.0);
     vec2 uv = vec2(0.0);
     float lod = 0.0;
     if (hasTexture(packedData)) {
@@ -108,7 +109,7 @@ void main() {
         lod = lodWithObjectCone(textures[nonuniformEXT(textureID)], coneRadiusWorld, mat3(sceneCameraPose(gl_ObjectToWorldEXT, ubo)),
             p0.pos, p1.pos, p2.pos, m0.textureUV, m1.textureUV, m2.textureUV);
 
-        texelAlpha = sampleMaterialTexture(m0, textures[nonuniformEXT(textureID)], uv, lod, false).a;
+        texel = sampleMaterialTexture(m0, textures[nonuniformEXT(textureID)], uv, lod, false);
     }
 
     bool coverageBlendCandidate = !materialIsWater(m0);
@@ -124,13 +125,25 @@ void main() {
         }
     }
 
-    float alpha = resolveSourceAlpha(texelAlpha, hasColorLayerMix(packedData) ? 1.0 : colorLayer.a,
+    float alpha = resolveSourceAlpha(texel.a, hasColorLayerMix(packedData) ? 1.0 : colorLayer.a,
         sourceDrawColour(geometryBufferIndex).a, alphaMode, getSourceAlphaRule(packedData));
     if (rayPrioritySelection(mainRay)) {
         if (alpha <= 0.001) ignoreIntersectionEXT;
         return;
     }
     if (isCoverageAlphaMode(alphaMode)) {
+#if RADIANCE_COVERAGE_MODE == 0 && !VPT_SECONDARY_ONLY && !VPT_SPARSE_GUIDE_READER
+        // Before closest-hit, hitT and pad0 are scratch for this primary trace.
+        // An ignored intersection must contribute the same hint as an accepted one.
+        if (coverageBlendCandidate && alpha > 0.0 && alpha < 1.0 &&
+            (mainRay.stateBits & rayPrimaryEmissionCaptureBit) != 0u &&
+            (mainRay.pad0 == 0u || gl_HitTEXT < mainRay.hitT)) {
+            vec3 tint = applySurfaceMaterialColor(texel.rgb, colorLayer, hasColorLayerMix(packedData),
+                false, vec4(0), sourceDrawColour(geometryBufferIndex));
+            mainRay.hitT = gl_HitTEXT;
+            mainRay.pad0 = packCoverageGuide(tint, alpha);
+        }
+#endif
         if (alpha <= 0.0 || (alpha < 1.0 && !(RADIANCE_COVERAGE_CAPTURE != 0 && coverageBlendCandidate && rayCoverageCapture(mainRay)) && coverageSample(geometryBufferIndex, uint(gl_PrimitiveID), rayBounce(mainRay)) >= alpha)) {
             ignoreIntersectionEXT;
         }

@@ -309,467 +309,44 @@ bool sampleSurfaceState(MaterialVertex source, bool useTexture,
     return false;
 }
 
-
-
 #if !VPT_SECONDARY_ONLY
-void initVanillaParallaxMiss(vec2 uv, float depth, vec3 baseNormal, out HeightMapHit hit) {
-    hit.hit = false;
-    hit.sideWall = false;
-    hit.edgeWall = false;
-    hit.t = INF_DISTANCE;
-    hit.uv = uv;
-    hit.depth = depth;
-    hit.geometricNormal = baseNormal;
-}
+bool localHeightBlocked(int normalTextureID,
+                        vec2 atlasUvMin,
+                        vec2 atlasUvMax,
+                        vec3 dPduWorld,
+                        vec3 dPdvWorld,
+                        vec3 baseGeoNormal,
+                        float maxDepthWorld,
+                        SampledSurface surface,
+                        vec3 worldDir,
+                        out vec2 exitUv) {
+    // A ray pointing back into the height field cannot exit through the base plane.
+    float depthRate = dot(worldDir, -baseGeoNormal);
+    if (depthRate >= -1e-6) return true;
 
-bool traceNearestHeightMapCapped(sampler2D tex,
-                                 vec2 minUV,
-                                 vec2 maxUV,
-                                 vec2 uv,
-                                 float depth,
-                                 vec3 worldDir,
-                                 vec3 dPdu,
-                                 vec3 dPdv,
-                                 vec3 baseNormal,
-                                 float maxDepth,
-                                 int maxTraceSteps,
-                                 out HeightMapHit hit) {
-    initVanillaParallaxMiss(uv, depth, baseNormal, hit);
-    if (maxTraceSteps <= 0 || maxDepth <= heightMapMinWorldDepth) { return false; }
-
-    ivec2 size = textureSize(tex, 0);
-    if (size.x <= 0 || size.y <= 0) { return false; }
-
-    vec2 boundsMin = heightMapMinUV(minUV, maxUV, size);
-    vec2 boundsMax = heightMapMaxUV(minUV, maxUV, size);
-    if (!isUvWithinHeightMap(uv, boundsMin, boundsMax)) { return false; }
-    float minEdgeDepth = edgeMinDepth(minUV, maxUV, size, maxDepth);
-
-    vec2 rateUV = directionToRateUv(worldDir, dPdu, dPdv);
-    float depthRate = dot(worldDir, -baseNormal);
-
-    ivec2 atlasTexelMin = clampTexelCoord(ivec2(floor(min(minUV, maxUV) * vec2(size))), size);
-    ivec2 atlasTexelMax = clampTexelCoord(ivec2(ceil(max(minUV, maxUV) * vec2(size)) - vec2(1.0)), size);
-    ivec2 texel = clampTexelCoord(ivec2(floor(uv * vec2(size))), size);
-    if (any(lessThan(texel, atlasTexelMin)) || any(greaterThan(texel, atlasTexelMax))) { return false; }
-
-    int remainingUSteps = heightMapRemainingSteps(texel.x, atlasTexelMin.x, atlasTexelMax.x, rateUV.x);
-    int remainingVSteps = heightMapRemainingSteps(texel.y, atlasTexelMin.y, atlasTexelMax.y, rateUV.y);
-    int maxSteps = min(maxTraceSteps, min(heightMapNearestMaxSteps, remainingUSteps + remainingVSteps + 4));
-    if (maxSteps <= 0) { return false; }
-
-    float tCurrent = 0.0;
-    vec2 uvCurrent = uv;
-    float depthCurrent = depth;
-
-    int step = 0;
-    while (step < maxSteps) {
-        if (depthCurrent < -heightMapTraceBias) { break; }
-        if (any(lessThan(texel, atlasTexelMin)) || any(greaterThan(texel, atlasTexelMax))) { break; }
-
-        float surfaceDepth = sampleHeightDepthNearest(tex, texel, atlasTexelMin, atlasTexelMax, uvCurrent, maxDepth);
-        if (depthCurrent >= surfaceDepth - heightMapTraceBias) {
-            hit.hit = true;
-            hit.sideWall = false;
-            hit.edgeWall = false;
-            hit.t = tCurrent;
-            hit.uv = uvCurrent;
-            hit.depth = max(depthCurrent, surfaceDepth);
-            hit.geometricNormal = baseNormal;
-            return true;
-        }
-
-        float tTop = INF_DISTANCE;
-        if (depthRate > 1e-6 && surfaceDepth > depthCurrent) { tTop = (surfaceDepth - depthCurrent) / depthRate; }
-
-        float tU = INF_DISTANCE;
-        float tV = INF_DISTANCE;
-        bool stepU = false;
-        bool stepV = false;
-
-        if (rateUV.x > 1e-9) {
-            float boundary = (float(texel.x + 1)) / float(size.x);
-            tU = (boundary - uvCurrent.x) / rateUV.x;
-            stepU = true;
-        } else if (rateUV.x < -1e-9) {
-            float boundary = float(texel.x) / float(size.x);
-            tU = (boundary - uvCurrent.x) / rateUV.x;
-            stepU = true;
-        }
-
-        if (rateUV.y > 1e-9) {
-            float boundary = (float(texel.y + 1)) / float(size.y);
-            tV = (boundary - uvCurrent.y) / rateUV.y;
-            stepV = true;
-        } else if (rateUV.y < -1e-9) {
-            float boundary = float(texel.y) / float(size.y);
-            tV = (boundary - uvCurrent.y) / rateUV.y;
-            stepV = true;
-        }
-
-        float tAbove = INF_DISTANCE;
-        if (depthRate < -1e-6) { tAbove = -depthCurrent / depthRate; }
-
-        float tEdge = min(tU, tV);
-        if (tTop <= min(tEdge, tAbove) + heightMapTraceBias && tTop < INF_DISTANCE) {
-            tCurrent += max(tTop, 0.0);
-            hit.hit = true;
-            hit.sideWall = false;
-            hit.edgeWall = false;
-            hit.t = tCurrent;
-            hit.uv = uvCurrent + rateUV * max(tTop, 0.0);
-            hit.depth = surfaceDepth;
-            hit.geometricNormal = baseNormal;
-            return true;
-        }
-
-        if (tAbove <= tEdge + heightMapTraceBias) { break; }
-        if (tEdge == INF_DISTANCE) { break; }
-
-        float dt = max(tEdge, 0.0);
-        tCurrent += dt;
-
-        vec2 edgeUV = uvCurrent + rateUV * dt;
-        float edgeDepth = depthCurrent + depthRate * dt;
-        bool cornerStep = stepU && stepV && abs(tU - tV) <= heightMapTraceBias;
-        if (cornerStep) {
-            ivec2 texelU = texel + ivec2(rateUV.x > 0.0 ? 1 : -1, 0);
-            ivec2 texelV = texel + ivec2(0, rateUV.y > 0.0 ? 1 : -1);
-            ivec2 texelD = texel + ivec2(rateUV.x > 0.0 ? 1 : -1, rateUV.y > 0.0 ? 1 : -1);
-            bool inU = all(greaterThanEqual(texelU, atlasTexelMin)) && all(lessThanEqual(texelU, atlasTexelMax));
-            bool inV = all(greaterThanEqual(texelV, atlasTexelMin)) && all(lessThanEqual(texelV, atlasTexelMax));
-            bool inD = all(greaterThanEqual(texelD, atlasTexelMin)) && all(lessThanEqual(texelD, atlasTexelMax));
-
-            if (inU && inV && inD) {
-                float depthUCorner =
-                    sampleHeightDepthNearest(tex, texelU, atlasTexelMin, atlasTexelMax, edgeUV, maxDepth);
-                float depthVCorner =
-                    sampleHeightDepthNearest(tex, texelV, atlasTexelMin, atlasTexelMax, edgeUV, maxDepth);
-                float depthDCorner =
-                    sampleHeightDepthNearest(tex, texelD, atlasTexelMin, atlasTexelMax, edgeUV, maxDepth);
-                bool enteredWallU = enteredTexelWall(surfaceDepth, depthUCorner, edgeDepth) ||
-                                    enteredTexelWall(depthVCorner, depthDCorner, edgeDepth);
-                bool enteredWallV = enteredTexelWall(surfaceDepth, depthVCorner, edgeDepth) ||
-                                    enteredTexelWall(depthUCorner, depthDCorner, edgeDepth);
-
-                if (enteredWallU || enteredWallV) {
-                    hit.hit = true;
-                    hit.sideWall = true;
-                    hit.edgeWall = false;
-                    hit.t = tCurrent;
-                    hit.uv = edgeUV;
-                    hit.depth = edgeDepth;
-                    hit.geometricNormal = wallNormal(enteredWallU, enteredWallV, rateUV, dPdu, dPdv, baseNormal);
-                    return true;
-                }
-
-                texel = texelD;
-                uvCurrent = edgeUV;
-                depthCurrent = edgeDepth;
-                ++step;
-                continue;
-            }
-        }
-
-        bool processU = false;
-        if (tU <= tV + heightMapTraceBias) {
-            processU = tU < tV - heightMapTraceBias ? true : abs(rateUV.x) >= abs(rateUV.y);
-        }
-
-        ivec2 nextTexel = texel;
-        bool enteredSideWall = false;
-        vec3 enteredWallNormal = baseNormal;
-        bool enteredTop = false;
-
-        if (processU) {
-            nextTexel += ivec2(rateUV.x > 0.0 ? 1 : -1, 0);
-            if (any(lessThan(nextTexel, atlasTexelMin)) || any(greaterThan(nextTexel, atlasTexelMax))) {
-                vec3 edgeNormal;
-                if (isEdge(edgeDepth, surfaceDepth, minEdgeDepth, edgeUV, boundsMin, boundsMax, rateUV, dPdu, dPdv,
-                           baseNormal, edgeNormal)) {
-                    hit.hit = true;
-                    hit.sideWall = true;
-                    hit.edgeWall = true;
-                    hit.t = tCurrent;
-                    hit.uv = clamp(edgeUV, boundsMin, boundsMax);
-                    hit.depth = edgeDepth;
-                    hit.geometricNormal = edgeNormal;
-                    return true;
-                }
-                break;
-            }
-
-            float nextDepth =
-                sampleHeightDepthNearest(tex, nextTexel, atlasTexelMin, atlasTexelMax, edgeUV, maxDepth);
-            if (enteredTexelWall(surfaceDepth, nextDepth, edgeDepth)) {
-                enteredSideWall = true;
-                enteredWallNormal = wallNormal(true, false, rateUV, dPdu, dPdv, baseNormal);
-            } else if (shouldContinueTexelTop(surfaceDepth, nextDepth, edgeDepth)) {
-                enteredTop = true;
-            }
-        }
-
-        if (!processU) {
-            nextTexel = texel + ivec2(0, rateUV.y > 0.0 ? 1 : -1);
-            if (any(lessThan(nextTexel, atlasTexelMin)) || any(greaterThan(nextTexel, atlasTexelMax))) {
-                vec3 edgeNormal;
-                if (isEdge(edgeDepth, surfaceDepth, minEdgeDepth, edgeUV, boundsMin, boundsMax, rateUV, dPdu, dPdv,
-                           baseNormal, edgeNormal)) {
-                    hit.hit = true;
-                    hit.sideWall = true;
-                    hit.edgeWall = true;
-                    hit.t = tCurrent;
-                    hit.uv = clamp(edgeUV, boundsMin, boundsMax);
-                    hit.depth = edgeDepth;
-                    hit.geometricNormal = edgeNormal;
-                    return true;
-                }
-                break;
-            }
-
-            float nextDepth =
-                sampleHeightDepthNearest(tex, nextTexel, atlasTexelMin, atlasTexelMax, edgeUV, maxDepth);
-            if (enteredTexelWall(surfaceDepth, nextDepth, edgeDepth)) {
-                enteredSideWall = true;
-                enteredWallNormal = wallNormal(false, true, rateUV, dPdu, dPdv, baseNormal);
-            } else if (shouldContinueTexelTop(surfaceDepth, nextDepth, edgeDepth)) {
-                enteredTop = true;
-            }
-        }
-
-        if (enteredSideWall) {
-            hit.hit = true;
-            hit.sideWall = true;
-            hit.edgeWall = false;
-            hit.t = tCurrent;
-            hit.uv = edgeUV;
-            hit.depth = edgeDepth;
-            hit.geometricNormal = enteredWallNormal;
-            return true;
-        }
-
-        if (enteredTop) {
-            hit.hit = true;
-            hit.sideWall = false;
-            hit.edgeWall = false;
-            hit.t = tCurrent;
-            hit.uv = edgeUV;
-            hit.depth = surfaceDepth;
-            hit.geometricNormal = baseNormal;
-            return true;
-        }
-
-        texel = nextTexel;
-        uvCurrent = edgeUV;
-        depthCurrent = edgeDepth;
-        ++step;
-    }
-
-    return false;
-}
-
-bool traceBilinearHeightMapCapped(sampler2D tex,
-                                  vec2 minUV,
-                                  vec2 maxUV,
-                                  vec2 uv,
-                                  float depth,
-                                  vec3 worldDir,
-                                  vec3 dPdu,
-                                  vec3 dPdv,
-                                  vec3 baseNormal,
-                                  float maxDepth,
-                                  int maxTraceSteps,
-                                  out HeightMapHit hit) {
-    initVanillaParallaxMiss(uv, depth, baseNormal, hit);
-    if (maxTraceSteps <= 0 || maxDepth <= heightMapMinWorldDepth) { return false; }
-
-    ivec2 size = textureSize(tex, 0);
-    if (size.x <= 0 || size.y <= 0) { return false; }
-
-    vec2 boundsMin = heightMapMinUV(minUV, maxUV, size);
-    vec2 boundsMax = heightMapMaxUV(minUV, maxUV, size);
-    if (!isUvWithinHeightMap(uv, boundsMin, boundsMax)) { return false; }
-    float minEdgeDepth = edgeMinDepth(minUV, maxUV, size, maxDepth);
-
-    vec2 rateUV = directionToRateUv(worldDir, dPdu, dPdv);
-    float depthRate = dot(worldDir, -baseNormal);
-    float texelTravel = max(abs(rateUV.x) * float(size.x), abs(rateUV.y) * float(size.y));
-    float depthTravel = abs(depthRate) / max(maxDepth, heightMapMinWorldDepth) * float(max(size.x, size.y));
-    float stepWorld = 0.5 / max(max(texelTravel, depthTravel), 1e-4);
-
-    float tPrev = 0.0;
-    vec2 uvPrev = uv;
-    float depthPrev = depth;
-    float surfacePrev = sampleHeightDepth(tex, uvPrev, minUV, maxUV, 0, 1u, maxDepth);
-    float fPrev = depthPrev - surfacePrev;
-    if (fPrev >= -heightMapTraceBias) {
-        hit.hit = true;
-        hit.t = 0.0;
-        hit.uv = uvPrev;
-        hit.depth = surfacePrev;
-        hit.geometricNormal =
-            sampleNormal(tex, uvPrev, minUV, maxUV, dPdu, dPdv, baseNormal, 0, 1u, maxDepth, -worldDir);
-        return true;
-    }
-
-    int maxSteps = min(maxTraceSteps, heightMapBilinearMaxSteps);
-    for (int step = 0; step < maxSteps; ++step) {
-        float tCurr = tPrev + stepWorld;
-        vec2 uvCurr = uv + rateUV * tCurr;
-        float depthCurr = depth + depthRate * tCurr;
-        if (!isUvWithinHeightMap(uvCurr, boundsMin, boundsMax)) {
-            float tEdge = heightMapBoundaryHitT(tPrev, tCurr, uvPrev, uvCurr, boundsMin, boundsMax);
-            vec2 uvClamped = clamp(uv + rateUV * tEdge, boundsMin, boundsMax);
-            float depthEdge = depth + depthRate * tEdge;
-            vec3 edgeNormal;
-            float boundaryDepth = sampleHeightDepth(tex, uvClamped, minUV, maxUV, 0, 1u, maxDepth);
-            if (isEdge(depthEdge, boundaryDepth, minEdgeDepth, uvClamped, boundsMin, boundsMax, rateUV, dPdu, dPdv,
-                       baseNormal, edgeNormal)) {
-                hit.hit = true;
-                hit.sideWall = true;
-                hit.edgeWall = true;
-                hit.t = tEdge;
-                hit.uv = uvClamped;
-                hit.depth = depthEdge;
-                hit.geometricNormal = edgeNormal;
-                return true;
-            }
-            break;
-        }
-        if (depthCurr < -heightMapTraceBias) { break; }
-
-        float surfaceCurr = sampleHeightDepth(tex, uvCurr, minUV, maxUV, 0, 1u, maxDepth);
-        float fCurr = depthCurr - surfaceCurr;
-        if (fCurr >= -heightMapTraceBias) {
-            float lo = tPrev;
-            float hi = tCurr;
-            for (int refine = 0; refine < heightMapBilinearBinarySteps; ++refine) {
-                float mid = 0.5 * (lo + hi);
-                vec2 uvMid = uv + rateUV * mid;
-                float depthMid = depth + depthRate * mid;
-                float surfaceMid = sampleHeightDepth(tex, uvMid, minUV, maxUV, 0, 1u, maxDepth);
-                if (depthMid >= surfaceMid) {
-                    hi = mid;
-                } else {
-                    lo = mid;
-                }
-            }
-
-            float tHit = hi;
-            vec2 uvHit = uv + rateUV * tHit;
-            float depthHit = sampleHeightDepth(tex, uvHit, minUV, maxUV, 0, 1u, maxDepth);
-            hit.hit = true;
-            hit.sideWall = false;
-            hit.edgeWall = false;
-            hit.t = tHit;
-            hit.uv = uvHit;
-            hit.depth = depthHit;
-            hit.geometricNormal =
-                sampleNormal(tex, uvHit, minUV, maxUV, dPdu, dPdv, baseNormal, 0, 1u, maxDepth, -worldDir);
-            return true;
-        }
-
-        tPrev = tCurr;
-        uvPrev = uvCurr;
-        depthPrev = depthCurr;
-        fPrev = fCurr;
-    }
-
-    return false;
-}
-
-bool traceHeightMapCapped(sampler2D tex,
-                          vec2 minUV,
-                          vec2 maxUV,
-                          vec2 uv,
-                          float depth,
-                          vec3 worldDir,
-                          vec3 dPdu,
-                          vec3 dPdv,
-                          vec3 baseNormal,
-                          float maxDepth,
-                          uint samplingMode,
-                          int maxTraceSteps,
-                          out HeightMapHit hit) {
-    if (samplingMode == 0u) {
-        return traceNearestHeightMapCapped(tex, minUV, maxUV, uv, depth, worldDir, dPdu, dPdv, baseNormal, maxDepth,
-                                           maxTraceSteps, hit);
-    }
-
-    return traceBilinearHeightMapCapped(tex, minUV, maxUV, uv, depth, worldDir, dPdu, dPdv, baseNormal, maxDepth,
-                                        maxTraceSteps, hit);
-}
-
-bool traceLocalHeightIntersectionAndExit(int normalTextureID,
-                                         vec2 atlasUvMin,
-                                         vec2 atlasUvMax,
-                                         vec3 dPduWorld,
-                                         vec3 dPdvWorld,
-                                         vec3 baseGeoNormal,
-                                         float maxDepthWorld,
-                                         SampledSurface surface,
-                                         vec3 worldDir,
-                                         int maxTraceSteps,
-                                         out HeightMapHit hit,
-                                         out vec2 exitUv,
-                                         out float exitDepth,
-                                         out float exitDistance) {
     ivec2 heightMapSize = textureSize(textures[nonuniformEXT(normalTextureID)], 0);
-    if (normalTextureID < 0 || maxDepthWorld <= heightMapMinWorldDepth) { return false; }
-    if (heightMapSize.x <= 0 || heightMapSize.y <= 0) { return false; }
     vec2 traceAtlasUvMin = heightMapInnerMinUV(atlasUvMin, atlasUvMax, heightMapSize);
     vec2 traceAtlasUvMax = heightMapInnerMaxUV(atlasUvMin, atlasUvMax, heightMapSize);
     vec2 traceSurfaceUv = surface.edgeWall ? clamp(surface.uv, traceAtlasUvMin, traceAtlasUvMax) : surface.uv;
 
-    initVanillaParallaxMiss(traceSurfaceUv, surface.depth, baseGeoNormal, hit);
-    exitUv = traceSurfaceUv;
-    exitDepth = surface.depth;
-    exitDistance = 0.0;
-
     float startBias = 2.0 * heightMapTraceBias;
     vec2 rateUV = directionToRateUv(worldDir, dPduWorld, dPdvWorld);
-    float depthRate = dot(worldDir, -baseGeoNormal);
     vec2 uv = traceSurfaceUv + rateUV * startBias;
     float depth = surface.depth + depthRate * startBias;
-    if (dot(surface.geometricNormal, baseGeoNormal) > 0.5 && depthRate < 0.0) {
+    if (dot(surface.geometricNormal, baseGeoNormal) > 0.5) {
         depth = min(depth, surface.depth - startBias);
     }
 
-    bool fallbackToBilinear =
-        VPT_PBR_SAMPLING_MODE == 0u && shouldFallbackNearestSecondaryToBilinear(worldDir, baseGeoNormal);
-    bool localHit;
-    if (depthRate < -1e-6) {
-        float maxTraceDistance = max(depth / -depthRate, 0.0);
-        if (fallbackToBilinear) {
-            localHit =
-                traceBilinearHeightMap(textures[nonuniformEXT(normalTextureID)], traceAtlasUvMin, traceAtlasUvMax, uv, depth,
-                                       worldDir, dPduWorld, dPdvWorld, baseGeoNormal, maxDepthWorld,
-                                       maxTraceDistance, hit);
-        } else {
-            localHit =
-                traceHeightMap(textures[nonuniformEXT(normalTextureID)], traceAtlasUvMin, traceAtlasUvMax, uv, depth, worldDir,
-                               dPduWorld, dPdvWorld, baseGeoNormal, maxDepthWorld, maxTraceDistance,
-                               VPT_PBR_SAMPLING_MODE, hit);
-        }
-    } else if (fallbackToBilinear) {
-        localHit = traceBilinearHeightMapCapped(textures[nonuniformEXT(normalTextureID)], traceAtlasUvMin, traceAtlasUvMax, uv,
-                                                depth, worldDir, dPduWorld, dPdvWorld, baseGeoNormal, maxDepthWorld,
-                                                maxTraceSteps, hit);
-    } else {
-        localHit = traceHeightMapCapped(textures[nonuniformEXT(normalTextureID)], traceAtlasUvMin, traceAtlasUvMax, uv, depth,
-                                        worldDir, dPduWorld, dPdvWorld, baseGeoNormal, maxDepthWorld,
-                                        VPT_PBR_SAMPLING_MODE, maxTraceSteps, hit);
-    }
-
-    if (localHit) { return true; }
-
-    if (depthRate >= -1e-6) { return true; }
-
     float exitT = max(depth / -depthRate, 0.0);
     exitUv = clamp(uv + rateUV * exitT, traceAtlasUvMin, traceAtlasUvMax);
-    exitDepth = 0.0;
-    exitDistance = exitT;
-    return false;
+    // Biased starts above the tile and moving away never need a texture walk.
+    if (depth < -heightMapTraceBias) return false;
+
+    uint sampling = -depthRate <= heightMapNearestSecondaryBilinearFallbackDepthRate ? 1u : VPT_PBR_SAMPLING_MODE;
+    HeightMapHit hit;
+    return traceHeightMap(textures[nonuniformEXT(normalTextureID)], traceAtlasUvMin, traceAtlasUvMax, uv, depth,
+                          worldDir, dPduWorld, dPdvWorld, baseGeoNormal, maxDepthWorld, exitT,
+                          heightMapNearestMaxSteps, sampling, hit);
 }
 
 #endif
@@ -822,20 +399,14 @@ bool prepareSurfaceDirectLight(out PendingCelestialLight pending, SampledSurface
     vec3 shadowOriginGeomNormal = surface.geometricNormal;
 #if !VPT_SECONDARY_ONLY
     if (traceLocalHeight && sampledLightNoL > 0.0) {
-        HeightMapHit shadowSelfHit;
         vec2 exitUv;
-        float exitDepth;
-        float exitDistance;
-        if (traceLocalHeightIntersectionAndExit(normalTextureID, atlasUvMin, atlasUvMax, dPduWorld, dPdvWorld,
-                                                baseGeoNormal, maxDepthWorld, surface, sampledLightDir,
-                                                VPT_PARALLAX_SECONDARY_MAX_STEPS, shadowSelfHit, exitUv, exitDepth,
-                                                exitDistance)) {
+        if (localHeightBlocked(normalTextureID, atlasUvMin, atlasUvMax, dPduWorld, dPdvWorld,
+                               baseGeoNormal, maxDepthWorld, surface, sampledLightDir, exitUv)) {
             return false;
         }
         if (!surface.edgeWall) {
             shadowOriginPos =
-                basePlaneWorldPosAtUv(exitUv, referenceUv, referenceWorldPos, dPduWorld, dPdvWorld) -
-                baseGeoNormal * exitDepth;
+                basePlaneWorldPosAtUv(exitUv, referenceUv, referenceWorldPos, dPduWorld, dPdvWorld);
             shadowOriginGeomNormal = baseGeoNormal;
         }
     }
@@ -872,6 +443,9 @@ void main() {
         return;
     }
     uint firstDielectricSample = mainRay.pad0;
+#elif RADIANCE_COVERAGE_MODE == 0 && !VPT_SPARSE_GUIDE_READER
+    if ((mainRay.stateBits & rayPrimaryEmissionCaptureBit) != 0u)
+        mainRay.pad0 = resolveCoverageGuide(mainRay.pad0, mainRay.hitT, gl_HitTEXT);
 #endif
     uint instanceID = gl_InstanceCustomIndexEXT;
     uint geometryID = gl_GeometryIndexEXT;
@@ -990,7 +564,10 @@ void main() {
 
 
 #if !VPT_SECONDARY_ONLY
-        if (!isWaterMaterial && parallaxEnabled && bounce == 0u && textureMap.normal >= 0 && !textSurface) {
+        // The opaque relief field blocks every ray travelling into the surface. A medium
+        // crosses the actual mesh boundary and still uses its authored shading normal.
+        if (!isWaterMaterial && !isTransmissionAlphaMode(alphaMode) && parallaxEnabled && bounce == 0u &&
+            textureMap.normal >= 0 && !textSurface) {
             maxDepthWorld = heightMapMaxDepthWorld(atlasUvMin, atlasUvMax, dPduWorld, dPdvWorld);
             hasHeightMapSurface =
                 maxDepthWorld > heightMapMinWorldDepth && dot(baseViewDir, baseGeoNormal) > VPT_PARALLAX_MIN_VIEW_DOT;
@@ -1023,9 +600,9 @@ void main() {
 #if !VPT_SECONDARY_ONLY
     if (traceLocalHeight) {
         HeightMapHit tracedInitialHit;
-        if (traceHeightMapCapped(textures[nonuniformEXT(textureMap.normal)], atlasUvMin, atlasUvMax, textureUV, 0.0,
+        if (traceHeightMap(textures[nonuniformEXT(textureMap.normal)], atlasUvMin, atlasUvMax, textureUV, 0.0,
                                  gl_WorldRayDirectionEXT, dPduWorld, dPdvWorld, baseGeoNormal, maxDepthWorld,
-                                 VPT_PBR_SAMPLING_MODE, VPT_PARALLAX_PRIMARY_MAX_STEPS, tracedInitialHit)) {
+                                 INF_DISTANCE, VPT_PARALLAX_PRIMARY_MAX_STEPS, VPT_PBR_SAMPLING_MODE, tracedInitialHit)) {
             initialHit = tracedInitialHit;
         }
     }
@@ -1087,11 +664,13 @@ void main() {
             (abs(p0.pos)*baryCoords.x+abs(p1.pos)*baryCoords.y+abs(p2.pos)*baryCoords.z)),
         baseGeoNormal, gl_HitTEXT, gl_WorldRayOriginEXT, gl_WorldRayDirectionEXT)) {
         if ((mainRay.boundaryFlags & mediumOpaqueProbePending) == mediumOpaqueProbePending) {
-            dmat3 linear = dmat3(mat3(sceneCameraPose(gl_ObjectToWorldEXT, worldUBO)));
-            dvec3 a = linear * dvec3(p0.pos) + dvec3(sceneCameraPose(gl_ObjectToWorldEXT, worldUBO)[3]);
+            // Keep both planes and the submitted ray in TLAS space. Rounding
+            // through camera space can separate two coincident section faces.
+            dmat3 linear = dmat3(mat3(gl_ObjectToWorldEXT));
+            dvec3 a = linear * dvec3(p0.pos) + dvec3(gl_ObjectToWorldEXT[3]);
             dvec3 n = normalize(cross(linear * (dvec3(p1.pos) - dvec3(p0.pos)),
                                       linear * (dvec3(p2.pos) - dvec3(p0.pos))));
-            dvec3 hit = dvec3(sceneCameraPosition(gl_WorldRayOriginEXT, worldUBO)) + double(gl_HitTEXT) * dvec3(gl_WorldRayDirectionEXT);
+            dvec3 hit = dvec3(gl_WorldRayOriginEXT) + double(gl_HitTEXT) * dvec3(gl_WorldRayDirectionEXT);
             // Preserve only the small perpendicular correction in the pending payload.
             mainRay.prevScenePos = vec3(dot(a - hit, n) * n);
         }
@@ -1251,22 +830,12 @@ void main() {
         }
 
 #if !VPT_SECONDARY_ONLY
-        HeightMapHit localBounceHit;
         vec2 exitUv;
-        float exitDepth;
-        float exitDistance;
-        bool localBlocked = traceLocalHeightIntersectionAndExit(
-            textureMap.normal, atlasUvMin, atlasUvMax, dPduWorld, dPdvWorld, baseGeoNormal, maxDepthWorld,
-            currentSurface, sampleDir, VPT_PARALLAX_SECONDARY_MAX_STEPS, localBounceHit, exitUv, exitDepth,
-            exitDistance);
-        if (!localBlocked) {
+        if (!localHeightBlocked(textureMap.normal, atlasUvMin, atlasUvMax, dPduWorld, dPdvWorld,
+                                baseGeoNormal, maxDepthWorld, currentSurface, sampleDir, exitUv)) {
             vec3 exitBasePos =
-                basePlaneWorldPosAtUv(exitUv, textureUV, planeHitWorldPos, dPduWorld, dPdvWorld) -
-                baseGeoNormal * exitDepth;
-            vec3 exitGeoNormal =
-                localBounceHit.sideWall && localBounceHit.edgeWall ? localBounceHit.geometricNormal : baseGeoNormal;
-            vec3 exitNormal = dot(sampleDir, exitGeoNormal) >= 0.0 ? exitGeoNormal : -exitGeoNormal;
-            mainRay.origin = exitBasePos + exitNormal * 0.0002;
+                basePlaneWorldPosAtUv(exitUv, textureUV, planeHitWorldPos, dPduWorld, dPdvWorld);
+            mainRay.origin = exitBasePos + baseGeoNormal * 0.0002;
             mainRay.direction = sampleDir;
             continuePath = true;
             break;

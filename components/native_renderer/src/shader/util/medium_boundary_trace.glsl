@@ -100,8 +100,9 @@ bool opaqueCoplanarHit(uint flags, uint mask, vec3 origin, vec3 direction, float
     ceilT = min(maximum, interval.y);
     if (!(ceilT > floorT)) return false;
     rayQueryEXT candidate;
+    vec3 traceOrigin = sceneTracePosition(origin, worldUBO);
     rayQueryInitializeEXT(candidate, topLevelAS, (flags & ~gl_RayFlagsOpaqueEXT) | gl_RayFlagsCullNoOpaqueEXT,
-        mask,sceneTracePosition(origin, worldUBO), floorT, direction, ceilT);
+        mask, traceOrigin, floorT, direction, ceilT);
     while (rayQueryProceedEXT(candidate)) { }
     if (rayQueryGetIntersectionTypeEXT(candidate, true) != gl_RayQueryCommittedIntersectionTriangleEXT) return false;
     uint geometry = getGeometryBufferIndex(rayQueryGetIntersectionInstanceCustomIndexEXT(candidate, true),
@@ -113,11 +114,11 @@ bool opaqueCoplanarHit(uint flags, uint mask, vec3 origin, vec3 direction, float
     dvec3 a = dvec3(meshPosition(addr, first).pos);
     dvec3 b = dvec3(meshPosition(addr, second).pos);
     dvec3 c = dvec3(meshPosition(addr, third).pos);
-    mat4x3 pose = sceneCameraPose(rayQueryGetIntersectionObjectToWorldEXT(candidate, true), worldUBO);
+    mat4x3 pose = rayQueryGetIntersectionObjectToWorldEXT(candidate, true);
     dmat3 linear = dmat3(mat3(pose));
     dvec3 n = normalize(cross(linear * (b - a), linear * (c - a)));
     if (!(abs(dot(n, dvec3(sourceNormal))) > 0.99999)) return false;
-    dvec3 source = dvec3(origin) + double(distance) * dvec3(direction) + dvec3(sourceCorrection);
+    dvec3 source = dvec3(traceOrigin) + double(distance) * dvec3(direction) + dvec3(sourceCorrection);
     dvec3 target = linear * a + dvec3(pose[3]);
     // Do not expand the plane test by FP32 traversal ULPs. The ray-query interval
     // finds candidates, while the two actual planes decide if there is an air gap.

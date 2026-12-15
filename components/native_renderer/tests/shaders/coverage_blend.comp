@@ -35,5 +35,10 @@ void main() {
         direct, indirect, specular, emission);
     result.rows[id * 8u + 4u] = vec4(direct + indirect + specular + emission, 0);
     result.rows[id * 8u + 5u] = vec4(emission, 0);
-
+    uint sheet = packCoverageGuide(vec3(1.0, 0.0, 0.0), alpha);
+    vec3 background = vec3(0.0, 0.0, 1.0);
+    result.rows[id * 8u + 6u] = vec4(coverageDiffuseGuide(background, resolveCoverageGuide(sheet, 8, 10)),
+        coverageDiffuseGuide(background, resolveCoverageGuide(sheet, 8, 8)).r);
+    result.rows[id * 8u + 7u] = vec4(coverageDiffuseGuide(background, resolveCoverageGuide(sheet, 10, 8)),
+        coverageDiffuseGuide(background, sheet).b);
 }

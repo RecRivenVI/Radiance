@@ -171,8 +171,11 @@ final class OpticalQualityProbe {
             if (System.nanoTime() - warmupStart < 12_000_000_000L) return false;
         }
         boolean strafe = v.name.equals("strafe");
+        boolean turn =
+                v.name.equals("alpha-zoom") && Boolean.getBoolean("radiance.audit.coverageTurn");
         double x = v.x + (strafe ? Math.clamp(frames - 120, 0, 40) * 0.125 : 0);
         float yaw = sweep ? Math.clamp(frames - 240, 0, 32) * 0.125f : 0;
+        if (turn) yaw = Math.max(0, 16 - Math.abs(frames - 184)) * .125f;
         mc.player.setDeltaMovement(Vec3.ZERO);
         if (strafe) mc.player.setPos(x, 95, v.z);
         mc.player.setYRot(yaw);
@@ -189,9 +192,12 @@ final class OpticalQualityProbe {
             } else if (frames == 128
                     && (strafe || v.name.equals("far") || v.name.startsWith("alpha"))) {
                 capture(dir, v.name);
+            } else if (turn && (frames == 173 || frames == 204)) {
+                capture(dir, frames == 173 ? "alpha-turn" : "alpha-return");
             }
         }
         if (frames == (sweep ? 230 : 150)
+                || (turn && (frames == 181 || frames == 212))
                 || (strafe && (frames == 115 || frames == 138 || frames == 163 || frames == 220))
                 || (sweep
                         && (frames == 224
@@ -206,7 +212,7 @@ final class OpticalQualityProbe {
             EntityTakeoverProbe.screenshot(mc, name);
             SHOTS.put(name, new Pose(x, v.z, yaw));
         }
-        if (++frames < (sweep ? 370 : strafe ? 236 : 172)) return false;
+        if (++frames < (sweep ? 370 : strafe || turn ? 236 : 172)) return false;
         frames = 0;
         positioned = false;
         if (++view != VIEWS.length) return false;

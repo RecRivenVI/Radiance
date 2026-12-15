@@ -27,6 +27,22 @@ import org.junit.jupiter.api.Test;
 
 class SectionOcclusionTest {
     @Test
+    void replacingAPairInvalidatesEveryDirection() {
+        var states = Blocks.OAK_STAIRS.getStateDefinition().getPossibleStates();
+        for (var first : states) {
+            for (var second : states) {
+                assertEquals(
+                        new Block.BlockStatePairKey(first, second, Direction.EAST),
+                        lookup(first, second, Direction.EAST));
+                var down = SectionOcclusion.faceKey(first, second, Direction.DOWN);
+                if (down != null)
+                    assertEquals(new Block.BlockStatePairKey(first, second, Direction.DOWN), down);
+                lookup(first, second, Direction.DOWN);
+            }
+        }
+    }
+
+    @Test
     void faceKeysUseBothStatesAndDirectionEvenUnderCollisions() throws Exception {
         var a = Blocks.STONE.defaultBlockState();
         var b = Blocks.GLASS.defaultBlockState();

@@ -13,6 +13,7 @@ py -3.14 -X utf8 components/render_diagnostics/benchmark/world_materials.py star
 py -3.14 -X utf8 components/render_diagnostics/benchmark/world_materials.py surfaces candidate <core>
 py -3.14 -X utf8 components/render_diagnostics/benchmark/world_materials.py optical-motion candidate <core> --settings-archive <settings>
 py -3.14 -X utf8 components/render_diagnostics/benchmark/world_materials.py optical-quality glass <core> --shared-native-runtime
+py -3.14 -X utf8 components/render_diagnostics/benchmark/world_materials.py optical-quality glass-play <core> --shared-native-runtime --play-optics
 py -3.14 -X utf8 components/render_diagnostics/benchmark/world_materials.py optical-coverage film <core> --shared-native-runtime
 py -3.14 -X utf8 components/render_diagnostics/benchmark/world_materials.py optical-water pool <core> --shared-native-runtime
 py -3.14 -X utf8 components/render_diagnostics/benchmark/world_materials.py optical-city facade <core> --shared-native-runtime --city-world validations/performance-scene_replay/result/execution150/inputs/city-dense-world.zip
@@ -125,6 +126,8 @@ python -X utf8 components/render_diagnostics/benchmark/platform_integration.py s
 光学专项的采样结束后，探针等待单人服务器的区块生成和保存依赖自然完成。`serverDrainMillis` 记录采样后的等待，不计入帧率。还须核对进程正常退出，单独写出 `world-materials.json` 不算整窗通过。
 
 光学专项要求完整帧序和有限值。`optical-quality` 检查 80 帧读回和 21 张截图，反射目标区域至少 90% 有有限反射命中，横移的平行玻璃平面区域对独立 Snell 光路解的运动误差 P95 小于 0.02 输入像素。分层模式要有显式前景合成。`optical-coverage` 检查 24 帧与 3 张截图，前层覆盖率在 48%～52%，叠层后片可见率在 22%～28%，连续八帧严格交替的像素少于 25%。`optical-city` 保留同机位 13 张截图。自动判据只核对这些信号，边缘细节、残影和颗粒仍需目视。
+
+`optical-quality --play-optics` 使用相同的 80 帧和 21 张截图，显式启用视差、12 次反射、8 次折射、随机介质采样和随机半透明覆盖。近法线入射时只选中反射分支的样本应写入有限反射距离，比例与夹具材质的 `11/255` 相差须小于 0.5 个百分点。横移仍按 0.02 输入像素检查，薄片按上述随机覆盖规则检查。这条路线与分层对照分别验收。
 
 `optical-water` 需通过 20 个介质视角并核实水下相机。取 `water-exit-tir.png` 下部透过水体侧面看到的天空，范围为 x ∈ [580, 1980)、y ∈ [1000, 1188)。对 RGB8 三通道均值逐行求相邻像素差的标准差，行间中位数须小于 2，区域均值须大于 10 且小于 220。该判据只适用于上述固定视角、配置和分辨率，不用于其他材质或动态水波区域。
 
@@ -348,11 +351,13 @@ Native 的 `mcvr.display-profile` 检查格式、能力和峰值选择；`mcvr.d
 
 ```powershell
 py -3.14 -X utf8 components/render_diagnostics/benchmark/world_materials.py media candidate <core> --settings-archive <设置归档>
+py -3.14 -X utf8 components/render_diagnostics/benchmark/world_materials.py contact-faces local <core> --settings-archive <设置归档>
+py -3.14 -X utf8 components/render_diagnostics/benchmark/world_materials.py contact-faces across <core> --settings-archive <设置归档> --contact-across-section
 ```
 
 默认管线须正常完成全部视角，真实水下／玻璃内相机位置与流体顶面、接触侧面检查均通过。Native GPU 契约另检查水→空气折射率、全反射、初始介质到不透明物的吸收、微表面样本的几何半球，以及相接替换和真正嵌套的区别。旧基线可显式设置探针 JVM 属性 `radiance.audit.expectPhysicalFluidNormals=false` 以记录既知生产缺陷并完成对照；其正常退出不代表物理检查通过。截图、自动检查、性能对照与玩家目视验收分别判定。
 
-`contact-faces` 依次拍摄露出、透明玻璃贴合、有色玻璃留缝及有色玻璃贴合的半砖，记录源面是否确实存在。设置探针 JVM 属性 `radiance.audit.contactAcrossSection=true`，将同一夹具移到区段分界处。两组分别核对实际区段关系和截图左右取样区。每个区域应至少有 95% 的样本显示绿色半砖，橙色后墙不能穿过它。留缝控制继续使用独立的透射边界。
+`contact-faces` 在同区段及跨区段各拍六张图。前四张依次覆盖露出、透明玻璃贴合、有色玻璃留缝及有色玻璃贴合，后两张从偏离半格的位置复查贴合。核对实际区段关系、源面存在性与截图左右取样区。每个区域至少 95% 的样本须显示绿色半砖。染色视角还要求绿色对比度 `(G-R)/(G+R) > 0.10`，上方橙墙对照区误判为半砖的比例不得超过 5%。
 
 接触减负的 `media` 夹具另加入独立悬空动态玻璃、单模型内部异种介质、动态接近／分离、真实空气缝、跨区段接触和玻璃板与水的局部重合，共 20 个视角。动态模型使用实际持久实例与空间接口。CPU 契约检查稳定父空间关系复用、异步结果版本、移除与槽位再用；GPU 契约执行生产过滤函数和真实介质 AS。实际包的 SPIR-V 另核对三条通用命中路径不含接触 ray query。正常退出及截图不代替动态接触的连续目视验收。
 

@@ -97,9 +97,11 @@ struct ChunkSceneMetadata {
         groups.reserve(size_t(count) + blasPartitions.size());
         appearances.resize(count);
         const auto fallbackGroup = hitgroups::intern("default");
+        uint32_t covered = 0;
         for (const auto &part : blasPartitions) {
-            if (part.geometryCount == 0u || uint64_t(part.firstGeometry) + part.geometryCount > count)
+            if (part.firstGeometry != covered || part.geometryCount == 0u || part.geometryCount > count - covered)
                 throw std::invalid_argument("Invalid chunk BLAS partition range");
+            covered += part.geometryCount;
             const uint32_t groupOffset = uint32_t(groups.size());
             groups.push_back(hitgroups::shadow);
             const auto sliceFlags = materialFlags.subspan(part.firstGeometry, part.geometryCount);
@@ -119,6 +121,7 @@ struct ChunkSceneMetadata {
                 appearances[i] = appearance;
             }
         }
+        if (covered != count) throw std::invalid_argument("Incomplete chunk BLAS partition coverage");
     }
 
     void append(bool customTransform,

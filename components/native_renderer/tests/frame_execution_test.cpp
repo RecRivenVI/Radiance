@@ -8,6 +8,12 @@
 #include <latch>
 #include <stdexcept>
 #include <string_view>
+#ifdef _WIN32
+#    ifndef NOMINMAX
+#        define NOMINMAX
+#    endif
+#    include <windows.h>
+#endif
 
 static void require(bool value) {
     if (!value) throw std::runtime_error("Native frame execution contract failed");
@@ -47,9 +53,16 @@ int main() {
     static const McvrProfileSink sink{MCVR_PROFILE_ABI, sizeof(McvrProfileSink), observe};
     require(mcvr::profile::install(&sink));
     mcvr::profile::beginFrame(17, MCVR_PROFILE_TIMING);
+#ifdef _WIN32
+    const int originalPriority = GetThreadPriority(GetCurrentThread());
+    require(SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL));
+#endif
     execution.dispatch(&currentSlot, [&] {
         recording.count_down();
         complete.wait();
+#ifdef _WIN32
+        require(GetThreadPriority(GetCurrentThread()) == THREAD_PRIORITY_ABOVE_NORMAL);
+#endif
         require(std::this_thread::get_id() != owner);
         require(execution.workerRecordingSlot() == &currentSlot);
         execution.checkAccess("submitted frame", &currentSlot);
@@ -59,6 +72,9 @@ int main() {
         require(false);
         return 42;
     });
+#ifdef _WIN32
+    require(SetThreadPriority(GetCurrentThread(), originalPriority));
+#endif
     recording.wait();
     require(execution.workerRecordingSlot() == nullptr);
     execution.setProducerRecordingSlot(&otherSlot);

@@ -12,6 +12,41 @@ from takeover_snapshot import is_source_input
 
 
 class CompletionTests(unittest.TestCase):
+    def test_recycle_counts_utf16_units_and_terminator(self):
+        experiment._check_bin_path('x' * 259)
+        with self.assertRaisesRegex(RuntimeError, 'too long'):
+            experiment._check_bin_path('x' * 258 + '\U0001f680')
+
+    @patch.object(experiment.subprocess, 'run')
+    def test_recycle_preflights_the_whole_owned_tree(self, shell):
+        with tempfile.TemporaryDirectory() as directory:
+            validation = Path(directory).resolve()
+            client = validation / 'instance' / experiment.TARGET / 'one'
+            child = client / 'save'
+            child.mkdir(parents=True)
+            with self.assertRaisesRegex(RuntimeError, 'owned instance boundary'):
+                experiment.recycle(client, validation)
+            (client / '.radiance-takeover-stages').touch()
+            with self.assertRaisesRegex(RuntimeError, 'owned instance boundary'):
+                experiment.recycle(client, validation / 'other')
+            with self.assertRaisesRegex(RuntimeError, 'owned instance boundary'):
+                experiment.recycle(client, validation, marker='../one/.radiance-takeover-stages')
+            evidence = child / 'frame.png'
+            evidence.write_bytes(b'original')
+            check = experiment._check_bin_path
+
+            def simulate_long_name(name):
+                check('x' * 260 if Path(name) == evidence else name)
+
+            with patch.object(experiment, '_check_bin_path', side_effect=simulate_long_name):
+                with self.assertRaisesRegex(RuntimeError, 'too long'):
+                    experiment.recycle(client, validation)
+            shell.assert_not_called()
+            self.assertEqual(evidence.read_bytes(), b'original')
+            experiment.recycle(client, validation)
+            self.assertIn('SendToRecycleBin', shell.call_args.args[0][-1])
+            shell.assert_called_once()
+
     def test_storage_includes_sibling_extra_but_not_its_git_directory(self):
         with tempfile.TemporaryDirectory() as directory:
             core = Path(directory)/'Radiance'

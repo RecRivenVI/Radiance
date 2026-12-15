@@ -470,6 +470,11 @@ int main(int argc, char **argv) {
                     !near(r[5].y, 0) || !near(r[5].z, a))
                     throw std::runtime_error("Coverage HDR/order/source-discard/opaque/tail mismatch case=" +
                                              std::to_string(i));
+                const float clear = 1.0f - std::round(a * 127.0f) / 127.0f;
+                const float rear = clear * clear * clear;
+                if (!near(r[6].x, 1 - rear) || !near(r[6].y, 0) || !near(r[6].z, rear) || !near(r[6].w, 1 - rear) ||
+                    !near(r[7].x, 0) || !near(r[7].y, 0) || !near(r[7].z, 1) || !near(r[7].w, 1))
+                    throw std::runtime_error("Stochastic coverage guide visibility or tint mismatch");
                 continue;
             }
             if (layers) {

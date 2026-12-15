@@ -1,0 +1,44 @@
+{
+  "city": [
+    {"name": "skyline", "action": "HOLD", "seconds": 12, "start": [-150, 275, 210, -90, 20, 70]},
+    {"name": "look-around", "action": "TURN", "seconds": 12, "start": [-150, 275, 210, -90, 20, 70], "look": [55, 36, 70]},
+    {"name": "curtain", "action": "HOLD", "seconds": 10, "start": [-52.5, 115, 235.5, 237, 0, 70]},
+    {"name": "curtain-close", "action": "HOLD", "seconds": 10, "start": [-52.5, 115, 235.5, 237, 0, 30]},
+    {"name": "flyover", "action": "FLIGHT", "seconds": 30, "start": [-150, 275, 210, -90, 20, 70], "look": [-55, 30, 70]}
+  ],
+  "remix": [
+    {"name": "castle", "action": "HOLD", "seconds": 12, "start": [371.5, 245, 236.5, 90, 30, 70]},
+    {"name": "turrets", "action": "TURN", "seconds": 12, "start": [371.5, 245, 236.5, 90, 30, 70], "look": [212, 12, 70]},
+    {"name": "castle-flight", "action": "FLIGHT", "seconds": 30, "start": [371.5, 245, 236.5, 90, 30, 70], "look": [140, 10, 70]}
+  ],
+  "arena": [
+    {"name": "sprint-jump", "action": "RUN", "seconds": 10, "start": [64.5, 300, 32, 0, 6, 70]},
+    {"name": "breezes", "action": "WIND", "seconds": 10, "start": [64.5, 300.1, 49, 0, 6, 70]},
+    {"name": "breezes-close", "action": "WIND", "seconds": 10, "start": [64.5, 300.1, 49, 0, 6, 30]},
+    {"name": "melee", "action": "BRAWL", "seconds": 20, "start": [64.5, 305, 44, 0, 20, 70]},
+    {"name": "arcade", "action": "BUILD", "seconds": 15, "start": [64.5, 307, 35, 0, 20, 70], "look": [0, 12, 70]}
+  ],
+  "parallax": [
+    {"name": "facade-on", "action": "RELIEF", "seconds": 10, "start": [64.5, 300.5, 49.5, -50, 0, 60], "parallax": true},
+    {"name": "glass-on", "action": "HOLD", "seconds": 10, "start": [-52.5, 115, 235.5, 237, 0, 30], "parallax": true},
+    {"name": "skyline-on", "action": "HOLD", "seconds": 10, "start": [-150, 275, 210, -90, 20, 70], "parallax": true},
+    {"name": "facade-off", "action": "RELIEF", "seconds": 10, "start": [64.5, 300.5, 49.5, -50, 0, 60], "parallax": false},
+    {"name": "glass-off", "action": "HOLD", "seconds": 10, "start": [-52.5, 115, 235.5, 237, 0, 30], "parallax": false},
+    {"name": "skyline-off", "action": "HOLD", "seconds": 10, "start": [-150, 275, 210, -90, 20, 70], "parallax": false},
+    {"name": "facade-restored", "action": "RELIEF", "seconds": 10, "start": [64.5, 300.5, 49.5, -50, 0, 60], "parallax": true},
+    {"name": "glass-restored", "action": "HOLD", "seconds": 10, "start": [-52.5, 115, 235.5, 237, 0, 30], "parallax": true},
+    {"name": "skyline-restored", "action": "HOLD", "seconds": 10, "start": [-150, 275, 210, -90, 20, 70], "parallax": true}
+  ],
+  "packs": [
+    {"name": "spbr", "action": "HOLD", "seconds": 10, "start": [-52.5, 115, 235.5, 237, 0, 70]},
+    {"name": "rtx-remix", "action": "SWITCH_PACK", "seconds": 10, "start": [-52.5, 115, 235.5, 237, 0, 70]},
+    {"name": "restored", "action": "RESTORE_PACK", "seconds": 10, "start": [-52.5, 115, 235.5, 237, 0, 70]}
+  ],
+  "sunrise": [
+    {"name": "sunrise", "action": "HOLD", "hover": true, "seconds": 10, "start": [-87.695084477, 185.299533876, 273.952579642, -121.21503, 10.64937, 70]},
+    {"name": "return", "action": "TURN", "hover": true, "seconds": 8, "start": [-87.695084477, 185.299533876, 273.952579642, -121.21503, 10.64937, 70], "look": [-31, -16, 70]},
+    {"name": "street", "action": "HOLD", "seconds": 10, "start": [-75.3855124, 145.29858419, 226.01375495, 61, 2, 70]},
+    {"name": "street-close", "action": "HOLD", "seconds": 10, "start": [-75.3855124, 145.29858419, 226.01375495, 61, 2, 30]},
+    {"name": "inside-glass", "action": "HOLD", "seconds": 10, "start": [-80.910825215, 145.128487053, 229.227707171, -34.215042, -38.006172, 70]}
+  ]
+}

@@ -15,13 +15,13 @@ inline glm::dvec3 sectionReferenceOrigin(glm::dvec3 camera) {
 // instanceCustomIndex; vacant resident slots never require dummy TLAS geometry.
 struct PartitionedSceneLayout {
     uint32_t staticGeometries = 0, staticInstances = 0;
+    static uint32_t capacity(uint32_t count) {
+        if (count >= (1u << 23u)) throw std::length_error("Static scene capacity exhausted");
+        return count ? std::bit_ceil(std::max(4096u, count)) : 0;
+    }
     void reserve(uint32_t geometries, uint32_t instances) {
-        const auto grow = [](uint32_t &capacity, uint32_t count) {
-            if (count >= (1u << 23u)) throw std::length_error("Static scene capacity exhausted");
-            if (count > capacity) capacity = std::bit_ceil(std::max(4096u, count));
-        };
-        grow(staticGeometries, geometries);
-        grow(staticInstances, instances);
+        if (geometries > staticGeometries) staticGeometries = capacity(geometries);
+        if (instances > staticInstances) staticInstances = capacity(instances);
     }
     uint32_t geometry(uint32_t old, uint32_t staticFirst, uint32_t staticCount) const {
         if (old >= staticFirst && old - staticFirst < staticCount) return old - staticFirst;

@@ -9,6 +9,8 @@ import net.minecraft.client.gui.screens.TitleScreen;
 /** Opt-in copied-world comparison; camera and graphics come from the prepared fixture. */
 public final class CityFrameComparisonProbe {
     private static final boolean ENABLED = Boolean.getBoolean("radiance.audit.cityComparison");
+    private static final boolean PLAYTHROUGH =
+            "playthrough".equals(System.getProperty("radiance.audit.cityProfilePlan"));
     private static final org.slf4j.Logger LOG = com.mojang.logging.LogUtils.getLogger();
     private static long entered, quietSince, nextPoll, deadline;
     private static long viewportDeadline;
@@ -36,7 +38,7 @@ public final class CityFrameComparisonProbe {
 
     static ProfileMode[] captureModes(String plan) {
         return switch (plan) {
-            case "functional" -> new ProfileMode[0];
+            case "functional", "playthrough" -> new ProfileMode[0];
             case "standard" -> new ProfileMode[] {ProfileMode.TIMED};
             case "throughput" -> new ProfileMode[] {ProfileMode.FRAME_ONLY};
             case "takeover" -> new ProfileMode[] {ProfileMode.FRAME_ONLY, ProfileMode.TIMED};
@@ -136,7 +138,7 @@ public final class CityFrameComparisonProbe {
                 MaterialStateBatchProbe.verify("world-ready");
                 step = 2;
                 entered = now;
-                mc.setScreen(new ChatScreen(""));
+                if (!PLAYTHROUGH) mc.setScreen(new ChatScreen(""));
                 LOG.info(
                         "CITY_COMPARISON world-ready x={} y={} z={} yaw={} pitch={}",
                         mc.player.getX(),
@@ -149,6 +151,15 @@ public final class CityFrameComparisonProbe {
                         System.getProperty("radiance.internal.bakedSource", "absent"),
                         System.getProperty("radiance.internal.paintingSource", "absent"),
                         System.getProperty("radiance.internal.partSource", "absent"));
+            }
+            if (PLAYTHROUGH && step == 2) {
+                if (PlaythroughProbe.poll(mc, now)) {
+                    step = 5;
+                    writeSourceObservations();
+                    LOG.info("PLAYTHROUGH normal-stop");
+                    mc.stop();
+                }
+                return;
             }
             if (step == 2 && now >= nextPoll) {
                 nextPoll = now + 1_000_000_000L;

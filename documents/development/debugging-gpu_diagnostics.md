@@ -75,7 +75,11 @@ domain 6 的 `chunk.enqueue-to-publish` 是 Native 入队到成功发布的生�
 
 城市性能、材质验证和独立重放的启动器内置后台内存水位检查线程，避免测试过程耗尽系统内存。用户于2026-12-06批准长期守卫策略：提交余量硬下限32 GiB、物理余量硬下限20 GiB，启动预检建议提交余量至少42 GiB。数值定义在memory_guard.py，现役入口从该策略取值，不沿用历史实验的50 GiB覆盖。检查线程每250 ms读取水位；触及硬线即结束本次测试。低于40 GiB后，若约一秒内持续以至少3 GiB/s下降且预计三秒内越线，也提前结束。内存读数超过1.25秒未更新时按检查失效处理。结束操作仅针对启动时记录的测试子进程句柄，不按进程名泛查；automaticRetry=false及deviceLost即停不变。
 
-`SYSTEM_MEMORY_STOP.json` 保留停止原因和最近约八秒的读数。GPU、WDDM、日志采样与保护分开。`memory.jsonl` 记录系统提交、物理内存、内核池与测试进程私有内存。低余量时在本地日志中补充记录占用最高的前 12 项进程内存概览，用于区分外部内存占用。`wddm.jsonl` 分别记录专用与共享 GPU 内存。采样缺失或增长无法归属时保留未知；SDK 文件预算不代表 SDK 或驱动的运行内存预算。
+`world_materials.py` 和[游玩回放](../../validations/performance-vanilla/validation.md#可重复的游玩路线)在准备隔离实例前和创建进程前各检查一次。一般材质窗要求可用提交至少 42 GiB。回放、光学采集及带外部设置的重型窗口默认按 17 GiB 预留，即至少 49 GiB。资源包往返切换曾消耗约 19 GiB 可用提交，预留 22 GiB，要求至少 54 GiB。重型窗口若通过 Java 环境变量显式开启 ZGC，按 30 GiB 预留，即至少 62 GiB。城堡快飞使用 16 GiB 堆上限和 ZGC 时，整机可用提交实测曾下降约 27 GiB。
+
+所有窗口的物理余量都须大于 20 GiB。`client-headroom.json` 记录启动前读数。预留不足时不启动客户端，不自动重试，不改变运行中守卫的硬下限。
+
+`SYSTEM_MEMORY_STOP.json` 保留停止原因和最近约八秒的读数。GPU、WDDM、日志采样与保护分开。`memory.jsonl` 记录系统提交、物理内存、内核池与测试进程私有内存。若启动器只有一个直接子 JVM，额外记录该 JVM 的观测 PID。保护线程仍持有原启动进程句柄。提交或物理余量首次低于 44 和 36 GiB 时分别保留一次其他进程私有内存前 12 项概览。`wddm.jsonl` 分别记录专用与共享 GPU 内存。采样缺失或增长无法归属时保留未知，SDK 文件预算不代表 SDK 或驱动的运行内存预算。
 
 定向客户端的 `diagnostics` 参数选择 `basic`、`resource` 或 `source`。基础档使用 CPU 故障记录，不加载本地 Aftermath；资源档复用 `MCVR_AFTERMATH_RESOURCE_ONLY`，额外保留实际 SPIR-V 与 SDK 哈希；源码档才启用源码级 shader 信息。正式计时使用同一诊断档位。
 

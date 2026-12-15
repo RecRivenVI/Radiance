@@ -44,6 +44,7 @@ def other_games(pid):
 def monitor(case, stop, own_pid, jcmd=None):
     reader = None
     try:
+        own_pid = memory_diagnostics.client_pid(own_pid, stop)
         reader = gpu_monitor.Reader()
         last_phase = None
         phase_visits = {}
@@ -55,7 +56,8 @@ def monitor(case, stop, own_pid, jcmd=None):
                 if time.monotonic() >= next_games:
                     games = other_games(own_pid)
                     next_games = time.monotonic() + 5
-                stream.write(json.dumps(dict(time=memory_diagnostics.timestamp(), gpu=reader.sample(),
+                stream.write(json.dumps(dict(time=memory_diagnostics.timestamp(), gpu=reader.sample(), observedPid=own_pid,
+                                            cpuTimes=memory_diagnostics.cpu_times(),
                                             otherGames=games, processMemory=process_memory(),
                                             systemMemory=memory_diagnostics.system_memory())) + '\n')
                 stream.flush()
@@ -92,7 +94,7 @@ def validate_sources(source, allow_unobserved=False):
     return missing
 
 
-def analyze(case, width, height, distance, allow_empty=False, movement=False):
+def analyze(case, width, height, distance, allow_empty=False, movement=False, by_scene=False):
     windows = {}
     noise = [json.loads(line) for line in (case / 'noise.jsonl').read_text().splitlines()]
     base_gpu, allocations = [], []
@@ -109,7 +111,7 @@ def analyze(case, width, height, distance, allow_empty=False, movement=False):
     if not directories and not allow_empty:
         raise RuntimeError('No requested profiling windows were produced')
     for directory in directories:
-        data = profile_quality.analyze(directory)
+        data = profile_quality.analyze(directory, slow_count=10 if by_scene else 0)
         meta = dict(line.split('=', 1) for line in (directory / 'METADATA.txt').read_text().splitlines() if '=' in line)
         with (directory / 'frames.csv').open() as stream:
             frames = list(csv.DictReader(stream))
@@ -147,11 +149,18 @@ def analyze(case, width, height, distance, allow_empty=False, movement=False):
                         scope='Existing main-queue timestamp pair, also active in FRAME_ONLY; completion-time buckets wholly inside wall window. Not per-frame token pairing or busy hardware counters.'),
                     cpuActiveMs=profile_quality.distribution([int(r['render_thread_cpu_ns']) / 1e6 for r in frames]),
                     seconds=seconds, noise=dict(samples=len(observed),
+                        wholeCpuPercent=profile_quality.distribution(memory_diagnostics.busy_percent(observed)),
+                        minAvailableCommitGiB=min((r['systemMemory']['availableCommit'] / 2**30
+                                                  for r in observed if r.get('systemMemory')), default=None),
+                        minAvailablePhysicalGiB=min((r['systemMemory']['availablePhysical'] / 2**30
+                                                    for r in observed if r.get('systemMemory')), default=None),
                         wholeGpuPercent=profile_quality.distribution([r['gpu'][2] for r in observed]),
                         wholeGpuMemoryMiB=profile_quality.distribution([r['gpu'][0] for r in observed]),
                         otherGames=list({(g['pid'], g['project']): g for r in observed for g in r['otherGames']}.values()),
                         scope='Whole-card NVML; process list does not prove each process GPU share'))
-        key = meta['profile-mode']
+        key = meta['scene'] if by_scene else meta['profile-mode']
+        if by_scene and key in windows:
+            raise RuntimeError('Duplicate playthrough scene: ' + key)
         if key in windows:
             key += '#' + str(1 + sum(k.split('#')[0] == key for k in windows))
         windows[key] = data
@@ -190,8 +199,17 @@ def run(label, plan='vanilla', product=None, group=None, seconds=30, frozen_prob
         loading_interactions=False, workspace_limit_gib=WORKSPACE_HARD_LIMIT_GIB, extra_product=None, input_names=(), movement=False,
         lifecycle=False, allocation_census=False, controller_only=False, aftermath=True,
         diagnostics=None, temporary_storage_waiver=False, shared_native_runtime=False,
-        pipeline_override=None):
+        pipeline_override=None, playthrough=None, profile_mode='TIMED', system_java=False):
     global PRODUCT
+    if (plan == 'playthrough') != (playthrough is not None):
+        raise ValueError('A playthrough requires its own plan and clip list')
+    if system_java and playthrough is None:
+        raise ValueError('System Java is only supported for playthroughs')
+    if playthrough is not None:
+        from playthrough import validate_clips
+        validate_clips(playthrough)
+        if settings is None or profile_mode not in ('TIMED', 'FRAME_ONLY') or lifecycle or controller_only or movement:
+            raise ValueError('Playthrough controls the camera and requires frozen settings and a supported mode')
     if pipeline_override is not None and (settings is None or not isinstance(pipeline_override, bytes)):
         raise ValueError('The pipeline override must be bytes for a frozen settings archive')
     if product is not None:
@@ -204,6 +222,15 @@ def run(label, plan='vanilla', product=None, group=None, seconds=30, frozen_prob
     assert_stopped()
     if (RESULT / 'STOP.json').exists() or CLIENT.exists():
         raise RuntimeError('Previous retained failure/client requires analysis; no automatic retry')
+    if playthrough is not None:
+        switching_packs = any(clip['action'] == 'SWITCH_PACK' for clip in playthrough)
+        memory_diagnostics.client_headroom(large_scene=True, switching_packs=switching_packs)
+    if system_java:
+        java = shutil.which('java.exe')
+        if not java:
+            raise RuntimeError('System Java not found on PATH')
+    else:
+        java = next((Path.home() / '.gradle/jdks').glob('eclipse_adoptium-21*/bin/java.exe'))
     # Account the actual packaged payload and fixed fixture, not a second full
     # client distribution: libraries/classpath are already shared read-only.
     runtime_id, runtime_links = None, {}
@@ -308,7 +335,6 @@ def run(label, plan='vanilla', product=None, group=None, seconds=30, frozen_prob
     if any('/classes/java/main' in p.replace('\\', '/') or '/classes/java/probe' in p.replace('\\', '/') for p in cp):
         raise RuntimeError('Development classes would replace frozen products')
     (case / 'classpath.args').write_text('-cp\n"' + os.pathsep.join(cp).replace('\\', '\\\\').replace('"', '\\"') + '"\n')
-    java = next((Path.home() / '.gradle/jdks').glob('eclipse_adoptium-21*/bin/java.exe'))
     moddev = ROOT / f'versions/{TARGET}/build/moddev'
     agent = ROOT / 'components/render_diagnostics/build/benchmark-support/radiance-benchmark-agent.jar'
     aftermath_library = ROOT / 'components/render_diagnostics/build/native/aftermath/RelWithDebInfo/radiance-aftermath-agent.dll'
@@ -342,17 +368,36 @@ def run(label, plan='vanilla', product=None, group=None, seconds=30, frozen_prob
         flags['profileMaxFrames'] = '60000'
     flags['nativeAllocations'] = str(allocation_census).lower()
     flags['controllerOnly'] = str(controller_only).lower()
+    if playthrough is not None:
+        from playthrough import session_arguments
+        args.insert(1, '-Xlog:gc,safepoint=info:file=pg-pauses.log:timemillis,uptime,level,tags:filecount=0')
+        session_arguments(moddev / 'packagedClientRunProgramArgs.txt', case / 'session.args', width, height)
+        env['RADIANCE_VALIDATION_BALANCED_EXTENT'] = '1'
+        env.setdefault('RADIANCE_SER_MODE', 'auto')
+        env.setdefault('RADIANCE_NATIVE_FRAME_WORKER', '1')
+        write(case / 'playthrough.json', playthrough)
+        flags.update(defaultProfileMode=profile_mode, capture='false', profileCompressedTimings='true',
+                     profileCompressedCounters='true')
     if settings is not None:
         flags['expectedRenderingConfig'] = str(case/'expected-rendering.json')
         flags['cityScreenshot'] = 'true'
     args += [f'-Dradiance.audit.{key}={value}' for key, value in flags.items()]
     args += ['-Dradiance.audit.benchmark.version=1.21.1-neoforge', f'-Dvalidation.result={case}',
              f'@{case / "classpath.args"}', f'@{moddev / "packagedClientRunVmArgs.txt"}', f'-Xmx{memory_max}',
-             *([f'-Xms{memory_min}'] if memory_min else []),
-             f'@{moddev / "packagedClientRunProgramArgs.txt"}', '--username', 'RecRivenVI',
-             '--width', str(width), '--height', str(height)]
+             *([f'-Xms{memory_min}'] if memory_min else [])]
+    args += ([f'@{case / "session.args"}'] if playthrough is not None else
+             [f'@{moddev / "packagedClientRunProgramArgs.txt"}', '--username', 'RecRivenVI',
+              '--width', str(width), '--height', str(height)])
     env.pop('MOD_CLASSES', None)
-    write(case / 'launch.json', dict(args=args, frozenProduct=str(PRODUCT.relative_to(ROOT)),product=product_sha,group=group,
+    play = {}
+    if playthrough is not None:
+        play = dict(fixtureSha256=digest(fixture), profileMode=profile_mode,
+                    vmOptions={k: hashlib.sha256(env.get(k, '').encode()).hexdigest() for k in
+                               ('JAVA_TOOL_OPTIONS', '_JAVA_OPTIONS', 'JDK_JAVA_OPTIONS')},
+                    playFlags={k: env.get(k) for k in ('RADIANCE_FRAME_RECORDING_SLOTS', 'RADIANCE_SHARC_AUDIT',
+                               'MCVR_SHARC_AUDIT', 'RADIANCE_A_GPU_TIMELINE', 'RADIANCE_FRAME_SLOT_DIAGNOSTICS',
+                               'RADIANCE_CHUNK_CENSUS', 'VK_INSTANCE_LAYERS', 'VK_LOADER_LAYERS_ENABLE')})
+    write(case / 'launch.json', dict(**play, args=args, frozenProduct=str(PRODUCT.relative_to(ROOT)),product=product_sha,group=group,
           probe=digest(probe), fixture=str(fixture.relative_to(ROOT)), distance=distance,
           width=width, height=height, storage=occupancy, normalPriority=True, affinity='unchanged',
           memoryMax=memory_max,memoryMin=memory_min, sourceInputs=source_inputs, movement=movement,
@@ -368,6 +413,9 @@ def run(label, plan='vanilla', product=None, group=None, seconds=30, frozen_prob
     observers = []
     process = None
     try:
+        if playthrough is not None:
+            write(case / 'client-headroom.json',
+                  memory_diagnostics.client_headroom(large_scene=True, switching_packs=switching_packs))
         with (case / 'console.log').open('x', encoding='utf8') as console, guarded_process(
                 case, args, cwd=CLIENT, env=env, stdout=console, stderr=subprocess.STDOUT) as process:
             write(case / 'process.json', dict(pid=process.pid, started=time.time()))
@@ -397,7 +445,8 @@ def run(label, plan='vanilla', product=None, group=None, seconds=30, frozen_prob
         if lost and not (case / 'DEVICE_LOST.json').exists():
             write(case / 'DEVICE_LOST.json', dict(case=str(case), deviceLost=True, automaticRetry=False))
         completed = ('MINIMAL_CITY normal-stop' if controller_only else 'CITY_LIFECYCLE normal-stop' if lifecycle else
-                     'LOADING_CHAIN normal-stop' if plan == 'loading' else 'CITY_COMPARISON reload-complete normal-stop')
+                     'LOADING_CHAIN normal-stop' if plan == 'loading' else
+                     'PLAYTHROUGH normal-stop' if playthrough is not None else 'CITY_COMPARISON reload-complete normal-stop')
         if process.returncode or lost or not verified or completed not in log or 'All dimensions are saved' not in log or any(
                 token in log for token in ('CITY_COMPARISON FAIL', 'LOADING_CHAIN FAIL', 'CITY_LIFECYCLE FAIL', 'MINIMAL_CITY FAIL', 'MCVR fatal')):
             raise RuntimeError('Client failed; preserve evidence and stop group')
@@ -421,6 +470,15 @@ def run(label, plan='vanilla', product=None, group=None, seconds=30, frozen_prob
             if loading_interactions:
                 import chunk_interactions
                 chunk_interactions.report(case)
+        elif playthrough is not None:
+            from playthrough import pause_report, render_path, verify_run
+            modules = json.loads((case / 'effective-play-start.json').read_text(encoding='utf8'))['modules']
+            write(case / 'render-path.json', render_path(log, modules, width, height))
+            windows = analyze(case, width, height, distance, movement=True, by_scene=True)
+            write(case / 'playthrough-report.json', verify_run(case, playthrough, profile_mode, windows))
+            pause_log = case / 'pg-pauses.log'
+            shutil.copy2(CLIENT / pause_log.name, pause_log)
+            write(case / 'playthrough-pauses.json', pause_report(pause_log.read_text(encoding='utf8'), windows))
         else:
             windows = analyze(case, width, height, distance, allow_empty=plan=='functional', movement=movement)
         # Functional-only reloads have no profiling window/checkpoint and are

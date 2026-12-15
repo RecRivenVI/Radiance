@@ -583,9 +583,12 @@ vk::TLASBuilder::TLASInstanceBuilder::defineInstance(VkTransformMatrixKHR transf
     return *this;
 }
 
-std::shared_ptr<vk::TLASBuilder> vk::TLASBuilder::TLASInstanceBuilder::endInstanceBuilder(
-    std::shared_ptr<Device> device, std::shared_ptr<VMA> vma, VkBufferUsageFlags usage, bool reuseStorage) {
-    const size_t bytes = sizeof(VkAccelerationStructureInstanceKHR) * instances.size();
+bool vk::TLASBuilder::TLASInstanceBuilder::reserveInput(std::shared_ptr<Device> device,
+                                                        std::shared_ptr<VMA> vma,
+                                                        size_t count,
+                                                        VkBufferUsageFlags usage,
+                                                        bool reuseStorage) {
+    const size_t bytes = sizeof(VkAccelerationStructureInstanceKHR) * count;
     const VkBufferUsageFlags fullUsage = VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
                                          VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | usage;
     if (!reuseStorage || !instanceBuffer || (instanceBuffer->usageFlags() & fullUsage) != fullUsage ||
@@ -593,7 +596,15 @@ std::shared_ptr<vk::TLASBuilder> vk::TLASBuilder::TLASInstanceBuilder::endInstan
         const size_t allocBytes = reuseStorage ? std::bit_ceil(std::max<size_t>(bytes, 4096)) : bytes;
         instanceBuffer = DeviceLocalBuffer::create(vma, device, false, allocBytes, fullUsage, 0,
                                                    VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 16);
+        return false;
     }
+    return true;
+}
+
+std::shared_ptr<vk::TLASBuilder> vk::TLASBuilder::TLASInstanceBuilder::endInstanceBuilder(
+    std::shared_ptr<Device> device, std::shared_ptr<VMA> vma, VkBufferUsageFlags usage, bool reuseStorage) {
+    reserveInput(device, vma, instances.size(), usage, reuseStorage);
+    const size_t bytes = sizeof(VkAccelerationStructureInstanceKHR) * instances.size();
     instanceBuffer->uploadToStagingBuffer(instances.data(), bytes, 0);
     if (mcvr::diagnostics::as_lifetime::membershipEnabled()) {
         for (size_t i = 0; i < instances.size(); ++i) {

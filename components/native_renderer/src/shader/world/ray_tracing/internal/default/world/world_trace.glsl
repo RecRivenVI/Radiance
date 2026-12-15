@@ -314,6 +314,14 @@ void main() {
         raySetCoverageCapture(selectedRay, RADIANCE_COVERAGE_MODE != 0u);
         tracePrimary(eyePos, orgDirection, rayFlags, 0, selectedRay, mediumHistory, selectedFirstHit);
     }
+    uint coverageGuide = 0u;
+#if RADIANCE_COVERAGE_MODE == 0
+    if (selectedRay.pad0 != 0u && isHand == 0 && !exportOutput(16u)) {
+        coverageGuide = selectedRay.pad0;
+        if (selectedFirstHit.hitSky) coverageGuide |= coverageGuideVisible;
+    }
+    selectedRay.pad0 = 0u;
+#endif
     mainRay = selectedRay;
 
     float coverageAlpha = rayLoadCoverage(mainRay);
@@ -361,7 +369,7 @@ void main() {
 #endif
     if (hitSky) {
         imageStore(outputImage, pixel, vec4(mainRay.radiance, 1.0));
-        imageStore(diffuseAlbedoImage, pixel, vec4(reinhardMax(mainRay.radiance), 0));
+        imageStore(diffuseAlbedoImage, pixel, vec4(coverageDiffuseGuide(reinhardMax(mainRay.radiance), coverageGuide), 0));
         imageStore(specularAlbedoImage, pixel, vec4(0));
         imageStore(normalRoughnessImage, pixel, vec4(0.0));
 
@@ -393,9 +401,9 @@ void main() {
         firstHitMat = rayLoadMaterial(mainRay);
         // The hit already applied the decal to transport. Match that appearance in the reconstruction guides
         // so spatial and temporal filtering see the underlying illumination instead of the crack pattern.
-        imageStore(diffuseAlbedoImage, pixel,
-                   vec4(firstHitMat.albedoValue.rgb * selectedFirstHit.crumbling * (1.0 - firstHitMat.metallic) *
-                        (1.0 - firstHitMat.transmission), firstHitMat.metallic));
+        vec3 diffuseGuide = firstHitMat.albedoValue.rgb * selectedFirstHit.crumbling *
+            (1.0 - firstHitMat.metallic) * (1.0 - firstHitMat.transmission);
+        imageStore(diffuseAlbedoImage, pixel, vec4(coverageDiffuseGuide(diffuseGuide, coverageGuide), firstHitMat.metallic));
         imageStore(specularAlbedoImage, pixel, vec4(reconstructionSpecularReflectance(firstHitMat.f0, firstHitMat.roughness,
             dot(mainRay.normal, -firstHitIncomingDirection)) * selectedFirstHit.crumbling, 0.0));
 

@@ -121,7 +121,6 @@ struct WorldPrepareContext : public mcvr::PathTracingScene, public SharedObject<
     mcvr::RigidSceneColumn<uint32_t, 64> staticInstanceOffsets;
     mcvr::RigidSceneColumn<glm::uvec2, 64> staticInstanceKeys;
     std::optional<glm::uvec2> staticSampleBase;
-    uint32_t staticSampleGeometries = 0;
     std::shared_ptr<const std::vector<glm::mat4>> staticIdentityHistory;
     std::shared_ptr<const mcvr::SceneTable::Directory> staticIdentityDirectory;
     void prepareStaticInstanceColumns(const std::shared_ptr<const mcvr::StaticChunkScene> &scene,

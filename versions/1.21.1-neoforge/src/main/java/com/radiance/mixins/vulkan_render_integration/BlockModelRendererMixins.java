@@ -14,12 +14,18 @@ import net.minecraft.world.level.block.state.BlockState;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 @Mixin(ModelBlockRenderer.class)
 public class BlockModelRendererMixins {
+    // Only the renderer's own bulk writer consumes these read-only inputs. Extension wrappers
+    // still receive independent arrays and all original packed light values.
+    @Unique private static final float[] radiance$unitTint = {1, 1, 1, 1};
+    @Unique private static final int[] radiance$noRasterLight = new int[4];
+
     @com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation(
             method = {
                 "tesselateWithoutAO(Lnet/minecraft/world/level/BlockAndTintGetter;Lnet/minecraft/client/resources/model/BakedModel;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/core/BlockPos;Lcom/mojang/blaze3d/vertex/PoseStack;Lcom/mojang/blaze3d/vertex/VertexConsumer;ZLnet/minecraft/util/RandomSource;JILnet/neoforged/neoforge/client/model/data/ModelData;Lnet/minecraft/client/renderer/RenderType;)V",
@@ -138,21 +144,20 @@ public class BlockModelRendererMixins {
             emission = 0.0F;
         }
 
-        float[] brightness = {brightness0, brightness1, brightness2, brightness3};
-        // Source tint and authored quad colour survive; raster illumination never enters albedo.
-        if (pathTraced) java.util.Arrays.fill(brightness, 1);
+        boolean own = pathTraced && bulkDataConsumer.getClass() == PBRVertexConsumer.class;
+        float[] brightness =
+                own
+                        ? radiance$unitTint
+                        : pathTraced
+                                ? new float[] {1, 1, 1, 1}
+                                : new float[] {brightness0, brightness1, brightness2, brightness3};
+        int[] lights =
+                own && (light0 | light1 | light2 | light3) == 0
+                        ? radiance$noRasterLight
+                        : new int[] {light0, light1, light2, light3};
 
         bulkDataConsumer.putBulkData(
-                matrixEntry,
-                quad,
-                brightness,
-                f,
-                g,
-                h,
-                1.0F,
-                new int[] {light0, light1, light2, light3},
-                overlay,
-                true);
+                matrixEntry, quad, brightness, f, g, h, 1.0F, lights, overlay, true);
 
         if (vertexConsumer instanceof PBRVertexConsumer pbrVertexConsumer) {
             pbrVertexConsumer.albedoEmission(emission);

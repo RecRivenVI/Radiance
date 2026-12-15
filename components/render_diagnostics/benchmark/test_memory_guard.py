@@ -40,6 +40,82 @@ class MemoryGuardTest(unittest.TestCase):
             self.assertIsNone(pressure.observe(i / 4, memory(value)))
         self.assertEqual(pressure.observe(1, memory(40)), 'availableCommit sustained decline')
 
+    def test_measure_the_single_owned_jvm_without_changing_the_guard_target(self):
+        rows = {4: (1, 'launcher.exe'), 5: (4, 'Java.EXE'), 7: (5, 'javaw.exe'),
+                8: (1, 'java.exe')}
+        self.assertEqual(memory_diagnostics.observed_pid(4, rows), 5)
+        self.assertEqual(memory_diagnostics.observed_pid(5, rows), 5)
+        self.assertEqual(memory_diagnostics.observed_pid(4, rows | {6: (4, 'java.exe')}), 4)
+        self.assertEqual(memory_diagnostics.observed_pid(4, {5: (4, 'java.exe')}), 4)
+
+    def test_memory_observer_captures_two_pressure_levels_without_starting_an_external_process(self):
+        class Stop:
+            samples = 0
+
+            def is_set(self):
+                return self.samples == 4
+
+            def wait(self, duration):
+                self.samples += int(duration == 1)
+
+        first = {4: (1, 'launcher.exe')}
+        rows = first | {5: (4, 'java.exe')}
+        levels = [memory(n) for n in (45, 42, 35, 34)]
+        with tempfile.TemporaryDirectory() as path, patch('memory_diagnostics.process_list', side_effect=[first, rows]), \
+                patch('memory_diagnostics.process_memory') as counters, \
+                patch('memory_diagnostics.system_memory', side_effect=levels), \
+                patch('memory_diagnostics.largest_private_owners', return_value=[]) as owners:
+            case = Path(path)
+            counters.return_value.__enter__.return_value.return_value = {'privateBytes': 123}
+            memory_diagnostics.observe(case, Stop(), 4)
+            counters.assert_called_once_with(5)
+            self.assertEqual(owners.call_count, 2)
+            owners.assert_called_with({4, 5})
+            for name in ('memory-owners.json', 'memory-owners-low.json'):
+                self.assertEqual(json.loads((case / name).read_bytes())['observedPid'], 5)
+            samples = [json.loads(r) for r in (case / 'memory.jsonl').read_text().splitlines()]
+            self.assertEqual([r['systemMemory'] for r in samples], levels)
+            self.assertTrue(all(r['launcherPid'] == 4 and r['observedPid'] == 5 for r in samples))
+
+    @patch.dict(os.environ, JAVA_TOOL_OPTIONS='', _JAVA_OPTIONS='', JDK_JAVA_OPTIONS='')
+    def test_launch_headroom_is_separate_from_the_running_memory_floor(self):
+        with patch('memory_diagnostics.system_memory', side_effect=[
+                memory(42), memory(41.99), memory(47.96), memory(49), memory(60, 20)]) as read:
+            self.assertEqual(memory_diagnostics.client_headroom(large_scene=False)['requiredCommit'], 42 * GIB)
+            for heavy in (False, True):
+                with self.assertRaisesRegex(RuntimeError, 'Client not launched'):
+                    memory_diagnostics.client_headroom(large_scene=heavy)
+            self.assertEqual(memory_diagnostics.client_headroom(large_scene=True)['requiredCommit'], 49 * GIB)
+            with self.assertRaisesRegex(RuntimeError, 'physical'):
+                memory_diagnostics.client_headroom(large_scene=True)
+            self.assertEqual(read.call_count, 5)
+        self.assertIsNone(Pressure().observe(0, memory(40)))
+
+    def test_large_zgc_launch_accounts_for_additional_commit(self):
+        for key in ('JDK_JAVA_OPTIONS', 'JAVA_TOOL_OPTIONS', '_JAVA_OPTIONS'):
+            with self.subTest(key=key), patch.dict(os.environ, {key: '-XX:+UseZGC -XX:SoftMaxHeapSize=5G'}), \
+                    patch('memory_diagnostics.system_memory', side_effect=[memory(61.99), memory(62), memory(42)]):
+                with self.assertRaisesRegex(RuntimeError, 'need 62'):
+                    memory_diagnostics.client_headroom(large_scene=True)
+                self.assertEqual(memory_diagnostics.client_headroom(large_scene=True)['requiredCommit'], 62 * GIB)
+                self.assertEqual(memory_diagnostics.client_headroom(large_scene=False)['requiredCommit'], 42 * GIB)
+
+    @patch.dict(os.environ, JAVA_TOOL_OPTIONS='', _JAVA_OPTIONS='', JDK_JAVA_OPTIONS='')
+    def test_resource_pack_reload_reserve_is_independent_of_runtime_floor(self):
+        with patch('memory_diagnostics.system_memory', side_effect=[memory(53), memory(54), memory(55)]):
+            with self.assertRaisesRegex(RuntimeError, 'need 54'):
+                memory_diagnostics.client_headroom(large_scene=True, switching_packs=True)
+            self.assertEqual(memory_diagnostics.client_headroom(large_scene=True, switching_packs=True)['requiredCommit'],
+                             54 * GIB)
+            with patch.dict(os.environ, JAVA_TOOL_OPTIONS='-XX:+UseZGC'), self.assertRaisesRegex(RuntimeError, 'need 62'):
+                memory_diagnostics.client_headroom(large_scene=True, switching_packs=True)
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows observer')
+    def test_windows_query_only_observer_reads_current_process(self):
+        self.assertEqual(memory_diagnostics.process_list()[os.getpid()][0], os.getppid())
+        with memory_diagnostics.process_memory(os.getpid()) as sample:
+            self.assertGreater(sample()['privateBytes'], 0)
+
     def test_blocked_gpu_collector_does_not_delay_owned_stop(self):
         release_gpu = threading.Event()
         spawned = threading.Event()

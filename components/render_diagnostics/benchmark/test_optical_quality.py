@@ -11,6 +11,116 @@ from optical_quality import (FILMS, IOR, film_statistics, pane_first_surface, pa
                              tilted_statistics, water_sky_statistics)
 
 
+class PlayOpticsTest(unittest.TestCase):
+    def test_play_route_requires_real_fresnel_mix_and_correct_strafe(self):
+        from optical_quality import verify
+        films = {name: dict(frontFraction=.5, rearFraction=.25, changedFraction=0, alternatingFraction=.12,
+                            outputLumaStd=.2, highFrequency=.8, contrast=5.)
+                 for name in FILMS}
+        motion = dict(turnMinMotion=3., turnHighFrequency=.9, returnMaxMotion=.02, returnMeanError=.5,
+                      returnContrastRatio=.97)
+        result = dict(stochastic=False, coverage=films, filmMotion=motion, strafeErrorP95=.003,
+                      finiteReflectionHitFraction=.043)
+
+        def passed(**changes):
+            with patch('optical_quality.measure', return_value=result | changes):
+                return verify('fixture', play_optics=True)['passed']
+
+        self.assertTrue(passed())
+        for fraction in (0, .02, .5, .999):
+            self.assertFalse(passed(finiteReflectionHitFraction=fraction))
+        self.assertFalse(passed(strafeErrorP95=.021))
+        for name, value in [('turnMinMotion', 0.), ('turnHighFrequency', 3.), ('returnMeanError', 3.),
+                            ('returnContrastRatio', .3), ('returnMaxMotion', 1.)]:
+            self.assertFalse(passed(filmMotion=motion | {name: value}))
+        for name, value in [('highFrequency', 3.3), ('contrast', .2), ('outputLumaStd', 1.05)]:
+            self.assertFalse(passed(coverage=films | {'alpha-stack': films['alpha-stack'] | {name: value}}))
+        films['alpha']['changedFraction'] = 1
+        self.assertFalse(passed())
+
+    def test_motion_is_measured_instead_of_assumed(self):
+        from optical_quality import film_motion
+        image = np.arange(81, dtype='f4').reshape(9, 9)
+        before = [dict(luma=image)] * 8
+        turn = [dict(luma=image, dx=i + 2.8) for i in range(8)]
+        after = [dict(luma=image + 3, dx=-.01)] * 8
+        values = film_motion(before, turn, after)
+        self.assertEqual(values, dict(turnMinMotion=2.8, turnHighFrequency=0, returnMaxMotion=.01,
+                                     returnMeanError=3., returnContrastRatio=1.))
+
+    def test_settings_do_not_change_unrelated_attributes(self):
+        from world_materials import play_optics_attributes
+        key = 'render_pipeline.module.ray_tracing.attribute.'
+        values = ['coverage_mode', 'num_reflections', 'num_refractions', 'transparent_split_mode', 'enable_parallax']
+        original = ''.join(key + name + '=unset\n' for name in values)
+        actual = play_optics_attributes(original + 'other=untouched\n')
+        self.assertEqual(actual.count('.stochastic\n'), 2)
+        self.assertTrue(actual.endswith('enable_parallax=render_pipeline.true\nother=untouched\n'))
+        self.assertIn('num_reflections=12\n', actual)
+        with self.assertRaises(ValueError):
+            play_optics_attributes(original + original)
+
+
+class ReliefTest(unittest.TestCase):
+    def test_lamp_must_change_sides_behind_glass(self):
+        from PIL import Image
+        from world_materials import parallax_transmission_result
+
+        with tempfile.TemporaryDirectory() as tmp:
+            case = Path(tmp)
+            shots = case / 'screenshots'
+            shots.mkdir()
+            for left, right, passed in (('left', 'right', True), ('none', 'none', False),
+                                        ('both', 'both', False), ('right', 'right', False)):
+                for name, content in (('left', left), ('right', right)):
+                    image = Image.new('RGB', (640, 360), (4, 8, 4))
+                    for side, x in (('left', 273), ('right', 367)):
+                        if content in (side, 'both'):
+                            image.paste((190, 244, 133), (x - 23, 144, x + 23, 216))
+                    image.save(shots / ('relief-lamp-' + name + '.png'))
+                self.assertEqual(parallax_transmission_result(case)['passed'], passed)
+
+
+class ContactFacesTest(unittest.TestCase):
+    def test_tint_cannot_turn_a_missing_slab_into_a_pass(self):
+        from PIL import Image
+        from world_materials import contact_faces_result
+
+        with tempfile.TemporaryDirectory() as tmp:
+            case = Path(tmp)
+            shots = case / 'screenshots'
+            shots.mkdir()
+            observed = {}
+            for name in ('slab-exposed', 'slab-plain-touch', 'slab-tinted-gap',
+                         'slab-tinted-touch', 'slab-tinted-left', 'slab-tinted-right'):
+                contact = {'slab-exposed': 'air', 'slab-plain-touch': 'glass', 'slab-tinted-gap': 'air'}.get(
+                    name, 'lime_stained_glass')
+                gap = 'lime_stained_glass' if name.endswith('gap') else 'air'
+                observed[name + '-source'] = dict(northFaceVisible=True, northFaceQuads=1, acrossSection=True,
+                                                   contact='Block{minecraft:' + contact + '}',
+                                                   gapControl='Block{minecraft:' + gap + '}')
+                image = Image.new('RGB', (1920, 1080), (95, 75, 3))
+                image.paste((38, 84, 20), (0, 664 if name.endswith('-right') else 662, 1920, 710))
+                image.save(shots / (name + '.png'))
+            (case / 'world-materials.json').write_text(json.dumps(observed), encoding='utf8')
+            self.assertTrue(contact_faces_result(case, across=True)['passed'])
+            self.assertFalse(contact_faces_result(case, across=False)['passed'])
+            for key, value in (('contact', 'Block{minecraft:air}'), ('acrossSection', False), ('northFaceQuads', 0)):
+                wrong = observed | {'slab-tinted-touch-source': observed['slab-tinted-touch-source'] | {key: value}}
+                (case / 'world-materials.json').write_text(json.dumps(wrong), encoding='utf8')
+                self.assertFalse(contact_faces_result(case, across=True)['passed'])
+            (case / 'world-materials.json').write_text(json.dumps(observed), encoding='utf8')
+            # The previous absolute difference test alone accepted this muted yellow.
+            image.paste((74, 79, 5), (1030, 664, 1280, 710))
+            image.save(shots / 'slab-tinted-right.png')
+            result = contact_faces_result(case, across=True)
+            self.assertFalse(result['passed'])
+            self.assertFalse(result['cases']['slab-tinted-right']['sides']['right']['passed'])
+            image.paste((38, 84, 20), (0, 610, 1920, 710))
+            image.save(shots / 'slab-tinted-right.png')
+            self.assertFalse(contact_faces_result(case, across=True)['passed'])
+
+
 class SecondaryIdentityTest(unittest.TestCase):
     def counters(self, frame, source=7, reflected=3, tag_errors=0, pixel_errors=0):
         keys = ('returns', 'glass-reflections', 'glass-mismatches', 'pixel-mismatches')
@@ -60,7 +170,7 @@ class OpticalReceiptTest(unittest.TestCase):
                     else:
                         with self.assertRaisesRegex(RuntimeError, 'Check failed'):
                             finish()
-                    verify.assert_called_once_with(case, audit=requested is not None)
+                    verify.assert_called_once_with(case, audit=requested is not None, play_optics=False)
                 result = json.loads((case / 'optical-balance.json').read_text(encoding='utf8'))
                 self.assertEqual(result['passed'], accepted)
                 self.assertEqual(result.get('diagnosticOnly', False), requested is not None)

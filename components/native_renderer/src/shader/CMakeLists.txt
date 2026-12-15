@@ -43,7 +43,11 @@ foreach(GLSL_SHADER ${GLSL_SHADERS})
     get_filename_component(FILE_EXT "${GLSL_SHADER}" LAST_EXT)
     string(REPLACE "." "" FILE_TYPE "${FILE_EXT}")
 
-    set(OUTPUT_DIR "${SPIRV_OUTPUT_PATH}/${REL_DIR}")
+    # Root-level shaders have an empty REL_DIR. Keep the spelling identical to GLOB_RECURSE.
+    set(OUTPUT_DIR "${SPIRV_OUTPUT_PATH}")
+    if(REL_DIR)
+        string(APPEND OUTPUT_DIR "/${REL_DIR}")
+    endif()
     set(SPIRV_FILE "${OUTPUT_DIR}/${FILE_NAME}_${FILE_TYPE}.spv")
 
     add_custom_command(
@@ -125,7 +129,9 @@ install(CODE "
         file(REMOVE \"\${RT_PACK_OUTPUT}\")
 
         execute_process(
-            COMMAND \"${CMAKE_COMMAND}\" -E tar \"cf\" \"\${RT_PACK_OUTPUT}\" --format=zip .
+            # Host access and creation timestamps must not invalidate the runtime index.
+            COMMAND \"${Java_JAR_EXECUTABLE}\" --create --file \"\${RT_PACK_OUTPUT}\"
+                    --no-manifest --date=2000-01-01T00:00:00Z .
             WORKING_DIRECTORY \"\${RT_PACK_STAGING_DIR}\"
             RESULT_VARIABLE ZIP_RESULT
             OUTPUT_VARIABLE ZIP_STDOUT

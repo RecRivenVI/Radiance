@@ -212,6 +212,7 @@ class SceneTableCache {
         static void patchDirectory(SceneTablePatch &result,
                                    const std::shared_ptr<const SceneTable::Directory> &previous,
                                    const std::shared_ptr<const SceneTable::Directory> &next,
+                                   bool completedSlot,
                                    size_t sourceBase = 0,
                                    size_t targetBase = 0) {
             if (!next) return;
@@ -234,10 +235,48 @@ class SceneTableCache {
                             }
                         if (!old && i < previous->blocks.size()) old = &previous->blocks[i];
                     }
-                    patchDirectory(result, old ? old->directory : nullptr, block.directory,
+                    patchDirectory(result, old ? old->directory : nullptr, block.directory, completedSlot,
                                    old ? sourceBase + old->offset : 0, targetBase + block.offset);
                 }
                 return;
+            }
+            // The slot fence lets a small moved span be rewritten from its
+            // immutable host page. One displaced tile would otherwise force
+            // even stationary ranges to be copied into a second allocation.
+            if (completedSlot && previous && sourceBase == targetBase && previous->blocks.empty() &&
+                next->blocks.empty()) {
+                constexpr size_t maxRestage = 128 * 1024;
+                auto cursor = previous->segments.begin();
+                size_t changed = 0;
+                const auto before = result.uploads.size();
+                for (const auto &segment : next->segments) {
+                    while (cursor != previous->segments.end() && cursor->offset < segment.offset) ++cursor;
+                    ++result.examinedSegments;
+                    if (cursor != previous->segments.end() && cursor->offset == segment.offset &&
+                        cursor->owner == segment.owner && cursor->bytes.data() == segment.bytes.data() &&
+                        cursor->bytes.size() == segment.bytes.size())
+                        continue;
+                    if (segment.bytes.empty()) continue;
+                    changed += segment.bytes.size();
+                    if (changed > maxRestage) break;
+                    result.uploads.push_back({targetBase + segment.offset, segment.bytes});
+                }
+                if (changed <= maxRestage) {
+                    result.uploadBytes += changed;
+                    auto update = before;
+                    for (const auto &range : next->occupied) {
+                        size_t first = targetBase + range.offset;
+                        const auto end = first + range.bytes;
+                        while (update < result.uploads.size() && result.uploads[update].target < end) {
+                            const auto &upload = result.uploads[update++];
+                            if (first < upload.target) result.copy(first, first, upload.target - first);
+                            first = upload.target + upload.bytes.size();
+                        }
+                        if (first < end) result.copy(first, first, end - first);
+                    }
+                    return;
+                }
+                result.uploads.resize(before);
             }
             using Key = std::tuple<const void *, const void *, size_t>;
             std::map<Key, size_t> oldSegments;
@@ -257,7 +296,7 @@ class SceneTableCache {
                 }
             });
         }
-        SceneTablePatch patch(const SceneTable &data) const {
+        SceneTablePatch patch(const SceneTable &data, bool completedSlot) const {
             SceneTablePatch result;
             using Key = std::tuple<const void *, const void *, size_t>;
             const auto upload = [&](size_t target, auto bytes) {
@@ -266,7 +305,7 @@ class SceneTableCache {
             };
             const size_t oldLeading = leading ? leading->bytes : 0;
             const size_t newLeading = data.leading ? data.leading->bytes : 0;
-            patchDirectory(result, leading, data.leading);
+            patchDirectory(result, leading, data.leading, completedSlot);
             if (!directory && !data.directory && segments.empty() && data.segments.empty() && data.constant.empty()) {
                 const auto pages = [&](size_t source, size_t target, std::span<const std::byte> previous,
                                        std::span<const std::byte> next) {
@@ -391,15 +430,16 @@ class SceneTableCache {
         }
         auto content = reusable ? std::make_unique<Content>(data) : nullptr;
         SceneTablePatch patch;
+        const bool canPatch = completedExclusiveSlot && incremental && reusable && buffer_ && content_ &&
+                              (content_->bytes == content->bytes || inPlaceCapacity >= content->bytes);
         if (incremental && buffer_ && content_)
-            patch = content_->patch(data);
+            patch = content_->patch(data, canPatch);
         else
             data.each([&](size_t target, auto bytes, const auto &) {
                 patch.uploads.push_back({target, bytes});
                 patch.uploadBytes += bytes.size();
             });
-        if (completedExclusiveSlot && incremental && reusable && buffer_ && content_ &&
-            (content_->bytes == content->bytes || inPlaceCapacity >= content->bytes) &&
+        if (canPatch &&
             std::ranges::all_of(patch.copies, [](const auto &copy) { return copy.source == copy.target; })) {
             patch.inPlace = true;
             for (const auto &copy : patch.copies) patch.residentBytes += copy.bytes;
